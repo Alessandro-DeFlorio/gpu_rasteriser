@@ -83,6 +83,8 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   within noise, `count_claims` 2–3 % slower (`rasteriser-cpu.md`). Tests parametrised over D,
   including exhaustive exactly-once on jittered 1D/2D/3D Kuhn grids and the bit-budget boundaries
   per D; the C++ example rasterises a Kuhn cube in 1D, 2D and 3D in both build configurations.
+- 2026-12-12 `dim-generic` (build options, CPU backend, R3/R4, ADR 0010, dimension-generic code)
+  merged into `main` (fast-forward) and pushed.
 
 ## In progress
 - (none)
