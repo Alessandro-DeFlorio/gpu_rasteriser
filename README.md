@@ -47,8 +47,10 @@ See [examples/cpp](examples/cpp).
 conda env create -f environment.yml
 conda activate tetvox-dev
 pip install --no-build-isolation -ve .   # editable: C++/CUDA is rebuilt automatically on import
-scripts/check.sh                          # ruff, mypy --strict, clang-format, C++ example, pytest
+scripts/check.sh                          # ruff, mypy --strict, clang-format, examples, pytest
 ```
+
+Runnable Python examples with figures are in [examples/python](examples/python).
 
 ## License
 

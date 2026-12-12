@@ -40,6 +40,14 @@ representable value is `outside_window`.
 - `SimplexSetup` fields equal the exact reference bit for bit (both dtypes, `snap_bits` 0, 14 and
   24, D = 1, 2, 3).
 - `rasterize` equals `barycentrics(setup, locate(setup, shape))` bit for bit.
+- **Snapping, not the dtype, sets the interpolation error at the default k** (2026-12-12, mesh of
+  `examples/python/quickstart_2d.py`: 72 jittered triangles on 31², linear field with
+  |∇f| ≈ 0.36). The maximum error over owned pixels is 1.41e-5 in float32 and 1.39e-5 in float64 at
+  k = 14, and 7.6e-7 (float32) and 1.1e-8 (float64) at k = 24. π is computed on the snapped
+  vertices (ADR 0006), which move by up to 2^-(k+1) voxel, so the error is about |∇f| · 2^-(k+1)
+  until it reaches the rounding of the dtype. The error is the piecewise-linear interpolant of the
+  per-vertex errors f(v) − f(q), so the error map shows bumps peaking at the vertices that snapping
+  moved most.
 - π against exact Fractions: within 1e-6 (float32) and 1e-12 (float64) on the small meshes and on
   2000 random owned voxels of the adult atlas. float32 and float64 positions of the adult atlas give
   the same owners.
@@ -67,6 +75,18 @@ Ranges of the best of 40 runs, in five alternating runs of two stand-alone bench
 within the noise. `count_claims` (diagnostic) is 2–3 % slower in its usual mode; the 3D-only code
 also shows a second mode at 25 ms that the generic one did not in these runs (cause not found;
 likely thread placement on this hybrid CPU).
+
+**Deformation loop on a real run (measured 2026-12-12, `examples/python/deformation_loop.py`).**
+mcrib run of `samseg-runs.md` (N = 33,882, T = 210,872, grid 141×169×144 = 3.43 M voxels), float32,
+positions moved linearly from start to final mesh in 100 steps, outputs reused through `out=`,
+14 threads (OpenMP default), one run including Python overhead: `setup_simplices` median 7.5 ms
+(p95 10.6), `rasterize` median 20.4 ms (p95 23.8), both 28.0 ms (p95 32.0). At every step: max
+claims 1, voxels claimed once constant at 3,363,360 = 140·168·143, 0 skipped tets. 0.74 % of the
+voxels (median) change owner per step. For scale only: the deformation phase of the owner's POC
+took about 19 ms per cost-and-gradient evaluation on the GPU, rasterisation being only part of it
+(`samseg-runs.md`). The adult atlas through the Python API
+(`examples/python/samseg_atlas.py`, one run): first call setup 24.5 ms and `rasterize` 48.8 ms
+(allocating), then 12.3 and 42.6 ms with `out=`.
 
 **Inlining (g++ 13.3 `-O3`).** With the face index as a run-time loop variable, GCC calls the
 generic face-normal helper out of line (4 calls per simplex) and setup is about 20 % slower than the

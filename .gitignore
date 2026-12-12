@@ -3,6 +3,9 @@ atlases/
 data/
 literature/*.pdf
 
+# Throwaway experiments (examples/python/README.md)
+scratch/
+
 # Build artefacts
 build/
 dist/

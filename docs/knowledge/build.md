@@ -113,3 +113,15 @@ Verified on the dev machine (2026-11-23):
   function in `.nv.info`; a non-zero frame size, or `__local_depot` in `nvcc -ptx` output, means
   local memory. `cuobjdump -sass file.o` gives the instructions. `__int128` arrays in a kernel
   produced local-memory frames (496–688 B); the same code with int64 had none.
+- (Verified 2026-12-12, `examples/python/`.) matplotlib 3.11 warns "FigureCanvasAgg is
+  non-interactive, and thus cannot be shown" on `plt.show()` under `MPLBACKEND=Agg`. `check.sh`
+  silences only that message (`PYTHONWARNINGS="ignore:FigureCanvasAgg is non-interactive"`), so
+  other warnings still show.
+- (Verified 2026-12-12.) With the numpy stubs in `tetvox-dev`, `mypy --strict` rejects a bare
+  `arr.max()` ("All overload variants of "max" of "ndarray" require at least one argument");
+  `np.max(arr)` passes. `np.stack(np.indices(shape), axis=-1)` fails too (an array is not a
+  sequence to the stubs); `np.indices(shape).reshape(D, -1).T` passes. `**dict` keyword
+  arguments to matplotlib's `imshow` fail its typed signature; pass `norm=Normalize(...)`.
+- (Verified 2026-12-12.) mypy resolves `import _common` in `examples/python/` (no `__init__.py`)
+  the same way it resolves `from conftest import ...` in `tests/`: the folder of each checked file
+  is on its search path.

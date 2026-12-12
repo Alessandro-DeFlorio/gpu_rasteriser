@@ -33,6 +33,9 @@ addendum) and the deformation prior.
      work item; how rows reach threads is chosen by benchmark in the CUDA item, ADR 0010).
    - `examples/cpp/`: a stand-alone consumer of the installed package, built and run by
      `scripts/check.sh`; it rasterises a Kuhn cube in 1D, 2D and 3D.
+   - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
+     cell scripts, run headless by `scripts/check.sh`; helpers in `_common.py`, not part of the
+     API.
 2. **Bindings** (`csrc/bindings/module.cpp`), built only with `TETVOX_BUILD_PYTHON` (ON under
    scikit-build, OFF in a plain CMake build). Links cudart statically (ADR 0001). A
    nanobind module `tetvox._core` taking DLPack arrays (`nb::ndarray`), so numpy, torch, cupy and

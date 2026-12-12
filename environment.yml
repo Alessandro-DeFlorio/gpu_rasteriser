@@ -15,4 +15,6 @@ dependencies:
   - mypy
   - ruff
   - clang-format
+  - matplotlib  # examples/python (ADR 0011)
+  - ipykernel   # run the examples' `# %%` cells in VS Code
   - pip

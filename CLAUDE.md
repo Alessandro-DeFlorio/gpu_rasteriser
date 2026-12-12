@@ -19,7 +19,7 @@ Always work inside the conda env. Base python has no numpy.
 source ~/miniconda3/etc/profile.d/conda.sh && conda activate tetvox-dev
 conda env create -f environment.yml         # first time only
 pip install --no-build-isolation -ve .      # once; `import tetvox` then rebuilds C++/CUDA automatically
-scripts/check.sh                            # all gates: stub freshness, ruff, mypy --strict, clang-format, C++ example, pytest
+scripts/check.sh                            # all gates: stub freshness, ruff, mypy --strict, clang-format, C++ example, Python examples, pytest
 pytest tests/test_samseg.py::test_load_adult_atlas   # a single test
 python -m nanobind.stubgen -m tetvox._core -o src/tetvox/_core.pyi   # after changing bindings
 python scripts/inspect_atlas.py atlases/adult_template/atlas_adult.npz  # atlas statistics
@@ -39,6 +39,8 @@ the `researcher` agent (Fable), which writes to `docs/research/`.
   The version is set only in `project()`.
 - `examples/cpp/`: stand-alone consumer of the installed C++ package; `scripts/check.sh` builds and
   runs it.
+- `examples/python/`: runnable Python examples with figures (`# %%` cells, matplotlib, ADR 0011);
+  `scripts/check.sh` runs them headless. Throwaway experiments go in the gitignored `scratch/`.
 - `src/tetvox/`: the Python API.
 - `tests/`: `conftest.py` provides a synthetic Kuhn-cube mesh (always available) and real-atlas
   fixtures that skip when absent.

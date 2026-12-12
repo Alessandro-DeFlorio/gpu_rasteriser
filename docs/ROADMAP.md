@@ -85,6 +85,11 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   per D; the C++ example rasterises a Kuhn cube in 1D, 2D and 3D in both build configurations.
 - 2026-12-12 `dim-generic` (build options, CPU backend, R3/R4, ADR 0010, dimension-generic code)
   merged into `main` (fast-forward) and pushed.
+- 2026-12-12 Python examples (ADR 0011), branch `examples-python`: `examples/python/` with
+  `quickstart_2d`, `watertightness`, `samseg_atlas` and `deformation_loop` as `# %%` cell scripts
+  with matplotlib figures, run headless by `check.sh`; helpers in `_common.py`; matplotlib and
+  ipykernel in `environment.yml` and the `dev` extra; `scratch/` gitignored. The deformation loop
+  on the mcrib run is watertight at every one of 100 steps; timings in `rasteriser-cpu.md`.
 
 ## In progress
 - (none)
@@ -110,6 +115,9 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   (ADR 0009).
 - todo — CI (lint, mypy, compile-only CUDA build in a CUDA container); prebuilt wheels
   (cibuildwheel) before first release.
+- todo — Decide on a rendered example gallery (sphinx-gallery over `examples/python/`, ADR 0011)
+  before the first release. Once ops 7–11 exist: replace `_common.interpolate` with
+  `tetvox.interpolate` and add a gradient example.
 
 ## Experiments (benchmarks that settle open choices)
 - Channel layout `(X, Y, Z, K)` vs `(K, X, Y, Z)` for K ∈ {8, 16, 44} (R2 addendum A6).
@@ -137,6 +145,15 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   1D–3D. Owner to update the wording if wanted (README and package metadata are updated).
 - R3's tight bit budget (`2k + 3L ≤ 61` in 3D) needs a full proof before use; the proven bound is
   kept (ADR 0010).
+- API ergonomics found while writing the examples (ADR 0011); owner to decide whether any becomes
+  API:
+  1. Every user computes the grid shape covering a mesh by hand (`_common.template_shape`:
+     `floor(max) + 1` per axis).
+  2. `rasterize` returns π₁..π_D only; users rebuild π₀ = 1 − Σ for display or interpolation.
+  3. No `interpolate` yet (op 7, planned); the examples carry a numpy stand-in.
+  4. The default snapping (k = 14) dominates the interpolation error of a linear field (about
+     1.4e-5 for |∇f| ≈ 0.36, the same in float32 and float64; 8e-7 and 1e-8 at k = 24). This is
+     expected (ADR 0006), but worth stating in the user documentation.
 - Deferred to the prototype (owner, 2026-11-24). Each is built provisionally as noted and must be
   confirmed or changed:
   1. `TETVOX_ENABLE_CUDA=ON` without a CUDA compiler: provisionally CMake's own configure error

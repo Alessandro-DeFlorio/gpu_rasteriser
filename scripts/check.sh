@@ -29,4 +29,9 @@ cpp_package_test() {
 cpp_package_test build/cpp
 cpp_package_test build/cpp-cpu-only -DTETVOX_ENABLE_CUDA=OFF
 
+# Python examples (ADR 0011), headless: a smoke test that they still run.
+for example in examples/python/[!_]*.py; do
+  MPLBACKEND=Agg PYTHONWARNINGS="ignore:FigureCanvasAgg is non-interactive" python "$example" >/dev/null
+done
+
 pytest -q "$@"
