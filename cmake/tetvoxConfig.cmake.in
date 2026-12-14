@@ -16,6 +16,10 @@ if(tetvox_CUDA_ENABLED AND NOT "CUDA" IN_LIST _tetvox_languages)
 endif()
 
 include(CMakeFindDependencyMacro)
+if(tetvox_CUDA_ENABLED)
+  # The include directory of <cuda_runtime_api.h> for C++ sources that include tetvox/cuda.hpp.
+  find_dependency(CUDAToolkit)
+endif()
 if(@TETVOX_HAS_OPENMP@)
   find_dependency(OpenMP COMPONENTS CXX)
 endif()

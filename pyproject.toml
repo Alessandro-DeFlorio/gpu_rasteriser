@@ -40,6 +40,12 @@ strict = true
 python_version = "3.10"
 files = ["src", "tests", "scripts", "examples"]
 
+[[tool.mypy.overrides]]
+# The generated stub: the CPU and CUDA overloads of an op differ only in the device, which stubgen
+# writes as run-time metadata (Annotated), so mypy sees the CUDA ones as duplicates.
+module = "tetvox._core"
+disable_error_code = ["overload-cannot-match"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

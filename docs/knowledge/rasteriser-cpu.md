@@ -1,6 +1,7 @@
 # The shared header and the CPU backend (facts, 2026-11-24)
 
-Code: `csrc/include/tetvox/{types,raster,cpu}.hpp`, `csrc/src/cpu.cpp`, `src/tetvox/raster.py`.
+Code: `csrc/include/tetvox/{types,raster,cpu}.hpp`, `csrc/src/cpu.cpp`, `csrc/src/common.hpp`
+(helpers shared with the CUDA backend, `rasteriser-cuda.md`), `src/tetvox/raster.py`.
 Tests: `tests/test_raster.py` against the pure-Python exact reference `tests/exact_reference.py`.
 Since ADR 0010 every procedure and op is generic in the simplex dimension D ∈ {1, 2, 3}; facts
 below that predate it were measured in 3D with the old names (`setup_tets`, `TetSetup`, `tet_id`).
@@ -125,6 +126,11 @@ run-time parameter (confirmed by the owner, 2026-12-14; ADR 0008).
   adjacent in memory.
 - `count_claims` uses `owns` at every box voxel, independently of `row_span`, so it also checks that
   the two agree.
+- (2026-12-14) The helpers that both backends need (argument checks and their messages, the
+  per-simplex setup body, voxel and row indexing, the clipped box, `for_each_in_box`,
+  `valid_simplex_id`) moved from `cpu.cpp` to the private header `csrc/src/common.hpp`. The CPU
+  ops kept their machine code (`rasteriser-cuda.md`), and the CPU timings of the same day are in
+  that file's table.
 
 ## Measured in research R3 (2026-11-24; method in `docs/research/R3-dimension-generic-rasteriser.md` §5.1)
 Throwaway code outside the repo, adult atlas on 181×217×181, float32, k = 14, dev laptop.

@@ -136,6 +136,29 @@ Verified on the dev machine (2026-11-23):
   it up. `environment.yml` therefore sets `CUDACXX=/usr/local/cuda/bin/nvcc` (conda `variables:`,
   applied on activation), which CMake reads before searching PATH. Existing build caches keep
   their compiler. Re-activate the env after `conda env update` to get the variable.
+- (Verified 2026-12-14, CUDA backend.) CMake passes the toolkit's include directory to nvcc only.
+  A C++ source that includes `<cuda_runtime_api.h>` (through `tetvox/cuda.hpp`: `module.cpp`, or a
+  consumer's `.cpp`) fails under g++ with "cuda_runtime_api.h: No such file or directory", even in
+  a project that enables CUDA. `tetvox_core` therefore calls `find_package(CUDAToolkit REQUIRED)`
+  and links `CUDA::toolkit` PUBLIC, which carries the include and link directories and no library
+  (the runtime flavour still comes from `CUDA_RUNTIME_LIBRARY`), and `tetvoxConfig.cmake` calls
+  `find_dependency(CUDAToolkit)` for CUDA builds. `tetvox/cuda.hpp` is installed in every
+  configuration and stops with `#error` when `TETVOX_CUDA_ENABLED` is 0 (ADR 0012).
+- (Verified 2026-12-14.) The CPU and CUDA overloads of an op in `_core.pyi` have the same static
+  signature (nanobind writes `device='cpu'` and `device='cuda'` inside `Annotated[NDArray[...],
+  dict(...)]`, which type checkers ignore), so `mypy --strict` reports `overload-cannot-match` for
+  each CUDA overload. `pyproject.toml` disables that one error code for the module `tetvox._core`
+  only; the stub stays exactly what stubgen writes.
+- (Verified 2026-12-14.) ruff's `ANN401` rejects `Any` as an argument annotation. The helpers of
+  `raster.py` that accept numpy arrays or torch tensors are annotated `npt.NDArray[Any]`, like the
+  public wrappers; the one tensor-only attribute they read (`is_cuda`) carries a
+  `type: ignore[attr-defined]`.
+- (Verified 2026-12-14.) nanobind 3.1.0 exports a torch tensor with `requires_grad=True` although
+  `Tensor.__dlpack__()` refuses it: on that error the caster falls back to
+  `torch.utils.dlpack.to_dlpack`, which does not check (`rasteriser-cuda.md`).
+- (Verified 2026-12-14.) `python scripts/kernel_stats.py [object]` prints registers, frame size
+  (local memory) and SASS instruction count of every kernel in an object file, by default the
+  `cuda.cu.o` of the `check.sh` build (`build/cpp/core`), using `cuobjdump`.
 - (Verified 2026-12-12.) mypy resolves `import _common` in `examples/python/` (no `__init__.py`)
   the same way it resolves `from conftest import ...` in `tests/`: the folder of each checked file
   is on its search path.

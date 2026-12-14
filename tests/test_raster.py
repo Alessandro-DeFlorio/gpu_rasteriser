@@ -1,5 +1,7 @@
 """CPU rasterisation ops (ADR 0006-0010) against the exact reference and invariants, in 1D-3D."""
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -125,22 +127,28 @@ def test_kuhn_grid_on_voxel_centres_owned_exactly_once(dim: int, scale: int) -> 
 JITTERED_CELLS = {1: 4096, 2: 64, 3: 12}
 
 
-@pytest.mark.parametrize("dim", DIMS)
-def test_jittered_kuhn_grid_owned_exactly_once(dim: int) -> None:
-    """Exhaustive at a larger scale than the reference allows: a Kuhn grid of cells of 4 voxels
-    with jittered interior vertices tiles [0, 4n]^D, so the half-open box is owned exactly once."""
+def jittered_kuhn_grid(dim: int) -> Mesh:
+    """A Kuhn grid of n = JITTERED_CELLS[dim] cells of 4 voxels per axis with jittered interior
+    vertices. It tiles [0, 4n]^D; the grid shape is (4n + 1,)^D."""
     n = JITTERED_CELLS[dim]
     positions, simplices = kuhn_grid(n, dim)
     positions *= 4.0
     interior = np.all((positions > 0) & (positions < 4 * n), axis=1)
     rng = np.random.default_rng(dim)
     positions[interior] += rng.uniform(-0.6, 0.6, size=(int(interior.sum()), dim))
+    return positions, simplices, (4 * n + 1,) * dim
+
+
+@pytest.mark.parametrize("dim", DIMS)
+def test_jittered_kuhn_grid_owned_exactly_once(dim: int) -> None:
+    """Exhaustive at a larger scale than the reference allows: the mesh tiles [0, 4n]^D, so the
+    half-open box is owned exactly once."""
+    positions, simplices, shape = jittered_kuhn_grid(dim)
     setup = tetvox.setup_simplices(positions, simplices)
     assert tetvox.count_skipped(setup) == tetvox.SkippedSimplices(0, 0)
-    shape = (4 * n + 1,) * dim
     claims = tetvox.count_claims(setup, shape)
     expected = np.zeros(shape, np.int32)
-    expected[(slice(0, 4 * n),) * dim] = 1
+    expected[(slice(0, shape[0] - 1),) * dim] = 1
     np.testing.assert_array_equal(claims, expected)
     simplex_id, bary = tetvox.rasterize(setup, shape)
     np.testing.assert_array_equal(simplex_id >= 0, claims == 1)
@@ -165,9 +173,10 @@ def test_barycentric_bounds(small_mesh: Mesh, dtype: type[np.floating]) -> None:
     assert_barycentrics_valid(simplex_id, bary)
 
 
-@pytest.mark.parametrize("dim", DIMS)
-def test_statuses_and_counts(dim: int) -> None:
-    """One simplex of each kind; skipped simplices never claim a voxel."""
+def status_mesh(dim: int) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int32]]:
+    """One simplex of each kind, each on its own Kuhn cube of side 2: simplex 0 is inverted,
+    1 is ok (on the first 2^dim positions), 2 is degenerate, and the rest are outside the window:
+    too wide a span (2D and 3D only), NaN, inf, and a coordinate beyond the snap range."""
     cube, simplices = kuhn_cube(dim)
     base = cube.astype(np.float64) * 2.0
     far = (1 << dim) - 1  # the vertex at (1, ..., 1)
@@ -183,34 +192,55 @@ def test_statuses_and_counts(dim: int) -> None:
         beyond = base.copy()
         beyond[far, -1] = value
         blocks.append(beyond)
-    positions = np.concatenate(blocks)
     corners = 1 << dim
     first = np.concatenate([simplices[:1] + corners * i for i in range(len(blocks))])
     swapped = simplices[:1, [1, 0, *range(2, dim + 1)]]  # D < 0
-    all_simplices = np.concatenate([swapped, first])
-    setup = tetvox.setup_simplices(positions, all_simplices)
-    expected = [s.status for s in ref.setup_simplices(positions, all_simplices, K)]
-    assert expected == [1, 0, 1] + [2] * (len(blocks) - 2)
+    return np.concatenate(blocks), np.concatenate([swapped, first])
+
+
+@pytest.mark.parametrize("dim", DIMS)
+def test_statuses_and_counts(dim: int) -> None:
+    """One simplex of each kind; skipped simplices never claim a voxel."""
+    positions, simplices = status_mesh(dim)
+    outside = len(simplices) - 3
+    setup = tetvox.setup_simplices(positions, simplices)
+    expected = [s.status for s in ref.setup_simplices(positions, simplices, K)]
+    assert expected == [1, 0, 1] + [2] * outside
     np.testing.assert_array_equal(setup.status, expected)
     assert tetvox.count_skipped(setup) == tetvox.SkippedSimplices(
-        inverted=2, outside_window=len(blocks) - 2
+        inverted=2, outside_window=outside
     )
     shape = (4,) * dim
     claims = tetvox.count_claims(setup, shape)
-    only_ok = ref.rasterize(ref.setup_simplices(positions[:corners], simplices[:1], K), shape, K)
+    ok_cube = ref.setup_simplices(positions[: 1 << dim], simplices[1:2], K)
     assert claims.sum() > 0
-    np.testing.assert_array_equal(claims, only_ok.claims)
+    np.testing.assert_array_equal(claims, ref.rasterize(ok_cube, shape, K).claims)
+
+
+def bit_budget_cube(
+    dim: int, dtype: type[np.floating]
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.int32], tuple[int, ...]]:
+    """A Kuhn cube spanning exactly 2^L voxels (the <= boundary of the window) with its far vertex
+    at 3, and a small grid shape around that vertex, where t is largest."""
+    cube, simplices = kuhn_cube(dim)
+    span = 2.0 ** ref.window_bits(dim, K)
+    positions = (cube.astype(np.float64) * span - (span - 3.0)).astype(dtype)
+    return positions, simplices, (5,) * dim
+
+
+def one_lattice_unit_wider(positions: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    """`positions` of `bit_budget_cube` with the far vertex moved by 2^-K along axis 0."""
+    wider: npt.NDArray[np.floating] = positions.copy()
+    wider[-1, 0] += positions.dtype.type(2.0**-K)
+    return wider
 
 
 @pytest.mark.parametrize("dim", [2, 3])
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_bit_budget_boundary(dim: int, dtype: type[np.floating]) -> None:
-    """A Kuhn cube spanning exactly 2^L voxels (the <= boundary), sampled near its far vertex,
-    where t is largest; one lattice unit more is outside the window."""
-    cube, simplices = kuhn_cube(dim)
-    span = 2.0 ** ref.window_bits(dim, K)
-    positions = (cube.astype(np.float64) * span - (span - 3.0)).astype(dtype)  # far vertex at 3
-    shape = (5,) * dim
+    """The cube spanning exactly 2^L voxels is rasterised exactly; one lattice unit more is
+    outside the window."""
+    positions, simplices, shape = bit_budget_cube(dim, dtype)
     setup = tetvox.setup_simplices(positions, simplices)
     expected_simplices = ref.setup_simplices(positions, simplices, K)
     assert_setup_matches(setup, expected_simplices)
@@ -221,19 +251,30 @@ def test_bit_budget_boundary(dim: int, dtype: type[np.floating]) -> None:
     np.testing.assert_array_equal(tetvox.count_claims(setup, shape), expected.claims)
     np.testing.assert_allclose(bary, expected.pi[..., 1:], rtol=0, atol=PI_ATOL[dtype])
 
-    beyond = positions.copy()
-    beyond[(1 << dim) - 1, 0] += dtype(2.0**-K)
-    assert (tetvox.setup_simplices(beyond, simplices).status == SimplexStatus.OUTSIDE_WINDOW).all()
+    wider = tetvox.setup_simplices(one_lattice_unit_wider(positions), simplices)
+    assert (wider.status == SimplexStatus.OUTSIDE_WINDOW).all()
+
+
+def snap_range_segment(
+    dtype: type[np.floating],
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.int32], tuple[int, ...]]:
+    """The segment from -2^(62 - K), the end of the snap range, to 3, and a grid shape."""
+    bound = dtype(2.0 ** (ref.SNAP_RANGE_BITS - K))
+    return np.array([[-bound], [3.0]], dtype=dtype), np.array([[0, 1]], np.int32), (5,)
+
+
+def next_beyond_snap_range(positions: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    """`positions` of `snap_range_segment` with its first vertex at the next value below."""
+    beyond: npt.NDArray[np.floating] = positions.copy()
+    beyond[0, 0] = np.nextafter(positions[0, 0], positions.dtype.type(-np.inf))
+    return beyond
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_snap_range_boundary_1d(dtype: type[np.floating]) -> None:
     """In 1D the snap range |v| <= 2^(62 - k) binds before the window (ADR 0010): a segment from
     -2^(62 - k) is rasterised exactly near its far end; the next representable value is outside."""
-    bound = dtype(2.0 ** (ref.SNAP_RANGE_BITS - K))
-    positions = np.array([[-bound], [3.0]], dtype=dtype)
-    segment = np.array([[0, 1]], np.int32)
-    shape = (5,)
+    positions, segment, shape = snap_range_segment(dtype)
     setup = tetvox.setup_simplices(positions, segment)
     expected_simplices = ref.setup_simplices(positions, segment, K)
     assert_setup_matches(setup, expected_simplices)
@@ -243,9 +284,8 @@ def test_snap_range_boundary_1d(dtype: type[np.floating]) -> None:
     np.testing.assert_array_equal(simplex_id, expected.owner)
     np.testing.assert_allclose(bary, expected.pi[..., 1:], rtol=0, atol=PI_ATOL[dtype])
 
-    beyond = positions.copy()
-    beyond[0, 0] = np.nextafter(-bound, dtype(-np.inf))
-    assert tetvox.setup_simplices(beyond, segment).status[0] == SimplexStatus.OUTSIDE_WINDOW
+    beyond = tetvox.setup_simplices(next_beyond_snap_range(positions), segment)
+    assert beyond.status[0] == SimplexStatus.OUTSIDE_WINDOW
 
 
 @pytest.mark.parametrize("snap_bits", [-1, tetvox.MAX_SNAP_BITS + 1])
@@ -322,6 +362,38 @@ def test_out_arrays_are_reused() -> None:
     simplex_id, bary = tetvox.rasterize(setup, (3, 3, 3), out=out)
     assert simplex_id is out[0] and bary is out[1]
     assert (simplex_id[2] == -1).all() and not bary[2].any()  # every element is written
+
+
+def test_torch_cpu_tensors_give_torch_outputs() -> None:
+    """torch CPU tensors run on the CPU backend and the outputs are allocated as tensors
+    (ADR 0012)."""
+    torch = pytest.importorskip("torch")
+    positions, simplices, shape = SMALL["3d_jittered"]
+    expected_id, expected_bary = tetvox.rasterize(
+        tetvox.setup_simplices(positions, simplices), shape
+    )
+    setup = tetvox.setup_simplices(torch.from_numpy(positions), torch.from_numpy(simplices))
+    assert tetvox.count_skipped(setup) == tetvox.SkippedSimplices(0, 0)
+    simplex_id, bary = tetvox.rasterize(setup, shape)
+    assert isinstance(simplex_id, torch.Tensor) and isinstance(bary, torch.Tensor)
+    assert np.asarray(bary).dtype == expected_bary.dtype
+    assert np.asarray(simplex_id).tobytes() == expected_id.tobytes()
+    assert np.asarray(bary).tobytes() == expected_bary.tobytes()
+
+
+def test_torch_is_optional() -> None:
+    """tetvox does not import torch, and works where torch cannot be imported (ADR 0001)."""
+    code = """
+import sys
+import numpy as np
+import tetvox
+assert "torch" not in sys.modules
+sys.modules["torch"] = None  # `import torch` now raises ImportError
+setup = tetvox.setup_simplices(np.array([[0.0], [2.0]]), np.array([[0, 1]], np.int32))
+assert tetvox.locate(setup, (3,)).tolist() == [0, 0, -1]
+assert tetvox.count_skipped(setup) == (0, 0)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def atlas_grid_shape(positions: npt.NDArray[np.floating]) -> tuple[int, int, int]:

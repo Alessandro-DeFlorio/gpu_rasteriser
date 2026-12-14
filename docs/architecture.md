@@ -3,9 +3,11 @@
 Status: prototype. Built: the build chain (C++ package plus optional Python module, with or
 without CUDA), the atlas loader, the shared header of per-element procedures and the CPU backend of
 the rasterisation ops 1–6 of ADR 0009, for meshes of dimension D = 1, 2 and 3 (segments,
-triangles, tetrahedra; ADR 0010), with bindings and Python wrappers. Decided but not built: the
-CUDA backend, ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005, R2 and its
-addendum) and the deformation prior.
+triangles, tetrahedra; ADR 0010), with bindings and Python wrappers. On branch `cuda-backend`
+(phase 1 of brief I1, awaiting review): the CUDA backend of ops 1–6 (ADR 0012) with the first K3
+launcher; the launcher choice, tuning and the C++ example are phases 2 and 3. Decided but not
+built: ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005, R2 and its addendum) and
+the deformation prior.
 
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
@@ -17,11 +19,15 @@ addendum) and the deformation prior.
      CPU backend, and from users' own `.cu` files. Each procedure is written once for every D.
      `types.hpp` holds the view structs (`MeshView<T, D>`, `SimplexSetupView<T, D>`),
      `GridShape<D>`, `SimplexStatus`, the concepts `Real` and `SupportedDim`, `default_snap_bits`
-     and the bit budget per D (`int64_budget_bits<D>`, `window_bits<D>`); `cpu.hpp` (and later
-     `cuda.hpp`) declare the array ops.
+     and the bit budget per D (`int64_budget_bits<D>`, `window_bits<D>`); `cpu.hpp` and `cuda.hpp`
+     declare the array ops. `cuda.hpp` includes `<cuda_runtime_api.h>`, is installed in every
+     configuration and stops with `#error` in a CPU-only build (ADR 0012).
    - `csrc/src/`: kernels and host launchers, compiled into `tetvox_core`, which is exported as the
      CMake target `tetvox::tetvox` (`find_package(tetvox)` or `add_subdirectory`). Consumers of a
-     CUDA build enable CUDA and choose the cudart flavour themselves.
+     CUDA build enable CUDA and choose the cudart flavour themselves. `cpu.cpp` and `cuda.cu` hold
+     the two backends; the private header `common.hpp` (not installed) holds what both need beyond
+     the public procedures: the argument checks and their messages, the per-simplex setup body,
+     voxel and row indexing, the grid-clipped box and the `simplex_id` validity test.
    - Two backends with one contract (ADR 0007): `tetvox::cpu::*` (C++, OpenMP if found) and
      `tetvox::cuda::*` (kernels, `cudaStream_t`). Both call the same shared header, so their outputs
      are bit-identical. Build option `TETVOX_ENABLE_CUDA` (default ON; OFF gives a CPU-only build),
@@ -29,8 +35,17 @@ addendum) and the deformation prior.
      templates `<Real T, std::size_t D>` explicitly instantiated for float and double and for D = 1,
      2, 3; outputs follow the input dtype (ADR 0008–0010). The CUDA twin of each op adds only a
      trailing `cudaStream_t`. Both backends run the same per-row procedure (`row_span`, rows along
-     the last axis D − 1): the CPU with OpenMP over simplices (built), the GPU with K3 (one row per
-     work item; how rows reach threads is chosen by benchmark in the CUDA item, ADR 0010).
+     the last axis D − 1): the CPU with OpenMP over simplices, the GPU with K3 (one row per work
+     item). Rows currently reach threads through launcher (a) of ADR 0010 D1 (count the box rows,
+     scan, read the total back, one thread per row with a binary search); the other candidates are
+     built and benchmarked in phase 2 of the CUDA item before one is chosen.
+   - CUDA contract (ADR 0012, `rasteriser-cuda.md`): an op runs on the calling thread's current
+     device and queues its work on the caller's stream. `count_claims` never waits; the other ops
+     wait for the stream once, to validate on the device (`setup_simplices`, `barycentrics`), to
+     read a result (`count_skipped`) or to read the row total (`locate`, `rasterize`, launcher (a)
+     only). Invalid arguments throw `std::invalid_argument` before anything is written; a CUDA
+     failure throws `std::runtime_error`. Temporaries come from `cudaMallocAsync` on the stream.
+     Every kernel is one template, `for_each_kernel<Body>`, instantiated with a functor per op.
    - `examples/cpp/`: a stand-alone consumer of the installed package, built and run by
      `scripts/check.sh`; it rasterises a Kuhn cube in 1D, 2D and 3D.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
@@ -39,11 +54,18 @@ addendum) and the deformation prior.
 2. **Bindings** (`csrc/bindings/module.cpp`), built only with `TETVOX_BUILD_PYTHON` (ON under
    scikit-build, OFF in a plain CMake build). Links cudart statically (ADR 0001). A
    nanobind module `tetvox._core` taking DLPack arrays (`nb::ndarray`), so numpy, torch, cupy and
-   others work (ADR 0001). One binding per dtype (and later backend) reads D from the array shapes
-   and calls the matching instantiation (ADR 0010).
+   others work (ADR 0001). One binding per backend and dtype reads D from the array shapes and
+   calls the matching instantiation (ADR 0010); nanobind picks the overload from the arrays' device
+   and dtype, so mixing CPU and CUDA arrays is a `TypeError`. Every binding ends with an integer
+   `stream` (a raw `cudaStream_t`; the CPU overloads ignore it). The CUDA overloads, compiled only
+   in a CUDA build, check that all arrays are on one device (`ValueError`), make it current for the
+   call and restore the previous one (ADR 0012).
 3. **Python package** (`src/tetvox/`). Thin: one wrapper per C++ op with the same name, taking
-   arrays (not `SimplexMesh`), with `out=` and allocation in the input's framework; dispatch on
-   device, dtype and D happens in `_core` (ADR 0009, 0010). Plus the generic container
+   arrays (not `SimplexMesh`), with `out=` and, without it, allocation for numpy arrays and torch
+   tensors (on the input's device; other frameworks pass `out=`); dispatch on device, dtype and D
+   happens in `_core` (ADR 0009, 0010). Each op takes `stream: int | None = None`: `None` is
+   torch's current stream of the device for torch CUDA tensors, else stream 0 (ADR 0012). torch
+   stays optional and is never imported by tetvox. Plus the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
    (`samseg.py`, holding a `SimplexMesh` plus samseg model data), and an optional torch autograd
    wrapper later.

@@ -3,15 +3,25 @@
 Each function wraps the C++ op of the same name. Arrays are passed through without conversion; a
 wrong dtype, layout, device or number of array dimensions raises `TypeError`, and invalid values
 (including shapes that disagree with the simplex dimension) raise `ValueError` (ADR 0008). With
-`out=None` the outputs are allocated as numpy arrays; other frameworks pass `out=`.
+`out=None` the outputs are allocated for numpy arrays and for torch tensors, on the device of the
+input; other frameworks pass `out=`.
 
 Every op works for D = 1, 2 and 3 (segments, triangles, tetrahedra); D is read from the arrays.
 Grids are in voxel index space: voxel (i_0, ..., i_{D-1}) has its centre at that integer point, and
 position column d is grid axis d (C order, the last axis fastest; ADR 0007, 0010).
+
+The backend follows the arrays (ADR 0012): CPU arrays run on the CPU, CUDA arrays (all on one
+device, `ValueError` otherwise) on that device, with bit-identical results. A CUDA op queues its
+work on `stream`, a raw `cudaStream_t` handle; `None` means the current stream of the device for
+torch tensors (so the ops follow `with torch.cuda.stream(s):`) and the default stream 0 for other
+frameworks. CPU ops ignore `stream`. Outputs are complete once the stream has run: read them on
+the same stream, or synchronise it first. A CUDA failure raises `RuntimeError`.
 """
 
+import sys
 from dataclasses import dataclass
 from enum import IntEnum
+from types import ModuleType
 from typing import Any, Final, Generic, NamedTuple
 
 import numpy as np
@@ -84,11 +94,43 @@ def _arrays(setup: SimplexSetup[F]) -> _SetupArrays[F]:
     return (s.normals, s.offsets, s.fractions, s.bary_scale, s.box_lo, s.box_hi, s.status)
 
 
-def _empty(like: object, shape: tuple[int, ...], dtype: npt.DTypeLike) -> npt.NDArray[Any]:
-    """An uninitialised output array in the framework of `like` (numpy only for now)."""
+def _torch_of(array: object) -> ModuleType | None:
+    """The torch module if `array` is a torch tensor, else None.
+
+    torch is optional and never imported here: a tensor can only come from a caller who has
+    imported it.
+    """
+    torch = sys.modules.get("torch")
+    return torch if torch is not None and isinstance(array, torch.Tensor) else None
+
+
+def _empty(
+    like: npt.NDArray[Any], shape: tuple[int, ...], dtype: npt.DTypeLike | None = None
+) -> npt.NDArray[Any]:
+    """An uninitialised output in the framework of `like` and on its device: numpy or torch.
+
+    `dtype` is a numpy dtype; `None` means the dtype of `like`.
+    """
     if isinstance(like, np.ndarray):
-        return np.empty(shape, dtype=dtype)
-    raise TypeError(f"cannot allocate outputs for {type(like).__name__}; pass out=")
+        return np.empty(shape, dtype=like.dtype if dtype is None else dtype)
+    torch = _torch_of(like)
+    if torch is None:
+        raise TypeError(f"cannot allocate outputs for {type(like).__name__}; pass out=")
+    torch_dtype = like.dtype if dtype is None else getattr(torch, np.dtype(dtype).name)
+    out: npt.NDArray[Any] = torch.empty(shape, dtype=torch_dtype, device=like.device)
+    return out
+
+
+def _stream(like: npt.NDArray[Any], stream: int | None) -> int:
+    """The `cudaStream_t` handle of a call (ADR 0012): `stream` if given, else the current stream
+    of the device of a torch CUDA tensor, else the default stream 0."""
+    if stream is not None:
+        return stream
+    torch = _torch_of(like)
+    if torch is not None and like.is_cuda:  # type: ignore[attr-defined]  # a tensor, not an array
+        handle: int = torch.cuda.current_stream(like.device).cuda_stream
+        return handle
+    return 0
 
 
 def _dim(setup: SimplexSetup[F]) -> int:
@@ -102,6 +144,7 @@ def setup_simplices(
     *,
     snap_bits: int = DEFAULT_SNAP_BITS,
     out: SimplexSetup[F] | None = None,
+    stream: int | None = None,
 ) -> SimplexSetup[F]:
     """Snap the vertices to 2**-snap_bits voxel, classify every simplex and compute its record.
 
@@ -115,6 +158,7 @@ def setup_simplices(
             the window of voxels a simplex may span (ADR 0008, 0010).
         out: a `SimplexSetup` for T simplices of dimension D, of the dtype of `positions`, to write
             into.
+        stream: the CUDA stream of the call (module docstring); the same for every op.
 
     Returns:
         The record (`out` if given). Count skipped simplices with `count_skipped`.
@@ -124,19 +168,21 @@ def setup_simplices(
         out = SimplexSetup(
             normals=_empty(positions, (num, dim + 1, dim), np.int64),
             offsets=_empty(positions, (num, dim + 1), np.int64),
-            fractions=_empty(positions, (num, dim + 1), positions.dtype),
-            bary_scale=_empty(positions, (num,), positions.dtype),
+            fractions=_empty(positions, (num, dim + 1)),
+            bary_scale=_empty(positions, (num,)),
             box_lo=_empty(positions, (num, dim), np.int64),
             box_hi=_empty(positions, (num, dim), np.int64),
             status=_empty(positions, (num,), np.uint8),
         )
-    _core.setup_simplices(positions, simplices, snap_bits, *_arrays(out))
+    _core.setup_simplices(
+        positions, simplices, snap_bits, *_arrays(out), _stream(positions, stream)
+    )
     return out
 
 
-def count_skipped(setup: SimplexSetup[F]) -> SkippedSimplices:
+def count_skipped(setup: SimplexSetup[F], *, stream: int | None = None) -> SkippedSimplices:
     """Number of inverted (or degenerate) and out-of-window simplices in `setup`."""
-    inverted, outside_window = _core.count_skipped(setup.status)
+    inverted, outside_window = _core.count_skipped(setup.status, _stream(setup.status, stream))
     return SkippedSimplices(inverted, outside_window)
 
 
@@ -145,10 +191,11 @@ def locate(
     shape: tuple[int, ...],
     *,
     out: npt.NDArray[np.int32] | None = None,
+    stream: int | None = None,
 ) -> npt.NDArray[np.int32]:
     """The simplex owning each voxel centre: `shape` (D extents) int32, -1 where none does."""
     simplex_id = _empty(setup.status, shape, np.int32) if out is None else out
-    _core.locate(*_arrays(setup), simplex_id)
+    _core.locate(*_arrays(setup), simplex_id, _stream(setup.status, stream))
     return simplex_id
 
 
@@ -157,6 +204,7 @@ def barycentrics(
     simplex_id: npt.NDArray[np.int32],
     *,
     out: npt.NDArray[F] | None = None,
+    stream: int | None = None,
 ) -> npt.NDArray[F]:
     """Barycentrics pi_1..pi_D of each voxel centre in the simplex `simplex_id` names.
 
@@ -165,8 +213,8 @@ def barycentrics(
         `simplex_id` from `locate`.
     """
     shape = (*simplex_id.shape, _dim(setup))
-    bary = _empty(simplex_id, shape, setup.fractions.dtype) if out is None else out
-    _core.barycentrics(*_arrays(setup), simplex_id, bary)
+    bary = _empty(setup.fractions, shape) if out is None else out
+    _core.barycentrics(*_arrays(setup), simplex_id, bary, _stream(setup.status, stream))
     return bary
 
 
@@ -175,6 +223,7 @@ def rasterize(
     shape: tuple[int, ...],
     *,
     out: tuple[npt.NDArray[np.int32], npt.NDArray[F]] | None = None,
+    stream: int | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[F]]:
     """`locate` and `barycentrics` in one pass, equal to them bit for bit.
 
@@ -185,9 +234,9 @@ def rasterize(
     if out is None:
         out = (
             _empty(setup.status, shape, np.int32),
-            _empty(setup.status, (*shape, _dim(setup)), setup.fractions.dtype),
+            _empty(setup.fractions, (*shape, _dim(setup))),
         )
-    _core.rasterize(*_arrays(setup), *out)
+    _core.rasterize(*_arrays(setup), *out, _stream(setup.status, stream))
     return out
 
 
@@ -196,9 +245,10 @@ def count_claims(
     shape: tuple[int, ...],
     *,
     out: npt.NDArray[np.int32] | None = None,
+    stream: int | None = None,
 ) -> npt.NDArray[np.int32]:
     """Diagnostic: how many simplices claim each voxel centre, `shape` int32; 1 where a mesh
     tiles."""
     claims = _empty(setup.status, shape, np.int32) if out is None else out
-    _core.count_claims(*_arrays(setup), claims)
+    _core.count_claims(*_arrays(setup), claims, _stream(setup.status, stream))
     return claims
