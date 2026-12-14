@@ -108,25 +108,35 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 - doing — First CUDA backend for ops 1–6 (ADR 0009, 0010, 0012), for D = 1, 2, 3, stream as the
   last parameter, bit-identical to the CPU backend. Brief `docs/briefs/I1-cuda-backend.md`
   (implementer agent, three phases with owner review gates, branch `cuda-backend`).
-  - Phase 1, correct GPU ops with launcher (a): **built 2026-12-14, not yet reviewed or
-    committed.** `tetvox/cuda.hpp`, `csrc/src/cuda.cu`, shared helpers in `csrc/src/common.hpp`,
-    CUDA bindings with a stream and a device guard, `stream=` and torch allocation in the Python
-    wrappers, `tests/test_raster_cuda.py` (96 tests: 95 pass, the two-GPU one is skipped),
-    `scripts/kernel_stats.py`. Outputs equal the CPU's bit for bit for D = 1, 2, 3 and both dtypes,
-    including the five distinct atlas meshes, which are owned exactly once on the GPU. No kernel
-    uses local memory. Adult atlas, float32, medians: `setup_simplices` 0.65 ms, `rasterize`
-    5.98 ms, both 6.22 ms (CPU in the same run: 5.1 and 24.6 ms). Facts, the kernel table and the
-    timings are in `docs/knowledge/rasteriser-cuda.md`. Three points wait for the owner (Open
-    questions, "CUDA backend, phase 1").
+  - Phase 1, correct GPU ops with launcher (a): **reviewed and committed (f4cd426, 2026-12-14);
+    fix round done.** `tetvox/cuda.hpp`, `csrc/src/cuda.cu`, shared helpers in
+    `csrc/src/common.hpp`, CUDA bindings with a stream and a device guard, `stream=` and torch
+    allocation in the Python wrappers, `tests/test_raster_cuda.py` (105 tests: 103 pass, the two
+    that need two GPUs are skipped), `scripts/kernel_stats.py`. Outputs equal the CPU's bit for
+    bit for D = 1, 2, 3 and both dtypes, including the five distinct atlas meshes, which are owned
+    exactly once on the GPU. No kernel uses local memory. Adult atlas, float32, medians:
+    `setup_simplices` 0.65 ms, `rasterize` 5.98 ms, both 6.22 ms (CPU in the same run: 5.1 and
+    24.6 ms). Facts, the kernel table and the timings are in `docs/knowledge/rasteriser-cuda.md`.
+    Fix round (owner answers and review findings): tensors that require grad raise `TypeError`
+    (ADR 0012, amendment 1); the binding switches device only when needed and restores the
+    previous one only if it has a context (amendment 2); outputs allocated for an explicit
+    `stream` are recorded on it with torch; a negative simplex count is an empty mesh, as on the
+    CPU; the stream test keeps its stream busy with `torch.cuda._sleep` instead of relying on a
+    slow kernel. Not testable on the dev laptop (one GPU): the `ValueError` for arrays on
+    different CUDA devices, and the device switch and restore (their two tests are written and
+    skipped, never run).
   - Phase 2, todo: build the K3 launcher candidates side by side and benchmark them (ADR 0010 D1:
     readback + one thread per row; persistent blocks over row chunks with a device counter;
     persistent blocks over simplex batches with a block-local scan), on the adult atlas at its
     template grid and at 256³, on 2D meshes and in a deformation loop, then draft ADR 0013. Try the
     division-free empty-row reject in `row_span` (D2; keep it if the CPU does not slow down). Chunk
     size and threads per block as named compile-time constants, blocks from the occupancy query,
-    tests with two chunk sizes (D4).
+    tests with two chunk sizes (D4). `threads_per_block = 256` is kept by the owner until this
+    phase tunes it (64 to 256 measure the same, 512 is slower).
   - Phase 3, todo (after the owner picks the launcher): keep the winner, extend `examples/cpp/` to
-    run the CUDA ops on the Kuhn cubes (ADR 0004), README.
+    run the CUDA ops on the Kuhn cubes (ADR 0004), README. If launcher (a) wins, decide here (or
+    in phase 2) what happens to work larger than one launch (more than 2³¹ − 1 blocks): it throws
+    `std::runtime_error` today, left as it is by the owner until the launcher is chosen.
 
 ## Next
 - todo — `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,
@@ -180,23 +190,10 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
      `invalid_argument`; recommended, and built that way) or a documented precondition? The box
      condition was added while building: without it a wrong id can overflow int64 in
      `plane_values`.
-  3. torch tensors with `requires_grad=True` passed to plain ops: provisionally they fail in the
-     DLPack export (recommended; the alternative is a silent detach in the wrapper). **Found
-     2026-12-14: they do not fail.** nanobind 3.1.0 falls back to `torch.utils.dlpack.to_dlpack`,
-     which exports without the check, so today the ops run on the data and return tensors without
-     a graph, on both backends (`rasteriser-cuda.md`). Rejecting needs a check in the Python
-     wrappers; see "CUDA backend, phase 1" below.
+  3. Settled 2026-12-14 (ADR 0012, amendment 1): torch tensors with `requires_grad=True` passed
+     to plain ops raise `TypeError` in the Python wrappers ("... requires grad; pass
+     tensor.detach()"), for inputs, setup fields and `out=`, on both backends. The DLPack export
+     alone does not stop them: nanobind 3.1.0 falls back to `torch.utils.dlpack.to_dlpack`
+     (`rasteriser-cuda.md`).
   4. Settled 2026-11-24: `f_j ∈ [0, 1]` (ADR 0008 is right; ADR 0009's table corrected). Exact in
      float32 for `snap_bits ≤ 24` (`rasteriser-cpu.md`).
-- CUDA backend, phase 1 (2026-12-14): built provisionally as noted, for the owner to decide.
-  1. `requires_grad=True` tensors (deferred item 3 above): reject them in the Python wrappers
-     (which exception, and for which arguments), or accept them and document that the ops ignore
-     the graph. Nothing was added either way, and no test covers it.
-  2. `threads_per_block = 256` for every kernel: a starting value. 64 to 256 measure the same and
-     512 is slower (`rasteriser-cuda.md`); phase 2 tunes it with the launcher.
-  3. Work larger than one launch (more than 2³¹ − 1 blocks, about 5.5·10¹¹ rows at 256 threads;
-     only launcher (a) on a heavily overlapping mesh could reach it): `std::runtime_error` today.
-     The alternatives are several launches or a documented precondition; launchers (b) and (c)
-     have no such limit, so this may disappear with the choice of launcher.
-  Not testable on the dev laptop (one GPU): the `ValueError` for arrays on different CUDA devices
-  and the switch to a non-current device.

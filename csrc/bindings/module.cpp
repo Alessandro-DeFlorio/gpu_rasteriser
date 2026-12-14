@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
 #include <tuple>
 #include <utility>
 
@@ -23,6 +22,7 @@
 #include "tetvox/cpu.hpp"
 #include "tetvox/device.hpp"
 #if TETVOX_CUDA_ENABLED
+#include "cuda_device_scope.hpp"
 #include "tetvox/cuda.hpp"
 #endif
 
@@ -65,6 +65,7 @@ struct Cpu {
   struct Scope {
     template <class... Arrays>
     explicit Scope(const Arrays&...) {}
+    void restore() {}
   };
 
   template <class T, std::size_t D>
@@ -103,29 +104,20 @@ struct Cpu {
 struct Cuda {
   using Device = nb::device::cuda;
 
-  // Checks that the arrays of a call are on one CUDA device (ValueError otherwise), makes that
-  // device current, and restores the previous one at the end of the call (ADR 0012).
-  class Scope {
+  // Runs a call on the CUDA device of its arrays, which must all be on one device (ValueError
+  // otherwise). A binding calls restore() after its op (ADR 0012).
+  class Scope : public tetvox::bindings::DeviceScope {
    public:
-    template <class First, class... Rest>
-    explicit Scope(const First& first, const Rest&... rest) {
-      require(((rest.device_id() == first.device_id()) && ...),
-              "the arrays are on different CUDA devices");
-      check(cudaGetDevice(&previous_));
-      check(cudaSetDevice(first.device_id()));
-    }
-    ~Scope() { cudaSetDevice(previous_); }
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
+    template <class... Arrays>
+    explicit Scope(const Arrays&... arrays) : DeviceScope(common_device(arrays...)) {}
 
    private:
-    static void check(cudaError_t status) {
-      if (status != cudaSuccess) {
-        throw std::runtime_error(std::string("CUDA error: ") + cudaGetErrorString(status));
-      }
+    template <class First, class... Rest>
+    static int common_device(const First& first, const Rest&... rest) {
+      require(((rest.device_id() == first.device_id()) && ...),
+              "the arrays are on different CUDA devices");
+      return first.device_id();
     }
-
-    int previous_ = 0;
   };
 
   static cudaStream_t handle(std::uintptr_t stream) {
@@ -272,9 +264,10 @@ void bind_ops(nb::module_& m) {
           const tetvox::MeshView<T, D> mesh{positions.data(), simplices.data(),
                                             static_cast<int64_t>(positions.shape(0)),
                                             out.num_simplices};
-          const Scope scope(positions, simplices, normals, offsets, fractions, bary_scale, box_lo,
-                            box_hi, status);
+          Scope scope(positions, simplices, normals, offsets, fractions, bary_scale, box_lo, box_hi,
+                      status);
           Backend::setup_simplices(mesh, snap_bits, out, stream);
+          scope.restore();
         });
       },
       std::make_tuple(nb::arg("positions").noconvert(), nb::arg("simplices").noconvert(),
@@ -290,9 +283,9 @@ void bind_ops(nb::module_& m) {
           const auto s =
               make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
           const auto shape = grid_shape<D>(simplex_id, grid_ndim_message);
-          const Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status,
-                            simplex_id);
+          Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status, simplex_id);
           Backend::locate(s, shape, simplex_id.data(), stream);
+          scope.restore();
         });
       },
       std::tuple<>{}, std::make_tuple(nb::arg("simplex_id").noconvert()));
@@ -308,9 +301,10 @@ void bind_ops(nb::module_& m) {
               make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
           const auto shape = grid_shape<D>(simplex_id, grid_ndim_message);
           require_bary_shape(shape, bary);
-          const Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status,
-                            simplex_id, bary);
+          Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status, simplex_id,
+                      bary);
           Backend::barycentrics(s, shape, simplex_id.data(), bary.data(), stream);
+          scope.restore();
         });
       },
       std::tuple<>{},
@@ -327,9 +321,10 @@ void bind_ops(nb::module_& m) {
               make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
           const auto shape = grid_shape<D>(simplex_id, grid_ndim_message);
           require_bary_shape(shape, bary);
-          const Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status,
-                            simplex_id, bary);
+          Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status, simplex_id,
+                      bary);
           Backend::rasterize(s, shape, simplex_id.data(), bary.data(), stream);
+          scope.restore();
         });
       },
       std::tuple<>{},
@@ -344,9 +339,9 @@ void bind_ops(nb::module_& m) {
           const auto s =
               make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
           const auto shape = grid_shape<D>(claims, grid_ndim_message);
-          const Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status,
-                            claims);
+          Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi, status, claims);
           Backend::count_claims(s, shape, claims.data(), stream);
+          scope.restore();
         });
       },
       std::tuple<>{}, std::make_tuple(nb::arg("claims").noconvert()));
@@ -357,10 +352,11 @@ void bind_backend(nb::module_& m) {
   m.def(
       "count_skipped",
       [](Status<const uint8_t, typename Backend::Device> status, std::uintptr_t stream) {
-        const typename Backend::Scope scope(status);
+        typename Backend::Scope scope(status);
         const tetvox::SkippedSimplices s =
             Backend::count_skipped(reinterpret_cast<const tetvox::SimplexStatus*>(status.data()),
                                    static_cast<int64_t>(status.shape(0)), stream);
+        scope.restore();
         return std::make_tuple(s.inverted, s.outside_window);
       },
       nb::arg("status").noconvert(), nb::arg("stream"), nb::call_guard<nb::gil_scoped_release>());

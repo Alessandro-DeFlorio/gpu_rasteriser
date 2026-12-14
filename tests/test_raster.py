@@ -1,5 +1,6 @@
 """CPU rasterisation ops (ADR 0006-0010) against the exact reference and invariants, in 1D-3D."""
 
+import dataclasses
 import subprocess
 import sys
 from pathlib import Path
@@ -379,6 +380,39 @@ def test_torch_cpu_tensors_give_torch_outputs() -> None:
     assert np.asarray(bary).dtype == expected_bary.dtype
     assert np.asarray(simplex_id).tobytes() == expected_id.tobytes()
     assert np.asarray(bary).tobytes() == expected_bary.tobytes()
+
+
+def assert_tensors_requiring_grad_rejected(device: str) -> None:
+    """Every op refuses a torch tensor that requires grad, as an input, as a field of a setup and
+    as `out=`: the ops record no graph (ADR 0012)."""
+    torch = pytest.importorskip("torch")
+    positions, simplices = (torch.from_numpy(a).to(device) for a in kuhn_cube())
+    shape = (3, 3, 3)
+    setup = tetvox.setup_simplices(positions, simplices)
+    simplex_id, bary = tetvox.rasterize(setup, shape)
+    tracked = dataclasses.replace(setup, fractions=torch.clone(setup.fractions).requires_grad_())
+    tracked_bary = torch.clone(bary).requires_grad_()
+
+    with pytest.raises(TypeError, match=r"positions requires grad; pass tensor\.detach\(\)"):
+        tetvox.setup_simplices(torch.clone(positions).requires_grad_(), simplices)
+    with pytest.raises(TypeError, match="a field of out requires grad"):
+        tetvox.setup_simplices(positions, simplices, out=tracked)
+    for op in (tetvox.locate, tetvox.rasterize, tetvox.count_claims):
+        with pytest.raises(TypeError, match="a field of setup requires grad"):
+            op(tracked, shape)
+    with pytest.raises(TypeError, match="a field of setup requires grad"):
+        tetvox.count_skipped(tracked)
+    with pytest.raises(TypeError, match="a field of setup requires grad"):
+        tetvox.barycentrics(tracked, simplex_id)
+    with pytest.raises(TypeError, match="out requires grad"):
+        tetvox.barycentrics(setup, simplex_id, out=tracked_bary)
+    with pytest.raises(TypeError, match="a tensor of out requires grad"):
+        tetvox.rasterize(setup, shape, out=(simplex_id, tracked_bary))
+    tetvox.rasterize(setup, shape, out=(simplex_id, tracked_bary.detach()))  # as the message says
+
+
+def test_torch_tensors_requiring_grad_rejected() -> None:
+    assert_tensors_requiring_grad_rejected("cpu")
 
 
 def test_torch_is_optional() -> None:

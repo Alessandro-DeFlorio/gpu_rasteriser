@@ -3,7 +3,8 @@
 Status: accepted (2026-12-14). Owner answers given while planning the first CUDA backend (ROADMAP
 "Next"). Amends ADR 0009 (which ops synchronise; temporary memory) and settles its "CUDA stream
 handling in Python is settled with the CUDA item". The K3 launcher stays open until the CUDA
-item's benchmark (ADR 0010 D1); its winner gets its own ADR.
+item's benchmark (ADR 0010 D1); its winner gets its own ADR. Amended 2026-12-14 after the review
+of phase 1 (see "Amendments").
 
 ## Decision
 
@@ -15,7 +16,9 @@ ignored for CPU arrays. In C++ the stream stays a required trailing parameter (A
 
 **Device.** The C++ CUDA ops run on the current device; selecting it is the caller's job, as in
 cub and thrust. The Python binding requires every array of a call to be on the same CUDA device
-(`ValueError` otherwise), makes that device current for the call, and restores the previous one.
+(`ValueError` otherwise) and makes that device current for the call if it is not already. After
+the call it makes the previous device current again, but only if it switched and the previous
+device has an active primary context (amendment 2).
 
 **Validation keeps ADR 0008's contract on the GPU.** `setup_simplices` (simplex indices in
 `[0, N)`) and `barycentrics` (the provisional `simplex_id` checks, ROADMAP) validate in a device
@@ -46,6 +49,25 @@ if the benchmark shows a cost.
 - Python tests of the CUDA backend use torch CUDA tensors and skip when torch or a CUDA device is
   missing.
 - Benchmark code that settles a design choice is committed under `benchmarks/`.
+
+## Amendments (2026-12-14, review of phase 1)
+1. **Tensors that require grad are rejected** (owner; settles ROADMAP's deferred question 3). The
+   Python wrappers raise `TypeError` for every torch tensor argument that requires grad: inputs,
+   fields of a `SimplexSetup` and `out=` arrays, on both backends. The message names the argument
+   and ends "requires grad; pass tensor.detach()". The ops record no autograd graph, and the
+   DLPack export does not refuse such a tensor by itself (nanobind 3.1 falls back to
+   `to_dlpack`; `docs/knowledge/rasteriser-cuda.md`). The check uses the torch module the caller
+   has imported; tetvox still never imports torch.
+2. **What the binding restores.** Since CUDA 12, `cudaSetDevice` creates the primary context of
+   the device it selects (84 MiB on the dev GPU for a context alone). Restoring unconditionally
+   would therefore create a context on a GPU the process never used, for example on device 0 when
+   a thread that has touched no device calls an op on `cuda:1` arrays. So the binding calls
+   `cudaSetDevice` only when the arrays' device is not the thread's current one, and afterwards
+   restores the previous device only if that device has an active primary context (read with
+   `cuDevicePrimaryCtxGetState`, found through the runtime so that `_core` does not link the
+   driver library). When the previous device has no context, the thread's current device stays
+   the arrays' device after the call. A restore that fails after a successful op raises
+   `RuntimeError`; after an op that threw, the op's exception is the one reported.
 
 ## Why
 - Following the framework's current stream is what users of torch expect; a fixed default would

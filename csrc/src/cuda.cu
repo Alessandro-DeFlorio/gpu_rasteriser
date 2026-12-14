@@ -24,8 +24,8 @@
 namespace tetvox::cuda {
 namespace {
 
-// Threads per block of every kernel. Provisional: a common starting value, not yet tuned; the
-// launcher benchmark of the CUDA item tunes it (ADR 0010 D4). It does not affect any result.
+// Threads per block of every kernel. A common starting value, kept by the owner (2026-12-14) until
+// the launcher benchmark of the CUDA item tunes it (ADR 0010 D4). It does not affect any result.
 constexpr int threads_per_block = 256;
 
 // Most blocks of one launch: the largest first dimension of a grid of thread blocks (2^31 − 1 on
@@ -52,10 +52,12 @@ __global__ void for_each_kernel(int64_t n, Body body) {
   }
 }
 
-// Queues body(i) for every i in [0, n). Launches nothing when n is 0.
+// Queues body(i) for every i in [0, n). Launches nothing when the range is empty (n <= 0, as a
+// CPU loop over it). Work that needs more than one launch throws: left as it is by the owner
+// (2026-12-14) until the K3 launcher is chosen, since only launcher (a)'s row count can get there.
 template <class Body>
 void for_each(int64_t n, const Body& body, cudaStream_t stream) {
-  if (n == 0) {
+  if (n <= 0) {
     return;
   }
   const int64_t blocks = (n + threads_per_block - 1) / threads_per_block;
@@ -117,7 +119,7 @@ struct FlagInvalid {
 // device and waits for the stream, so the op can throw before it writes anything.
 template <class Valid>
 bool any_invalid(int64_t n, const Valid& valid, cudaStream_t stream) {
-  if (n == 0) {
+  if (n <= 0) {
     return false;
   }
   const Temporary<int> flag(1, stream);
@@ -345,7 +347,7 @@ void raster(const SimplexSetupView<T, D>& s, const GridShape<D>& shape, int32_t*
   if constexpr (Bary) {
     fill_bytes(bary, voxels * static_cast<int64_t>(D), zero_byte, stream);
   }
-  if (s.num_simplices == 0) {
+  if (s.num_simplices <= 0) {
     return;
   }
   const detail::Extents<D> extents = detail::to_extents(shape);
@@ -372,7 +374,7 @@ void setup_simplices(const MeshView<T, D>& mesh, int snap_bits, const SimplexSet
 
 SkippedSimplices count_skipped(const SimplexStatus* status, int64_t num_simplices,
                                cudaStream_t stream) {
-  if (num_simplices == 0) {
+  if (num_simplices <= 0) {
     return SkippedSimplices{0, 0};
   }
   const Temporary<SkippedCounts> counts(1, stream);

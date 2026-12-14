@@ -6,6 +6,7 @@ stands for.
 """
 
 import dataclasses
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
 
@@ -19,6 +20,7 @@ from test_raster import (
     SMALL,
     K,
     assert_barycentrics_valid,
+    assert_tensors_requiring_grad_rejected,
     atlas_grid_shape,
     bit_budget_cube,
     jittered_kuhn_grid,
@@ -39,9 +41,9 @@ pytestmark = pytest.mark.skipif(
 
 S = TypeVar("S", bound=np.generic)
 
-# Side, in voxels, of the cube whose count_claims kernel must still be running when the call
-# returns: each of its 6 threads tests SLOW_SIDE^3 voxels, which takes far longer than the call.
-SLOW_SIDE = 192
+# Cycles of `torch.cuda._sleep` that keep a stream busy for about 0.1 s on the dev GPU (0.4 ns per
+# cycle, measured): a thousand times longer than the few host statements a test runs meanwhile.
+BUSY_CYCLES = 250_000_000
 
 
 def to_gpu(array: npt.NDArray[S], device: str = "cuda") -> npt.NDArray[S]:
@@ -60,6 +62,25 @@ def gpu_kuhn_cube(dim: int = 3) -> tuple[npt.NDArray[np.float32], npt.NDArray[np
     """`kuhn_cube` on the GPU."""
     positions, simplices = kuhn_cube(dim)
     return to_gpu(positions), to_gpu(simplices)
+
+
+def keep_busy(stream: object) -> None:
+    """Queues about 0.1 s of work on a torch stream; returns at once."""
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(BUSY_CYCLES)
+
+
+def active_bytes() -> int:
+    """Bytes of torch's CUDA memory blocks that are in use or held back from reuse."""
+    current: int = torch.cuda.memory_stats()["active_bytes.all.current"]
+    return current
+
+
+def collect_dropped_blocks() -> None:
+    """Waits for every stream, then lets torch take back the dropped blocks it held for a stream:
+    it looks for them only when it allocates."""
+    torch.cuda.synchronize()
+    torch.empty(1, device="cuda")
 
 
 class Outputs(NamedTuple):
@@ -266,23 +287,93 @@ def test_ops_take_an_explicit_stream() -> None:
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_count_claims_is_queued_on_the_stream(explicit: bool) -> None:
-    """count_claims does not wait (ADR 0012): when it returns, its slow kernel is still pending on
-    the stream of the call, given by torch or explicitly, and on no other."""
+    """count_claims does not wait (ADR 0012), and its work is on the stream of the call, given by
+    torch or explicitly. Called on a busy stream, it returns while the stream is still busy, and
+    `out` is still untouched then: the work is queued behind what keeps the stream busy."""
     cube, simplices = kuhn_cube()
-    shape = (SLOW_SIDE,) * 3
-    torch.cuda.synchronize()  # nothing of an earlier test is pending on any stream
+    shape = (3, 3, 3)
+    setup = tetvox.setup_simplices(to_gpu(cube * 3.0), to_gpu(simplices))
+    # The first launch of a kernel in a process loads it, after which a read on another stream
+    # waits for the busy one (docs/knowledge/rasteriser-cuda.md): get that over with.
+    tetvox.count_claims(setup, shape)
+    claims = to_gpu(np.full(shape, 7, np.int32))
+    torch.cuda.synchronize()  # the setup is complete and nothing is pending on any stream
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        setup = tetvox.setup_simplices(to_gpu(cube * SLOW_SIDE), to_gpu(simplices))
-        assert tetvox.count_skipped(setup) == tetvox.SkippedSimplices(0, 0)  # waits for the setup
-        if not explicit:
-            claims = tetvox.count_claims(setup, shape)
+    keep_busy(stream)
     if explicit:
-        claims = tetvox.count_claims(setup, shape, stream=stream.cuda_stream)
-    assert not stream.query()
-    assert torch.cuda.default_stream().query()
+        tetvox.count_claims(setup, shape, out=claims, stream=stream.cuda_stream)
+    else:
+        with torch.cuda.stream(stream):
+            tetvox.count_claims(setup, shape, out=claims)
+    untouched = to_host(claims)  # read on the default stream, which does not wait for `stream`
+    assert not stream.query()  # a call that waited would have returned with the stream idle
+    assert (untouched == 7).all()
     stream.synchronize()
     assert (to_host(claims) == 1).all()
+
+
+@pytest.mark.parametrize(
+    "op", ["setup_simplices", "locate", "barycentrics", "rasterize", "count_claims"]
+)
+def test_outputs_allocated_for_an_explicit_stream_are_recorded_on_it(op: str) -> None:
+    """With an explicit stream, torch is told that the outputs tetvox allocates are written on it
+    (`Tensor.record_stream`): dropped, their memory is held back until that stream has run. On
+    torch's own stream nothing is recorded and the memory is free at once."""
+    positions, simplices = gpu_kuhn_cube()
+    shape = (3, 3, 3)
+    setup = tetvox.setup_simplices(positions, simplices)
+    simplex_id = tetvox.locate(setup, shape)
+    ops: dict[str, Callable[[int | None], object]] = {
+        "setup_simplices": lambda s: tetvox.setup_simplices(positions, simplices, stream=s),
+        "locate": lambda s: tetvox.locate(setup, shape, stream=s),
+        "barycentrics": lambda s: tetvox.barycentrics(setup, simplex_id, stream=s),
+        "rasterize": lambda s: tetvox.rasterize(setup, shape, stream=s),
+        "count_claims": lambda s: tetvox.count_claims(setup, shape, stream=s),
+    }
+    stream = torch.cuda.Stream()
+    collect_dropped_blocks()
+    free = active_bytes()
+
+    out = ops[op](None)
+    del out
+    assert active_bytes() == free
+
+    out = ops[op](stream.cuda_stream)
+    held = active_bytes()
+    assert held > free
+    del out
+    assert active_bytes() == held
+    collect_dropped_blocks()
+    assert active_bytes() == free
+
+
+@pytest.mark.parametrize("default_is_explicit", [False, True])
+def test_an_explicit_stream_handle_names_the_stream_torch_waits_for(
+    default_is_explicit: bool,
+) -> None:
+    """A dropped output is held back while the stream of the call is busy, for a stream torch made
+    and for the default stream, whose handle is 0 (`torch.cuda.ExternalStream(0)` would be a new
+    stream)."""
+    positions, simplices = gpu_kuhn_cube()
+    shape = (3, 3, 3)
+    setup = tetvox.setup_simplices(positions, simplices)
+    streams = [torch.cuda.Stream(), torch.cuda.default_stream()]
+    current, explicit = streams if default_is_explicit else reversed(streams)
+    collect_dropped_blocks()
+    free = active_bytes()
+    with torch.cuda.stream(current):
+        claims = tetvox.count_claims(setup, shape, stream=explicit.cuda_stream)
+        held = active_bytes()
+        keep_busy(explicit)
+        del claims
+        torch.empty(1, device="cuda")  # torch looks for blocks to take back, and finds none
+        assert active_bytes() == held > free
+    collect_dropped_blocks()
+    assert active_bytes() == free
+
+
+def test_tensors_requiring_grad_rejected() -> None:
+    assert_tensors_requiring_grad_rejected("cuda")
 
 
 @pytest.mark.parametrize("snap_bits", [-1, tetvox.MAX_SNAP_BITS + 1])
@@ -380,3 +471,16 @@ def test_arrays_on_two_cuda_devices_rejected() -> None:
     positions, simplices = kuhn_cube()
     with pytest.raises(ValueError, match="different CUDA devices"):
         tetvox.setup_simplices(to_gpu(positions, "cuda:0"), to_gpu(simplices, "cuda:1"))
+
+
+def test_ops_on_another_cuda_device_restore_the_current_one() -> None:
+    """Arrays on a device other than the thread's current one: the ops run there, and afterwards
+    the thread is back on its own device, which is in use (ADR 0012)."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two CUDA devices")
+    positions, simplices, shape = SMALL["3d_rotated_partly_outside"]
+    torch.zeros(1, device="cuda:0")  # device 0 has a context, so it is restored
+    current = torch.cuda.current_device()
+    gpu = run_ops(to_gpu(positions, "cuda:1"), to_gpu(simplices, "cuda:1"), shape)
+    assert torch.cuda.current_device() == current
+    assert_outputs_match(gpu, run_ops(positions, simplices, shape))

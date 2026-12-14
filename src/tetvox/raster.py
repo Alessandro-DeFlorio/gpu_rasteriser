@@ -16,6 +16,13 @@ work on `stream`, a raw `cudaStream_t` handle; `None` means the current stream o
 torch tensors (so the ops follow `with torch.cuda.stream(s):`) and the default stream 0 for other
 frameworks. CPU ops ignore `stream`. Outputs are complete once the stream has run: read them on
 the same stream, or synchronise it first. A CUDA failure raises `RuntimeError`.
+
+torch notes (ADR 0012). The ops record no autograd graph, so a tensor that requires grad is a
+`TypeError`: pass `tensor.detach()`. With an explicit `stream`, the tensors an op allocates are
+registered with torch as used by that stream (`Tensor.record_stream`), so torch does not reuse
+their memory before the stream has run, even if they are dropped early. For the tensors a caller
+passes (inputs and `out=`) that is the caller's job, as for any work on a stream other than
+torch's current one.
 """
 
 import sys
@@ -121,16 +128,56 @@ def _empty(
     return out
 
 
+def _torch_cuda_of(array: npt.NDArray[Any]) -> ModuleType | None:
+    """The torch module if `array` is a torch tensor on a CUDA device, else None."""
+    torch = _torch_of(array)
+    on_cuda = torch is not None and array.is_cuda  # type: ignore[attr-defined]  # a tensor
+    return torch if on_cuda else None
+
+
 def _stream(like: npt.NDArray[Any], stream: int | None) -> int:
     """The `cudaStream_t` handle of a call (ADR 0012): `stream` if given, else the current stream
     of the device of a torch CUDA tensor, else the default stream 0."""
     if stream is not None:
         return stream
-    torch = _torch_of(like)
-    if torch is not None and like.is_cuda:  # type: ignore[attr-defined]  # a tensor, not an array
+    torch = _torch_cuda_of(like)
+    if torch is not None:
         handle: int = torch.cuda.current_stream(like.device).cuda_stream
         return handle
     return 0
+
+
+def _record_stream(stream: int | None, *outputs: npt.NDArray[Any]) -> None:
+    """Tells torch that the outputs an op has just allocated are written on an explicit `stream`.
+
+    torch allocated them on its current stream and reuses the memory of a dropped tensor at once,
+    unless it knows of another stream using it: then it waits for the work that stream holds at
+    that moment. Does nothing for `stream=None` (the op runs on torch's current stream) and for
+    outputs that are not torch CUDA tensors.
+    """
+    torch = _torch_cuda_of(outputs[0])
+    if stream is None or torch is None:
+        return
+    device = outputs[0].device
+    # Handle 0 is the default stream; ExternalStream(0) would make a new stream instead.
+    writer = (
+        torch.cuda.default_stream(device)
+        if stream == 0
+        else torch.cuda.ExternalStream(stream, device=device)
+    )
+    for output in outputs:
+        output.record_stream(writer)  # type: ignore[attr-defined]  # a tensor
+
+
+def _reject_grad(what: str, *arrays: npt.NDArray[Any]) -> None:
+    """Raises `TypeError` if a torch tensor among `arrays` requires grad (ADR 0012).
+
+    The ops record no autograd graph, and without this check such a tensor would be read as if it
+    were detached: nanobind exports it through `to_dlpack`, which does not refuse it.
+    """
+    for array in arrays:
+        if _torch_of(array) is not None and array.requires_grad:  # type: ignore[attr-defined]
+            raise TypeError(f"{what} requires grad; pass tensor.detach()")
 
 
 def _dim(setup: SimplexSetup[F]) -> int:
@@ -163,6 +210,8 @@ def setup_simplices(
     Returns:
         The record (`out` if given). Count skipped simplices with `count_skipped`.
     """
+    _reject_grad("positions", positions)
+    _reject_grad("simplices", simplices)
     if out is None:
         num, dim = simplices.shape[0], positions.shape[1]
         out = SimplexSetup(
@@ -174,6 +223,9 @@ def setup_simplices(
             box_hi=_empty(positions, (num, dim), np.int64),
             status=_empty(positions, (num,), np.uint8),
         )
+        _record_stream(stream, *_arrays(out))
+    else:
+        _reject_grad("a field of out", *_arrays(out))
     _core.setup_simplices(
         positions, simplices, snap_bits, *_arrays(out), _stream(positions, stream)
     )
@@ -182,6 +234,7 @@ def setup_simplices(
 
 def count_skipped(setup: SimplexSetup[F], *, stream: int | None = None) -> SkippedSimplices:
     """Number of inverted (or degenerate) and out-of-window simplices in `setup`."""
+    _reject_grad("a field of setup", *_arrays(setup))
     inverted, outside_window = _core.count_skipped(setup.status, _stream(setup.status, stream))
     return SkippedSimplices(inverted, outside_window)
 
@@ -194,9 +247,14 @@ def locate(
     stream: int | None = None,
 ) -> npt.NDArray[np.int32]:
     """The simplex owning each voxel centre: `shape` (D extents) int32, -1 where none does."""
-    simplex_id = _empty(setup.status, shape, np.int32) if out is None else out
-    _core.locate(*_arrays(setup), simplex_id, _stream(setup.status, stream))
-    return simplex_id
+    _reject_grad("a field of setup", *_arrays(setup))
+    if out is None:
+        out = _empty(setup.status, shape, np.int32)
+        _record_stream(stream, out)
+    else:
+        _reject_grad("out", out)
+    _core.locate(*_arrays(setup), out, _stream(setup.status, stream))
+    return out
 
 
 def barycentrics(
@@ -212,10 +270,15 @@ def barycentrics(
         (*simplex_id.shape, D) in the dtype of `setup`; 0 where `simplex_id` is -1. Pass
         `simplex_id` from `locate`.
     """
-    shape = (*simplex_id.shape, _dim(setup))
-    bary = _empty(setup.fractions, shape) if out is None else out
-    _core.barycentrics(*_arrays(setup), simplex_id, bary, _stream(setup.status, stream))
-    return bary
+    _reject_grad("a field of setup", *_arrays(setup))
+    _reject_grad("simplex_id", simplex_id)
+    if out is None:
+        out = _empty(setup.fractions, (*simplex_id.shape, _dim(setup)))
+        _record_stream(stream, out)
+    else:
+        _reject_grad("out", out)
+    _core.barycentrics(*_arrays(setup), simplex_id, out, _stream(setup.status, stream))
+    return out
 
 
 def rasterize(
@@ -231,11 +294,15 @@ def rasterize(
         simplex_id `shape` int32, -1 where unowned, and bary (*shape, D) pi_1..pi_D in the dtype
         of `setup`, 0 where unowned.
     """
+    _reject_grad("a field of setup", *_arrays(setup))
     if out is None:
         out = (
             _empty(setup.status, shape, np.int32),
             _empty(setup.fractions, (*shape, _dim(setup))),
         )
+        _record_stream(stream, *out)
+    else:
+        _reject_grad("a tensor of out", *out)
     _core.rasterize(*_arrays(setup), *out, _stream(setup.status, stream))
     return out
 
@@ -249,6 +316,11 @@ def count_claims(
 ) -> npt.NDArray[np.int32]:
     """Diagnostic: how many simplices claim each voxel centre, `shape` int32; 1 where a mesh
     tiles."""
-    claims = _empty(setup.status, shape, np.int32) if out is None else out
-    _core.count_claims(*_arrays(setup), claims, _stream(setup.status, stream))
-    return claims
+    _reject_grad("a field of setup", *_arrays(setup))
+    if out is None:
+        out = _empty(setup.status, shape, np.int32)
+        _record_stream(stream, out)
+    else:
+        _reject_grad("out", out)
+    _core.count_claims(*_arrays(setup), out, _stream(setup.status, stream))
+    return out

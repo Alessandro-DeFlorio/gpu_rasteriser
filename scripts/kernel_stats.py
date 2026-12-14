@@ -5,18 +5,30 @@
 Reads the object with the toolkit's `cuobjdump` (docs/knowledge/build.md): `-elf` lists
 `EIATTR_REGCOUNT` and `EIATTR_FRAME_SIZE` per kernel in `.nv.info`, where a non-zero frame size
 means the kernel uses local memory, and `-sass` gives the instructions. The numbers belong to the
-architecture the object was compiled for.
+architecture the object was compiled for. `cuobjdump` is taken from beside the compiler `$CUDACXX`
+names, else from PATH.
 """
 
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-CUOBJDUMP = "/usr/local/cuda/bin/cuobjdump"
 DEFAULT_OBJECT = Path("build/cpp/core/CMakeFiles/tetvox_core.dir/csrc/src/cuda.cu.o")
 # Parts of a demangled kernel name that carry no information in the table.
 NOISE = re.compile(r"^void |tetvox::cuda::|\(anonymous namespace\)::|\(long, .*$")
+
+
+def find_cuobjdump() -> str:
+    """The toolkit's cuobjdump: beside the compiler `$CUDACXX` names, else on PATH."""
+    compiler = os.environ.get("CUDACXX")
+    beside = shutil.which("cuobjdump", path=str(Path(compiler).parent)) if compiler else None
+    tool = beside or shutil.which("cuobjdump")
+    if tool is None:
+        sys.exit("cuobjdump not found: set CUDACXX to the toolkit's nvcc or put cuobjdump on PATH")
+    return tool
 
 
 def run(*command: str) -> str:
@@ -43,17 +55,18 @@ def instruction_counts(sass: str) -> dict[str, int]:
 
 
 def main(path: Path) -> None:
-    elf = run(CUOBJDUMP, "-elf", str(path))
+    cuobjdump = find_cuobjdump()
+    elf = run(cuobjdump, "-elf", str(path))
     registers = attributes(elf, "register count")
-    frames = attributes(elf, "frame size")
-    instructions = instruction_counts(run(CUOBJDUMP, "-sass", str(path)))
+    frames = attributes(elf, "frame size")  # absent for a kernel without a frame
+    instructions = instruction_counts(run(cuobjdump, "-sass", str(path)))
     kernels = sorted(registers)
     demangled = subprocess.run(
         ["c++filt"], input="\n".join(kernels), capture_output=True, text=True, check=True
     ).stdout.splitlines()
     print(f"{'registers':>9} {'frame, B':>8} {'SASS':>5}  kernel")
     for name, kernel in sorted(zip(demangled, kernels, strict=True)):
-        frame = int(frames[kernel], 16)
+        frame = int(frames.get(kernel, "0"), 16)
         print(f"{registers[kernel]:>9} {frame:>8} {instructions[kernel]:>5}  {NOISE.sub('', name)}")
 
 

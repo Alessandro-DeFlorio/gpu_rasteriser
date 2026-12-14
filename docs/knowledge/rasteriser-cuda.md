@@ -1,16 +1,20 @@
 # The CUDA backend (facts, 2026-12-14)
 
 Code: `csrc/include/tetvox/cuda.hpp`, `csrc/src/cuda.cu`, `csrc/src/common.hpp` (helpers shared
-with the CPU backend), the `Cuda` overloads in `csrc/bindings/module.cpp`, `src/tetvox/raster.py`.
+with the CPU backend), the `Cuda` overloads in `csrc/bindings/module.cpp` with their device guard
+`csrc/bindings/cuda_device_scope.hpp`, `src/tetvox/raster.py`.
 Tests: `tests/test_raster_cuda.py` (torch CUDA tensors against the CPU backend). Contract: ADR 0012.
-State: phase 1 of brief `I1-cuda-backend` (ops 1–6 with K3 launcher (a)); the launcher is still
-open (ADR 0010 D1).
+State: phase 1 of brief `I1-cuda-backend` (ops 1–6 with K3 launcher (a)), reviewed, with the fix
+round of the same day; the launcher is still open (ADR 0010 D1).
 
 ## How it is built
 - **One kernel template.** `for_each_kernel<Body>` runs `body(i)` in thread `i`; every op is a
   functor (`SetupSimplex`, `CountRows`, `RasterRow`, `BarycentricsOfVoxel`, `CountClaims`,
   `CountSkipped`, `FlagInvalid<Valid>`) queued by the host function `for_each(n, body, stream)`,
-  which checks the launch with `cudaGetLastError`. Nothing is launched for `n = 0`.
+  which checks the launch with `cudaGetLastError`. Nothing is launched for `n ≤ 0`: a negative
+  simplex count is an empty mesh, as in the CPU loops (`count_skipped` then returns {0, 0}, and
+  `locate`/`rasterize` only clear their outputs). Checked with a scratch C++ program against the
+  CPU ops; Python cannot pass a negative count, so no committed test covers it.
 - **Shared with the CPU** (`csrc/src/common.hpp`, private, not installed): the host argument
   checks and their messages, `voxel_index`, `row_indices`, `Box`/`clipped_box`, `for_each_in_box`,
   `valid_simplex_id`, `valid_vertex` and `setup_simplex_of` (the per-simplex body of
@@ -37,6 +41,16 @@ open (ADR 0010 D1).
   item is invalid (every writer stores the same value), and the flag is read back. Used for the
   simplex indices (`setup_simplices`) and for `simplex_id` (`barycentrics`).
 - **`count_skipped`**: one `atomicAdd` per skipped simplex into two counters, read back.
+- **Device guard of the bindings** (`DeviceScope`, ADR 0012 as amended). The binding reads the
+  thread's current device (`cudaGetDevice`) and calls `cudaSetDevice` only if the arrays are on
+  another one. After the op, `restore()` makes the previous device current again only if the
+  scope switched and that device has an active primary context; otherwise the thread stays on the
+  arrays' device. Both `cudaSetDevice` calls are checked: a failed restore after a successful op
+  raises `RuntimeError`. If the op itself threw, the restore is attempted in the destructor and
+  its own failure is dropped, so the op's exception is the one reported.
+- **Python wrappers.** Every tensor argument is checked for `requires_grad` (`TypeError`). With
+  an explicit `stream`, the torch CUDA outputs a wrapper allocates are passed to
+  `Tensor.record_stream` (below).
 
 ## Which calls wait for the stream
 | Op | Waits | For |
@@ -64,12 +78,15 @@ on another.
   meshes, each on its template grid, and all their outputs equal the CPU's bit for bit.
 - The same `ValueError`s as the CPU, raised before anything is written (checked by passing `out=`
   and comparing it afterwards). CPU and CUDA arrays in one call: nanobind's `TypeError`.
-- 96 tests in `tests/test_raster_cuda.py`: 95 pass, 1 is skipped (arrays on two CUDA devices; the
-  laptop has one GPU, so the `ValueError` for different devices is untested).
+- 105 tests in `tests/test_raster_cuda.py`: 103 pass and 2 are skipped because they need two
+  GPUs and the laptop has one. So the `ValueError` for arrays on different devices and the
+  binding's switch to another device and back are untested: those two tests have never run.
 - **Streams.** The ops give the CPU's results inside `with torch.cuda.stream(s):` and with
-  `stream=s.cuda_stream`. `count_claims` on a 192³ grid returns while `s.query()` is still false
-  and the default stream is idle: the work is queued on the given stream, and a stream created by
-  torch's CUDA runtime is usable from tetvox's statically linked one (ADR 0001).
+  `stream=s.cuda_stream`. `count_claims` called on a stream that `torch.cuda._sleep` keeps busy
+  for about 0.1 s returns while the stream is still busy, and `out`, read on the default stream,
+  still holds its old values then; after the stream has run it holds the claims. So the work is
+  queued on the given stream, and a stream created by torch's CUDA runtime is usable from
+  tetvox's statically linked one (ADR 0001).
 - **No fused multiply-add reaches a result.** The SASS of the per-voxel kernels has only separate
   `FADD`/`FMUL` (`DADD`/`DMUL`): π = (T(t) + f) · scale is an add followed by a multiply, which
   cannot be contracted. The only `DFMA`s are inside the IEEE double division of the setup kernel.
@@ -143,13 +160,49 @@ queued work may still run). The CPU column is the same op on numpy arrays in the
   shows no gain; not kept.
 
 ## Facts found while building
-- **`requires_grad=True` tensors are accepted, not rejected** (nanobind 3.1.0, torch 2.12.1).
-  `Tensor.__dlpack__()` raises `BufferError: Can't export tensors that require gradient, use
-  tensor.detach()`, but nanobind's ndarray caster swallows that error and falls back to the legacy
-  `torch.utils.dlpack.to_dlpack(tensor)`, which exports without checking (`nb_ndarray.cpp`,
-  "Try the function to_dlpack()"). The op then runs on the data and returns tensors without a
-  graph, on the CPU backend as well. ROADMAP's deferred question 3 assumed a failure; the owner
-  decides (reject in the wrapper, or accept).
+- **The DLPack export does not stop `requires_grad=True` tensors** (nanobind 3.1.0, torch
+  2.12.1). `Tensor.__dlpack__()` raises `BufferError: Can't export tensors that require gradient,
+  use tensor.detach()`, but nanobind's ndarray caster swallows that error and falls back to the
+  legacy `torch.utils.dlpack.to_dlpack(tensor)`, which exports without checking (`nb_ndarray.cpp`,
+  "Try the function to_dlpack()"). `_core` alone therefore runs on the data and returns tensors
+  without a graph. **Settled by the owner, 2026-12-14 (ADR 0012, amendment):** the Python wrappers
+  raise `TypeError("<argument> requires grad; pass tensor.detach()")` for every torch tensor
+  argument that requires grad (inputs, fields of a setup, `out=`), on both backends, before
+  `_core` is called. Tested on CPU and CUDA tensors.
+- **An explicit `stream` and torch's allocator** (review finding, 2026-12-14). torch allocates a
+  wrapper's outputs on its current stream and hands the memory of a dropped tensor to the next
+  allocation on that stream at once, while a kernel queued on the explicit stream may still be
+  writing it. The wrappers therefore call `Tensor.record_stream` on the CUDA outputs they
+  allocate when `stream` is given: torch then holds a dropped block back until the work that
+  stream had at that moment is done. Recording was chosen over allocating on the explicit stream
+  because the tensors stay at home on torch's current stream, where the caller goes on using
+  them; allocated on the explicit stream they would have the mirror problem (dropped, then
+  reused by the next call on that stream while the caller's stream still reads them). Tensors
+  the caller passes (inputs, `out=`) are not recorded: that stays the caller's job. Details:
+  - `torch.cuda.ExternalStream(0)` is a new stream, not the default one (its `cuda_stream` is not
+    0), so handle 0 is recorded as `torch.cuda.default_stream(device)`.
+  - Observable without timing: `torch.cuda.memory_stats()["active_bytes.all.current"]` keeps
+    counting a dropped block that waits for a stream, until the stream has run and torch next
+    allocates (it looks for finished blocks only then). The tests use it.
+  - Cost on that path: 3.3 µs for the `ExternalStream` object, once per call, and 0.5 µs per
+    output. Recording the stream a block was allocated on does nothing.
+- **The first launch of a kernel can make another stream wait** (CUDA's lazy module loading). In
+  a fresh process, with a stream kept busy for 0.1 s, the first `count_claims` of the process
+  queued on that stream returned at once (0.12 ms), but the next read-back on the default stream
+  then took 89–100 ms: it waited for the busy stream. After one earlier `count_claims` call, or
+  with `CUDA_MODULE_LOADING=EAGER`, the read-back took 0.1 ms. Tests and benchmarks that reason
+  about streams must first call each op once.
+- **Reading the primary-context state without the driver library** (scratch program with the
+  static runtime; no CUDA library in `ldd`). `cudaGetDriverEntryPointByVersion` returns
+  `cuDeviceGet` and `cuDevicePrimaryCtxGetState`, also before any other runtime call. The version
+  argument must not exceed the installed driver's: `CUDART_VERSION` (13050) gives
+  `cudaErrorInvalidValue` on driver 580 (CUDA 13.0), so the guard passes the versions that
+  introduced the functions (2000 and 7000, as in `<cudaTypedefs.h>`). In a fresh process the
+  context of device 0 is inactive after `cudaGetDevice` and after a `DeviceScope` on device 0,
+  and active after `cudaSetDevice(0)`: the runtime of CUDA 13.5 creates the context in
+  `cudaSetDevice`. A process that has only done that holds 84 MiB of GPU memory (`nvidia-smi`).
+  A lookup plus a query takes 0.12 µs. **Not exercised:** the switch to another device and the
+  restore, which need two GPUs.
 - **C++ sources need the toolkit's include directory.** nvcc finds `<cuda_runtime_api.h>` itself;
   g++ compiling `module.cpp`, or a consumer's `.cpp` that includes `tetvox/cuda.hpp`, does not,
   even in a project that enables CUDA. `tetvox_core` therefore links `CUDA::toolkit` PUBLIC
@@ -163,11 +216,18 @@ queued work may still run). The CPU column is the same op on numpy arrays in the
 - `cub::DeviceScan::ExclusiveSum` (CCCL 3.5, shipped with CUDA 13.5) still has the two-call form
   with a stream; it scans in place and does not wait for the stream.
 
-## Provisional, for the owner
-- `threads_per_block = 256` for every kernel (numbers above).
+## Owner decisions on phase 1 (2026-12-14)
+- `threads_per_block = 256` for every kernel (numbers above): kept by the owner until phase 2
+  tunes it with the launcher.
 - One launch holds at most 2³¹ − 1 blocks, about 5.5·10¹¹ work items at 256 threads. `for_each`
   throws `std::runtime_error` beyond that. Only the row count of launcher (a) on a heavily
-  overlapping mesh could reach it; candidates (b) and (c) have no such limit.
-- CUDA API calls other than launches (`cudaMallocAsync`, `cudaMemsetAsync`, `cudaMemcpyAsync`,
-  `cudaStreamSynchronize`, `cudaSetDevice`) are checked like launches and raise the same
-  `std::runtime_error("CUDA error: …")`.
+  overlapping mesh could reach it; candidates (b) and (c) have no such limit. Left as it is by
+  the owner until the launcher is chosen; decided in phase 2 or 3 if (a) wins.
+- Tensors that require grad: rejected with `TypeError` (above; ADR 0012, amendment).
+
+## Error checking of CUDA API calls (internal)
+- CUDA API calls other than launches are checked like launches and raise the same
+  `std::runtime_error("CUDA error: …")`: `cudaMallocAsync`, `cudaMemsetAsync`, `cudaMemcpyAsync`
+  and `cudaStreamSynchronize` in the ops, `cudaGetDevice`, `cudaSetDevice` and the driver lookup
+  in the binding's device guard. Two calls are not checked: `cudaFreeAsync` in the destructor of
+  a temporary buffer, and the restore of the device after an op that threw.

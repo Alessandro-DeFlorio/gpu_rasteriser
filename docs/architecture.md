@@ -4,7 +4,7 @@ Status: prototype. Built: the build chain (C++ package plus optional Python modu
 without CUDA), the atlas loader, the shared header of per-element procedures and the CPU backend of
 the rasterisation ops 1–6 of ADR 0009, for meshes of dimension D = 1, 2 and 3 (segments,
 triangles, tetrahedra; ADR 0010), with bindings and Python wrappers. On branch `cuda-backend`
-(phase 1 of brief I1, awaiting review): the CUDA backend of ops 1–6 (ADR 0012) with the first K3
+(phase 1 of brief I1, reviewed): the CUDA backend of ops 1–6 (ADR 0012) with the first K3
 launcher; the launcher choice, tuning and the C++ example are phases 2 and 3. Decided but not
 built: ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005, R2 and its addendum) and
 the deformation prior.
@@ -46,6 +46,7 @@ the deformation prior.
      only). Invalid arguments throw `std::invalid_argument` before anything is written; a CUDA
      failure throws `std::runtime_error`. Temporaries come from `cudaMallocAsync` on the stream.
      Every kernel is one template, `for_each_kernel<Body>`, instantiated with a functor per op.
+     A simplex count that is not positive is an empty mesh, as in the CPU loops.
    - `examples/cpp/`: a stand-alone consumer of the installed package, built and run by
      `scripts/check.sh`; it rasterises a Kuhn cube in 1D, 2D and 3D.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
@@ -58,13 +59,20 @@ the deformation prior.
    calls the matching instantiation (ADR 0010); nanobind picks the overload from the arrays' device
    and dtype, so mixing CPU and CUDA arrays is a `TypeError`. Every binding ends with an integer
    `stream` (a raw `cudaStream_t`; the CPU overloads ignore it). The CUDA overloads, compiled only
-   in a CUDA build, check that all arrays are on one device (`ValueError`), make it current for the
-   call and restore the previous one (ADR 0012).
+   in a CUDA build, check that all arrays are on one device (`ValueError`) and run the op inside
+   the device guard of `csrc/bindings/cuda_device_scope.hpp` (ADR 0012, amendment 2): it makes
+   that device current if it is not already, and afterwards restores the previous device only if
+   it switched and that device has an active primary context, so that no context is created on a
+   GPU the process never used. The state is read through the runtime's driver entry points;
+   `_core` does not link the driver library.
 3. **Python package** (`src/tetvox/`). Thin: one wrapper per C++ op with the same name, taking
    arrays (not `SimplexMesh`), with `out=` and, without it, allocation for numpy arrays and torch
    tensors (on the input's device; other frameworks pass `out=`); dispatch on device, dtype and D
    happens in `_core` (ADR 0009, 0010). Each op takes `stream: int | None = None`: `None` is
-   torch's current stream of the device for torch CUDA tensors, else stream 0 (ADR 0012). torch
+   torch's current stream of the device for torch CUDA tensors, else stream 0 (ADR 0012). With an
+   explicit stream, the torch CUDA outputs a wrapper allocates are recorded on it
+   (`Tensor.record_stream`), so torch does not reuse their memory before the stream has run. A
+   torch tensor argument that requires grad is a `TypeError` (the ops record no graph). torch
    stays optional and is never imported by tetvox. Plus the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
    (`samseg.py`, holding a `SimplexMesh` plus samseg model data), and an optional torch autograd

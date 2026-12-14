@@ -155,10 +155,32 @@ Verified on the dev machine (2026-11-23):
   `type: ignore[attr-defined]`.
 - (Verified 2026-12-14.) nanobind 3.1.0 exports a torch tensor with `requires_grad=True` although
   `Tensor.__dlpack__()` refuses it: on that error the caster falls back to
-  `torch.utils.dlpack.to_dlpack`, which does not check (`rasteriser-cuda.md`).
+  `torch.utils.dlpack.to_dlpack`, which does not check (`rasteriser-cuda.md`). The Python wrappers
+  therefore check `requires_grad` themselves (ADR 0012, amendment 1).
 - (Verified 2026-12-14.) `python scripts/kernel_stats.py [object]` prints registers, frame size
   (local memory) and SASS instruction count of every kernel in an object file, by default the
-  `cuda.cu.o` of the `check.sh` build (`build/cpp/core`), using `cuobjdump`.
+  `cuda.cu.o` of the `check.sh` build (`build/cpp/core`), using `cuobjdump` from beside the
+  compiler `$CUDACXX` names, else from PATH. In `tetvox-dev` PATH alone would give the CUDA 12.9
+  `cuobjdump` that torch pulls in; it reads these objects too.
+- (Verified 2026-12-14.) Driver functions without linking the driver library.
+  `cudaGetDriverEntryPointByVersion(name, &pointer, version, cudaEnableDefault, nullptr)` returns
+  a pointer into the loaded driver (types in `<cudaTypedefs.h>`), with the static runtime and
+  before any other CUDA call. `version` must not exceed the installed driver's version:
+  `CUDART_VERSION` (13050) fails with `cudaErrorInvalidValue` on driver 580 (CUDA 13.0), so pass
+  the version that introduced the function, which the typedef's name gives
+  (`PFN_cuDevicePrimaryCtxGetState_v7000`). The older `cudaGetDriverEntryPoint` is deprecated.
+  Used by the binding's device guard (`csrc/bindings/cuda_device_scope.hpp`).
+- (Verified 2026-12-14.) `cudaGetDevice` creates no context; `cudaSetDevice` creates the primary
+  context of the device at once (84 MiB on the dev GPU by `nvidia-smi`), as the runtime header
+  says ("initializes the primary context for the specified device and makes it current to the
+  calling thread").
+- (Verified 2026-12-14.) CUDA loads kernels lazily. The first launch of a kernel in a process can
+  make a later operation on another stream wait for a busy stream (`rasteriser-cuda.md`);
+  `CUDA_MODULE_LOADING=EAGER` or one warm-up call avoids it.
+- (Verified 2026-12-14.) `torch.cuda.ExternalStream(0)` does not wrap the default stream: it
+  returns a new stream. Use `torch.cuda.default_stream(device)` for handle 0.
+  `torch.cuda._sleep(cycles)` queues a spin kernel on torch's current stream (0.4 ns per cycle on
+  the dev GPU) and returns at once; the stream tests use it to keep a stream busy.
 - (Verified 2026-12-12.) mypy resolves `import _common` in `examples/python/` (no `__init__.py`)
   the same way it resolves `from conftest import ...` in `tests/`: the folder of each checked file
   is on its search path.
