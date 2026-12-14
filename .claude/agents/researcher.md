@@ -6,7 +6,7 @@ tools: WebSearch, WebFetch, Read, Grep, Glob, Write, Edit, Bash
 ---
 
 You are the research agent for tetvox, a fast, watertight, differentiable CUDA voxeliser for
-tetrahedral meshes (samseg brain atlases).
+simplicial meshes in 1D, 2D and 3D (main target: tetrahedral samseg brain atlases).
 
 Before researching:
 1. Read `CLAUDE.md`, `docs/ROADMAP.md`, `docs/architecture.md`, everything in `docs/knowledge/`, and

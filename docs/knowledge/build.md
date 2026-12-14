@@ -122,6 +122,20 @@ Verified on the dev machine (2026-11-23):
   `np.max(arr)` passes. `np.stack(np.indices(shape), axis=-1)` fails too (an array is not a
   sequence to the stubs); `np.indices(shape).reshape(D, -1).T` passes. `**dict` keyword
   arguments to matplotlib's `imshow` fail its typed signature; pass `norm=Normalize(...)`.
+- (Verified 2026-12-14.) torch in `tetvox-dev`. The user's conda config lists the `defaults`
+  channel. Without `nodefaults` in `environment.yml`, `conda env update` mixed it in and resolved
+  `pytorch-gpu` to 2.6.0 built for CUDA 12.6, whose kernels stop at sm_90: on this GPU (sm_120)
+  torch warns that the device "is not compatible". conda-forge has newer builds, but those from
+  2.14 on (cuda129 and cuda134) depend on `cuda-arch`, which needs a `__cuda_arch` virtual
+  package that conda 26.1.1 does not provide ("nothing provides __cuda_arch >=10.0";
+  `CONDA_OVERRIDE_CUDA_ARCH` does not help). The newest build that solves is
+  `pytorch=2.12.*=cuda129*`: its arch list includes sm_100 and sm_120, and it needs a driver for
+  CUDA ≥ 12.9 (driver 580 gives 13.0). A newer conda would allow newer torch.
+- (Verified 2026-12-14.) torch pulls `cuda-nvcc-tools` (for triton), which puts a CUDA 12.9 `nvcc`
+  in `$CONDA_PREFIX/bin`, ahead of `/usr/local/cuda/bin` on PATH. A fresh CMake configure would pick
+  it up. `environment.yml` therefore sets `CUDACXX=/usr/local/cuda/bin/nvcc` (conda `variables:`,
+  applied on activation), which CMake reads before searching PATH. Existing build caches keep
+  their compiler. Re-activate the env after `conda env update` to get the variable.
 - (Verified 2026-12-12.) mypy resolves `import _common` in `examples/python/` (no `__init__.py`)
   the same way it resolves `from conftest import ...` in `tests/`: the folder of each checked file
   is on its search path.

@@ -5,6 +5,8 @@ new ones found while planning the build options and the CPU backend. Amends ADR 
 switch replaced) and ADR 0006 (grid limit, status of k). Point B (the public shape of `rasterize`)
 and the loader dtype were settled later in ADR 0009. Amended by ADR 0010: the window exponent L is
 `window_bits<D>(k)`, per dimension; the rest holds for D = 1, 2, 3 with the generic names.
+k at run time confirmed by the owner (2026-12-14) after the benchmark in
+`docs/knowledge/rasteriser-cpu.md` showed no difference.
 
 ## Decision
 

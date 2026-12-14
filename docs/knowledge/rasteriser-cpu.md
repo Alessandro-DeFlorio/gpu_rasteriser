@@ -100,7 +100,7 @@ takes the same time with `k` as a run-time value and as `std::integral_constant<
 A serial loop of the per-tet setup alone is about 56 % slower with a run-time k (the per-tet
 arithmetic does not fold), and single-thread timings swing by ±50 % between rounds on this laptop.
 k never reaches the per-voxel ops. Under the owner's rule this is "negligible", so k stays a
-run-time parameter (owner to confirm).
+run-time parameter (confirmed by the owner, 2026-12-14; ADR 0008).
 
 ## Departures from ADR 0009's sketch (internal, owner may veto)
 - `row_span(rec, x, extent)` takes the extent of the row axis, not the whole `GridShape`: indexing
