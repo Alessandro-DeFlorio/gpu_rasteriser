@@ -90,13 +90,27 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   with matplotlib figures, run headless by `check.sh`; helpers in `_common.py`; matplotlib and
   ipykernel in `environment.yml` and the `dev` extra; `scratch/` gitignored. The deformation loop
   on the mcrib run is watertight at every one of 100 steps; timings in `rasteriser-cpu.md`.
+- 2026-12-14 `examples-python` merged into `main` (fast-forward) and pushed; branch deleted. Owner
+  confirmed k (`snap_bits`) as a run-time parameter (ADR 0008). CLAUDE.md and the researcher agent
+  describe tetvox as 1D–3D (ADR 0010).
+- 2026-12-14 CUDA torch in `tetvox-dev` (conda-forge `pytorch` 2.12, cuda129 build, sm_120; pin and
+  `CUDACXX` explained in `build.md`). The torch allocation path is built with the CUDA backend
+  (ADR 0012).
+- 2026-12-14 Snapping and interpolation error documented: derivation, bound
+  `‖∇g‖₁·2^-(k+1)`, measurements on the quickstart mesh and the samseg meshes, choice of k
+  (`docs/knowledge/snapping-and-interpolation-error.md`); README "Accuracy";
+  `examples/python/snapping_error.py`.
+- 2026-12-14 ADR 0012 (CUDA backend contract: Python stream, device, GPU validation with a sync
+  pre-pass, `cudaMallocAsync`). `implementer` agent (Fable, xhigh) and brief
+  `docs/briefs/I1-cuda-backend.md` for the CUDA item.
 
 ## In progress
 - (none)
 
 ## Next
-- todo — First CUDA backend for ops 1–6 (ADR 0009, 0010), for D = 1, 2, 3, stream as the last
-  parameter, bit-identical to the CPU backend; settle Python stream handling. Build the K3 launcher
+- todo — First CUDA backend for ops 1–6 (ADR 0009, 0010, 0012), for D = 1, 2, 3, stream as the
+  last parameter, bit-identical to the CPU backend. Brief `docs/briefs/I1-cuda-backend.md`
+  (implementer agent, three phases with owner review gates, branch `cuda-backend`). Build the K3 launcher
   candidates side by side and benchmark them (ADR 0010 D1: readback + one thread per row; persistent
   blocks over row chunks with a device counter; persistent blocks over simplex batches with a
   block-local scan), on the adult atlas at its template grid and at 256³ and on 2D meshes, then
@@ -137,12 +151,6 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 - `SimplexMesh.values` is required, so a mesh without data uses shape `(N, 0)`. Make it optional if
   that proves awkward (a small, local change).
 - How far to take curvature after `None` (`GaussNewton` is the cheapest next step, R2 addendum A4).
-- Run-time vs compile-time k (ADR 0008): the CPU benchmark shows no difference in the parallel
-  setup op (`rasteriser-cpu.md`); run time is kept. Owner to confirm.
-- Torch: add torch to `tetvox-dev` (or a CI job) so the torch allocation path of the Python ops can
-  be built and tested (ADR 0009 says numpy and torch).
-- CLAUDE.md still describes tetvox as a voxeliser "for tetrahedral meshes"; ADR 0010 makes it
-  1D–3D. Owner to update the wording if wanted (README and package metadata are updated).
 - R3's tight bit budget (`2k + 3L ≤ 61` in 3D) needs a full proof before use; the proven bound is
   kept (ADR 0010).
 - API ergonomics found while writing the examples (ADR 0011); owner to decide whether any becomes
@@ -151,9 +159,7 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
      `floor(max) + 1` per axis).
   2. `rasterize` returns π₁..π_D only; users rebuild π₀ = 1 − Σ for display or interpolation.
   3. No `interpolate` yet (op 7, planned); the examples carry a numpy stand-in.
-  4. The default snapping (k = 14) dominates the interpolation error of a linear field (about
-     1.4e-5 for |∇f| ≈ 0.36, the same in float32 and float64; 8e-7 and 1e-8 at k = 24). This is
-     expected (ADR 0006), but worth stating in the user documentation.
+  (Item 4, the snapping error in the user documentation, is done: 2026-12-14.)
 - Deferred to the prototype (owner, 2026-11-24). Each is built provisionally as noted and must be
   confirmed or changed:
   1. `TETVOX_ENABLE_CUDA=ON` without a CUDA compiler: provisionally CMake's own configure error

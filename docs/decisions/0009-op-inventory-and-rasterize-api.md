@@ -7,7 +7,9 @@ and the Python call `rasterize(mesh, shape)` becomes the setup + rasterize chain
 ADR 0010: names (`setup_simplices`, `SimplexSetup`, `simplex_id`, `simplex_moments`, …), the C++
 form `<Real T, std::size_t D>` with `GridShape<D>`, shapes with D in place of 3, rows along axis
 D − 1, Python dispatch on D; "only `count_skipped` synchronises" and the `cudaMallocAsync` plan are
-open for the K3 launcher until the CUDA item benchmarks the candidates.
+open for the K3 launcher until the CUDA item benchmarks the candidates. Amended by ADR 0012:
+`setup_simplices` and `barycentrics` synchronise on the GPU (validation read-back), the
+`cudaMallocAsync` plan is final, and Python stream handling is settled.
 
 Context: ADR 0005–0008, `docs/research/R1-watertight-tet-rasterisation.md` ("Recommended
 algorithm", "Impact on design"), `docs/research/R2-decoupling-cost-from-rasteriser.md` (§1, "Impact

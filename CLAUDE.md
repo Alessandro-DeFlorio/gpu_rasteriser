@@ -4,10 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-tetvox is an open-source (MIT), fast, **watertight, differentiable CUDA voxeliser for tetrahedral
-meshes**. The main target is samseg probabilistic brain atlases. Each voxel centre is assigned to
-exactly one tet, together with its barycentrics, so the mesh acts as a piecewise-linear interpolator
-whose output is differentiable with respect to vertex positions and per-vertex values.
+tetvox is an open-source (MIT), fast, **watertight, differentiable CUDA voxeliser for simplicial
+meshes in 1D, 2D and 3D** (segments, triangles, tetrahedra; ADR 0010). The main target is samseg
+probabilistic brain atlases (tetrahedral). Each voxel centre is assigned to exactly one simplex,
+together with its barycentrics, so the mesh acts as a piecewise-linear interpolator whose output is
+differentiable with respect to vertex positions and per-vertex values.
 
 Stack: C++20 / CUDA core → nanobind (DLPack) bindings → typed Python package. Torch is optional.
 
@@ -26,7 +27,10 @@ python scripts/inspect_atlas.py atlases/adult_template/atlas_adult.npz  # atlas 
 ```
 
 Skills: `/check` runs the gates; `/research <question>` starts a cited literature investigation via
-the `researcher` agent (Fable), which writes to `docs/research/`.
+the `researcher` agent (Fable), which writes to `docs/research/`. Large settled implementation items
+go to the `implementer` agent (Fable, xhigh effort) with a brief in `docs/briefs/`, one phase at a
+time on a feature branch; it stops and reports unsettled decisions, and the launching session
+reviews, runs `/check` and commits.
 
 ## Layout
 
@@ -98,5 +102,5 @@ The owner must know about every choice they have not made explicitly.
 - Tidy, small functions; no dead code or commented-out code. C++ follows `.clang-format` (Google,
   100 columns); Python follows ruff (100 columns).
 - Shared maths goes in headers as `__host__ __device__`, so it can be tested against a CPU reference.
-- Watertightness is a hard requirement: every voxel centre in the domain is owned by exactly one tet.
+- Watertightness is a hard requirement: every voxel centre in the domain is owned by exactly one simplex.
   Tests should check it exhaustively on real atlases when they are available.
