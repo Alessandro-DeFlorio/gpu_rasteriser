@@ -6,6 +6,7 @@ split into `# %%` cells.
 | Example | What it shows | Needs |
 |---|---|---|
 | [quickstart_2d.py](quickstart_2d.py) | The basic workflow on a small 2D mesh: setup, rasterise, `simplex_id`, barycentrics, interpolation of a linear field | nothing |
+| [snapping_error.py](snapping_error.py) | What `snap_bits` costs in accuracy: interpolation error against k for float32 and float64 with its bound, the step-function response to a sliding vertex, and where the error lives | nothing |
 | [watertightness.py](watertightness.py) | Claims per pixel of naive closed and open inside tests against tetvox, on a mesh full of ties; exactly-once ownership in 3D | nothing |
 | [samseg_atlas.py](samseg_atlas.py) | The adult samseg atlas on its template grid: timings, slices of `simplex_id`, the most probable class and one class prior | `atlases/adult_template/atlas_adult.npz` |
 | [deformation_loop.py](deformation_loop.py) | Re-rasterising a deforming mesh at every step, as an optimiser does: time per step, watertightness, skipped tets, owner changes | `data/samseg_runs/mcrib_sub-001_ses-1mo/` |

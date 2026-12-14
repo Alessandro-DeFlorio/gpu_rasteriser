@@ -109,7 +109,10 @@ def setup_simplices(
         positions: (N, D) float32 or float64 vertex positions in voxel index space, D in 1, 2, 3.
         simplices: (T, D + 1) int32 vertex indices; simplices must be positively oriented,
             det[v_1 - v_0, ..., v_D - v_0] > 0 in axis order.
-        snap_bits: k, in [0, MAX_SNAP_BITS].
+        snap_bits: k, in [0, MAX_SNAP_BITS]. Ownership and barycentrics use the snapped mesh, so
+            an interpolated field is off by at most ||grad g||_1 * 2**-(k+1) at a voxel (see
+            docs/knowledge/snapping-and-interpolation-error.md); a larger k shrinks the error and
+            the window of voxels a simplex may span (ADR 0008, 0010).
         out: a `SimplexSetup` for T simplices of dimension D, of the dtype of `positions`, to write
             into.
 
