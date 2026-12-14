@@ -1,9 +1,22 @@
 # 0013 — K3 launcher, its constants and the row solver
 
-Status: **proposed** (2026-12-14). Drafted by the implementer agent at the end of phase 2 of brief
-`I1-cuda-backend`. Nothing below is decided until the owner accepts it. It answers ADR 0010 D1
-(launcher), D2 (empty-row reject) and D4 (constants). Accepting it would amend ADR 0006, 0009 and
-0012 (see "What acceptance changes").
+Status: **accepted** (2026-12-14). Drafted by the implementer agent at the end of phase 2 of brief
+`I1-cuda-backend`. It answers ADR 0010 D1 (launcher), D2 (empty-row reject) and D4 (constants),
+and it amends ADR 0006, 0009 and 0012 (see "What acceptance changes").
+
+**The owner accepted every recommendation, the first option of each section below:**
+- launcher (c), with 128 threads per block, batches of 64 simplices and
+  `min_batches_per_block = 16`;
+- `row_span` is kept and the reject-first solver is dropped;
+- 128 threads per block for every one-thread-per-index kernel;
+- the `std::runtime_error` for work larger than one launch is kept;
+- the default memory pool is left alone and its cost documented.
+
+The owner also accepted the benchmark's build option `TETVOX_BUILD_BENCHMARKS` (default OFF, CUDA
+only) and its zlib dependency in the dev env. Option 4 of section 1, falling back to (a) on meshes
+of few simplices, was not chosen: revisit it only if a use case with a few large simplices on a
+large grid appears. Phase 3 of the brief applies the decision. The candidates as measured, (a), (b)
+and the reject-first solver included, are kept in commit `e074ced` on branch `cuda-backend`.
 
 ## Context
 ADR 0010 D1 left open how the rows of K3 reach GPU threads and asked for the candidates to be
@@ -42,7 +55,7 @@ Run-to-run spread 1–2 %: differences below 2 % are ties.
 
 Host time until `rasterize` returns: (a) 0.45–0.93 ms, (b) 0.16–0.18 ms, (c) 0.14–0.16 ms.
 
-## Proposed decision
+## Decision (proposed by the implementer, accepted by the owner as recommended)
 
 ### 1. Launcher: (c), simplex batches
 - It is the fastest on the main target (the atlas at both grid sizes, the deformation loop) and
@@ -99,8 +112,9 @@ ADR 0010 D2 adopts the division-free reject "if a measurement shows no CPU slowd
 - GPU `rasterize` on the atlas: 4–8 % slower with every launcher in float32; in float64 7 %
   slower with (a) and unchanged with (b) and (c). GPU `locate`: 5 % faster to 2 % slower.
 
-So the condition is not met and the GPU gains nothing where it matters. Phase 3 would delete
-`row_span_reject_first` and `detail::solve_row`; the phase-2 commit keeps them for reference.
+So the condition is not met and the GPU gains nothing where it matters. Phase 3 deletes
+`row_span_reject_first` and `detail::solve_row`; the phase-2 commit (`e074ced`) keeps them for
+reference.
 
 ### 4. Threads per block of the one-thread-per-index kernels
 Measured per op on the adult atlas (two builds per value; table in the knowledge file):

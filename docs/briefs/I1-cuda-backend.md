@@ -4,6 +4,12 @@ Implementation brief for the `implementer` agent. Branch: **`cuda-backend`** (cr
 by the launching session). Work one phase at a time; each phase ends at a review gate where the
 launching session reviews, runs `/check` and `/code-review`, reports to the owner and commits.
 
+**Status (2026-12-14): phases 1 and 2 are done, reviewed and committed; phase 3 is next.** Phase 3
+runs in a new session, and its section below is the complete handoff. The phase 1 and 2 sections
+are kept as the record of what was asked. Where the outcome differs from them, the record is
+ROADMAP ("In progress"), ADR 0012's amendments and ADR 0013. For example, tensors that require
+grad do not fail in the DLPack export, so the wrappers now reject them.
+
 ## Goal
 `tetvox::cuda::*`, the CUDA twins of `tetvox::cpu::*` (ADR 0007, 0009, 0010): `setup_simplices`,
 `count_skipped`, `locate`, `barycentrics`, `rasterize`, `count_claims`. They are templates
@@ -146,18 +152,150 @@ Output:
 
 The owner decides. Acceptance: `scripts/check.sh` passes, including the benchmark's check mode.
 
-## Phase 3 — consolidate (after the owner picks the launcher)
-- Keep only the chosen launcher; the losers stay in the phase-2 commit, which ADR 0013 cites. The
-  benchmark keeps its check mode with two chunk sizes (ADR 0010 D4) and its time mode for the
-  winner.
-- Apply the D2 verdict.
-- `examples/cpp/main.cpp`: in CUDA builds, run the CUDA ops on the 1D, 2D and 3D Kuhn cubes and
-  compare them bit for bit with the CPU (ADR 0004).
-- README ("From C++/CUDA": the stream parameter); `docs/architecture.md`; ROADMAP. Add amendment
-  notes to ADRs 0006 and 0009 if the chosen launcher changes what they say (atomics,
-  synchronisation).
+## Phase 3 — consolidate (handoff, 2026-12-14)
+This section is self-contained, for a new session that has none of the earlier conversation. Read
+"Read first" above, then ADR 0012 (with its amendments), ADR 0013 (accepted),
+`docs/knowledge/rasteriser-cuda.md` in full (especially "K3 launchers" and "Owner decisions on
+phase 2") and ROADMAP "In progress".
 
-Acceptance: `scripts/check.sh` passes in both build configurations; every test of phases 1–2 passes.
+### State at handoff
+- Branch `cuda-backend`, pushed to origin; `main` is at `9b6878d`. Commits on the branch:
+  - `f4cd426`: phase 1 as built;
+  - `f39035e`: the phase 1 fix round;
+  - `e074ced`: phase 2 as built, with every launcher candidate;
+  - then the commit that accepts ADR 0013 and writes this handoff.
+- `scripts/check.sh` passes at `e074ced`: 232 tests passed and 2 skipped (they need two GPUs; the
+  dev laptop has one), and the benchmark's check mode passes (14 candidates × 24 cases, bit for
+  bit against the CPU).
+- The public ops still run launcher (a) (`ScanLauncher<threads_per_block>`, 256 threads) with
+  `row_span`. Launchers (b) and (c) and the reject-first solver exist only for the benchmark.
+- Dev machine: one RTX PRO 1000 Blackwell laptop GPU (`sm_120`), conda env `tetvox-dev` with CUDA
+  torch 2.12, system nvcc 13.5 (`CUDACXX`). Local data is present: `atlases/` and
+  `data/samseg_runs/mcrib_sub-001_ses-1mo/`.
+
+### 1. Apply the owner's decisions (ADR 0013, accepted as recommended)
+1. **Launcher (c)** for `locate` and `rasterize`: `SimplexBatchLauncher<128, 64>` with
+   `min_batches_per_block = 16`.
+   - Remove launchers (a) and (b) and everything only they use (`ScanLauncher`,
+     `RowChunkLauncher`, `row_chunks_kernel`, the global row scan and its cub include if nothing
+     else needs them). `simplex_of_row` stays, because (c) uses it.
+   - The losers remain in `e074ced`, which ADR 0013 cites.
+2. **D2 rejected:** remove `detail::row_span_reject_first` (public header `raster.hpp`),
+   `detail::solve_row` and the `RejectFirst` parameters (`cpu_raster.hpp`, `k3_launchers.cuh`),
+   plus whatever of `benchmarks/cpu_row_solvers.*` only served D2.
+   - The CPU ops must come back to their phase 1 machine code, or show no timing change against
+     `f39035e`. Compare with `objdump`, as phase 1 did.
+3. **128 threads per block** for every one-thread-per-index kernel: `setup_simplices`,
+   `count_skipped`, the validation pre-passes, `barycentrics`, `count_claims`.
+4. **Keep the one-launch `std::runtime_error`** in `for_each`. At 128 threads it is unreachable
+   below about 2.7·10¹¹ items. Say so in the comment.
+5. **Keep** `TETVOX_BUILD_BENCHMARKS` (default OFF, CUDA only) and zlib in `environment.yml`.
+6. **Leave the default memory pool alone:** document that an op allocating a temporary costs
+   about 0.115 ms of host time after a synchronisation, in `cuda.hpp`'s header comment and in the
+   README's C++ section.
+7. **`locate` and `rasterize` no longer wait for the stream.** Update:
+   - the header comment of `tetvox/cuda.hpp`;
+   - the "Which calls wait" table in `rasteriser-cuda.md`;
+   - `architecture.md`;
+   - the `raster.py` module docstring, if it says otherwise.
+
+   `setup_simplices` and `barycentrics` still wait for their validation pre-pass, and
+   `count_skipped` for its result (ADR 0012).
+8. **ADR amendment notes**, dated, with a pointer to ADR 0013:
+   - ADR 0006 ("no atomics, no sorting, no persistent state"): ownership now uses one atomic per
+     batch on a work counter and persistent blocks; there are still no atomics on the outputs and
+     no sorting.
+   - ADR 0009: which ops synchronise, and the only K3 temporary is now the 8-byte counter.
+   - ADR 0012: the sentence that left `locate`/`rasterize` synchronisation to the launcher.
+   - ADR 0010: D1, D2 and D4 are resolved by ADR 0013.
+9. **Benchmark after consolidation.**
+   - Check mode: the launcher configuration the library ships (use the same alias as `cuda.cu`,
+     so the two cannot drift), plus (c) with a second batch size (ADR 0010 D4) and the small-mesh
+     rule's cases.
+   - Time mode: the winner on the same cases as phase 2, so later changes can be compared with
+     the table in `rasteriser-cuda.md`. Drop the tuning grid, or keep it with named constants
+     (finding 6 below).
+
+### 2. Fix the phase 2 review findings (`/code-review high`, 2026-12-14)
+1. **(important)** `resident_blocks` can return 0 when one block of the chosen size does not fit
+   on a multiprocessor. (c)'s launch then divides by zero (SIGFPE), and (b) launches 0 blocks.
+   Throw `std::runtime_error` when it is 0.
+2. `benchmarks/npz.hpp` reads the zip directory and local headers without bounds checks and does
+   not detect zip64, although its comment promises a `std::runtime_error`. Check every offset and
+   size against the buffer, and reject `0xFFFFFFFF` sizes and offsets (zip64) with `fail()`.
+3. The time mode of `k3_launchers` ignores an unknown section name and exits 0. Reject it and
+   print the usage.
+4. The comment in `cuda_common.cuh` says `threads_per_block` is not used by the K3 kernels, but
+   `cuda.cu` ships `ScanLauncher<threads_per_block>`. After item 1.1 the comment must match the
+   code, and the check mode must cover the shipped configuration (item 1.9).
+5. Whether the check mode reaches the regimes it means to test (batch equal to `BatchSimplices`,
+   batch larger than the block, batch of 1) depends on the GPU's resident block count. Size the
+   meshes from the queried count, or assert that each intended regime is reached.
+6. Bare tuning literals in the benchmark: `add_tuning_candidates<64|128|256|512>` and
+   `add_small_mesh_candidate<1…32>`. Use named constexpr arrays with an origin comment (CLAUDE.md),
+   or remove them with the tuning grid.
+7. `benchmarks/CMakeLists.txt` compiles `TETVOX_REPOSITORY="${PROJECT_SOURCE_DIR}"` unescaped, so
+   a path with a quote or a backslash breaks. Use a header generated by `configure_file`.
+
+### 3. New test: the deformed mesh of a real samseg run (owner, 2026-12-14)
+Until now, the exhaustive 3D tests use only the five undeformed atlas templates.
+- **Data:** `data/samseg_runs/mcrib_sub-001_ses-1mo/mesh_start.npz` and `mesh_final.npz`, loaded
+  with `tetvox.load_atlas_npz`, as in `examples/python/deformation_loop.py`.
+  - N = 33,882, T = 210,872, the same tets in both meshes.
+  - Template voxel coordinates, with bounding box `[0,140]×[0,168]×[0,143]` before and after.
+  - Vertex displacement up to 8.53 voxels (`docs/knowledge/samseg-runs.md`).
+  - Add a fixture that skips when the run is absent, like `local_atlas` in `tests/conftest.py`.
+- **For both meshes, on the CPU and on the GPU** (default `snap_bits`), on the template grid
+  (`atlas_grid_shape` in `tests/test_raster.py`, or `_common.template_shape` in the examples):
+  - no skipped simplex (none at k = 14 was measured; `snapping-and-interpolation-error.md`);
+  - claims ≤ 1 everywhere, and `simplex_id >= 0` exactly where claims == 1;
+  - if the boundary vertices stay on the box faces (verify it), exactly-once on the half-open
+    box and none on the far layers, as in `test_atlas_owned_exactly_once`. If they do not, say why
+    and test what does hold;
+  - every GPU output equal to the CPU's, bit for bit;
+  - barycentrics valid (`assert_barycentrics_valid`) and equal to `tests/exact_reference.py` on
+    a random sample of owned voxels (fixed seed).
+
+### 4. C++ example, README and docs
+- `examples/cpp/main.cpp`: in CUDA builds, also run the CUDA ops on the 1D, 2D and 3D Kuhn cubes,
+  with device buffers and a stream, and compare every output bit for bit with the CPU (ADR 0004).
+  The CPU-only configuration must keep building and running (`check.sh` runs both).
+- README:
+  - "From C++/CUDA": the `tetvox::cuda::*` ops, the trailing stream, the current-device rule,
+    which ops wait, and the memory pool note;
+  - the Python side: `stream=`, the torch allocation, the `requires_grad` `TypeError`, CPU/GPU
+    dispatch by the arrays' device.
+
+  Keep it short.
+- `docs/knowledge/rasteriser-cuda.md`:
+  - the final state: one launcher, constants, the kernel table from `scripts/kernel_stats.py`
+    (no local memory; report the registers of the (c) kernel);
+  - final timings of the public ops on the adult atlas through the Python API, float32 and
+    float64, measured as in phase 1: `setup_simplices`, `locate`, `rasterize`, `barycentrics`,
+    `count_claims`, setup + `rasterize`, and the host return time;
+  - remove the phase-2-only notes that no longer hold.
+- `docs/architecture.md`, `docs/knowledge/build.md` (any new toolchain facts), and the ROADMAP
+  "In progress" entry.
+
+### Acceptance and gate
+- `scripts/check.sh` passes in both build configurations: every test, including the new
+  deformed-mesh tests (they run here, since `data/` is present), the benchmark's check mode and
+  the C++ example on CPU and GPU.
+- No kernel uses local memory.
+- **If you run as the `implementer` agent:** do not commit, push or merge. End with the report of
+  your agent instructions, including any unsettled decision (stop and ask) and the internal
+  details the owner may veto.
+- **The launching session** then:
+  - reviews the work, runs `/check` and `/code-review high`, and has the findings fixed;
+  - commits on `cuda-backend` and pushes;
+  - **asks the owner before fast-forwarding `cuda-backend` into `main`** (owner, 2026-12-14).
+- After the owner approves the merge:
+  - push `main`;
+  - delete the branch locally and on origin, as was done for earlier branches;
+  - move the CUDA item to "Done" in the ROADMAP.
+- **To start phase 3** in a new Claude Code session in this repo: launch the `implementer` agent
+  in the background on branch `cuda-backend` with "Do phase 3 of `docs/briefs/I1-cuda-backend.md`".
+  The launching session then runs the gate above.
 
 ## Out of scope
 - Ops 7–12 (interpolation, gradients, accumulation).

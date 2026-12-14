@@ -5,9 +5,9 @@ without CUDA), the atlas loader, the shared header of per-element procedures and
 the rasterisation ops 1–6 of ADR 0009, for meshes of dimension D = 1, 2 and 3 (segments,
 triangles, tetrahedra; ADR 0010), with bindings and Python wrappers. On branch `cuda-backend`
 (brief I1): the CUDA backend of ops 1–6 (ADR 0012, phase 1, reviewed) and, from phase 2, the three
-candidate K3 launchers side by side with their benchmark. The public ops still use the first
-launcher; the choice is the owner's (draft ADR 0013), and applying it and the C++ example are
-phase 3. Decided but not built: ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005,
+candidate K3 launchers side by side with their benchmark. The owner chose launcher (c)
+(ADR 0013, accepted 2026-12-14). The public ops still use the first launcher until phase 3
+applies the choice, removes the other candidates and extends the C++ example. Decided but not built: ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005,
 R2 and its addendum) and the deformation prior.
 
 ## Layers
@@ -46,8 +46,8 @@ R2 and its addendum) and the deformation prior.
      box rows, scan, read the total back, one thread per row with a binary search; (b) the same
      scan, then persistent blocks that take chunks of rows through a device-side counter; (c)
      persistent blocks that take batches of simplices and scan their row counts in shared memory.
-     `locate` and `rasterize` use (a) until the owner chooses (draft ADR 0013, numbers in
-     `rasteriser-cuda.md`).
+     The owner chose (c) (ADR 0013, numbers in `rasteriser-cuda.md`); until phase 3 applies it,
+     `locate` and `rasterize` still use (a).
    - CUDA contract (ADR 0012, `rasteriser-cuda.md`): an op runs on the calling thread's current
      device and queues its work on the caller's stream. `count_claims` never waits; the other ops
      wait for the stream once, to validate on the device (`setup_simplices`, `barycentrics`), to

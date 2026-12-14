@@ -9,7 +9,8 @@ Tests: `tests/test_raster_cuda.py` (torch CUDA tensors against the CPU backend) 
 of `benchmarks/k3_launchers` (every launcher candidate against the CPU). Contract: ADR 0012.
 State: phases 1 and 2 of brief `I1-cuda-backend`. The public ops run launcher (a); launchers (b)
 and (c) and the reject-first row solver are built beside it and measured (section "K3 launchers"
-below). The launcher is the owner's choice (ADR 0010 D1, draft ADR 0013).
+below). The owner chose launcher (c) and accepted every recommendation of ADR 0013 (2026-12-14);
+phase 3 applies them, and until then the public ops still run (a) at 256 threads per block.
 
 ## How it is built
 - **One kernel template.** `for_each_kernel<Body>` runs `body(i)` in thread `i`; every op is a
@@ -172,8 +173,8 @@ queued work may still run). The CPU column is the same op on numpy arrays in the
 
 ## K3 launchers: candidates, benchmark and timings (phase 2, 2026-12-14)
 Everything here is measured on the dev laptop (RTX PRO 1000 Blackwell laptop GPU, `sm_120`, 20
-multiprocessors, on mains power), in float32 unless float64 is named, in one afternoon. The recommendation drawn from it
-is in draft ADR 0013; the owner decides.
+multiprocessors, on mains power), in float32 unless float64 is named, in one afternoon. The decision drawn from it
+is ADR 0013 (accepted by the owner, 2026-12-14).
 
 ### The candidates (`csrc/src/k3_launchers.cuh`)
 All three run the same row procedure (`raster_row`) and write the same output. Each is a type
@@ -393,8 +394,9 @@ for all of them.
   threshold raised in the benchmark (one run), `rasterize` of (b) and (c) returns after 0.02–0.03
   ms instead of 0.14–0.16 ms and (a) after 0.38 instead of 0.45 ms; device times change by less
   than 2 %, except `locate` on the 4096² grids (5–6 % faster for every launcher, where the clear
-  is shorter than the allocation). The ranking of the launchers does not change. Whether tetvox
-  should touch the pool is an open decision (draft ADR 0013, follow-ups).
+  is shorter than the allocation). The ranking of the launchers does not change. The owner decided that tetvox leaves the
+  pool alone and documents this cost (ADR 0013, 2026-12-14); a caller who minds can raise the
+  default pool's release threshold.
 - `cudaOccupancyMaxActiveBlocksPerMultiprocessor` costs 0.07 µs per call and
   `cudaDeviceGetAttribute` 0.01 µs, so the block count is queried on every call and not cached.
   A 128-thread block of the scratch kernel fits 12 times per multiprocessor.
@@ -469,6 +471,21 @@ for all of them.
   overlapping mesh could reach it; candidates (b) and (c) have no such limit. Left as it is by
   the owner until the launcher is chosen; decided in phase 2 or 3 if (a) wins.
 - Tensors that require grad: rejected with `TypeError` (above; ADR 0012, amendment).
+
+## Owner decisions on phase 2 (2026-12-14; ADR 0013, accepted as recommended)
+Phase 3 applies all of these.
+- Launcher (c) (simplex batches) for `locate` and `rasterize`, at 128 threads per block, batches
+  of 64 simplices and `min_batches_per_block = 16`. Launchers (a) and (b) are removed; they stay
+  in commit `e074ced`. Its known cost, a 2–6× slowdown against (a) on meshes of fewer than about
+  50 simplices on large grids, is accepted. The fallback to (a) below a simplex count was not
+  chosen.
+- D2: `row_span` stays; the reject-first solver is removed.
+- 128 threads per block for every one-thread-per-index kernel (`setup_simplices`,
+  `count_skipped`, the validation pre-passes, `barycentrics`, `count_claims`).
+- Work larger than one launch keeps the `std::runtime_error`, which no real output reaches.
+- `TETVOX_BUILD_BENCHMARKS` (default OFF) and zlib in the dev env stay.
+- The default memory pool is left alone; its cost of about 0.115 ms of host time per op after a
+  synchronisation is documented.
 
 ## Error checking of CUDA API calls (internal)
 - CUDA API calls other than launches are checked like launches and raise the same
