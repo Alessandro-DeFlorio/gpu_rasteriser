@@ -16,6 +16,7 @@ dependencies:
   - mypy
   - ruff
   - clang-format
+  - zlib  # benchmarks/ read compressed .npz meshes (TETVOX_BUILD_BENCHMARKS, scripts/check.sh)
   - matplotlib  # examples/python (ADR 0011)
   - ipykernel   # run the examples' `# %%` cells in VS Code
   # CUDA torch: GPU tests and the torch allocation path of the ops (ADR 0009, 0012). Pinned: the

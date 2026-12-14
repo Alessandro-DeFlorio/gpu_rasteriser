@@ -125,18 +125,39 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
     slow kernel. Not testable on the dev laptop (one GPU): the `ValueError` for arrays on
     different CUDA devices, and the device switch and restore (their two tests are written and
     skipped, never run).
-  - Phase 2, todo: build the K3 launcher candidates side by side and benchmark them (ADR 0010 D1:
-    readback + one thread per row; persistent blocks over row chunks with a device counter;
-    persistent blocks over simplex batches with a block-local scan), on the adult atlas at its
-    template grid and at 256³, on 2D meshes and in a deformation loop, then draft ADR 0013. Try the
-    division-free empty-row reject in `row_span` (D2; keep it if the CPU does not slow down). Chunk
-    size and threads per block as named compile-time constants, blocks from the occupancy query,
-    tests with two chunk sizes (D4). `threads_per_block = 256` is kept by the owner until this
-    phase tunes it (64 to 256 measure the same, 512 is slower).
-  - Phase 3, todo (after the owner picks the launcher): keep the winner, extend `examples/cpp/` to
-    run the CUDA ops on the Kuhn cubes (ADR 0004), README. If launcher (a) wins, decide here (or
-    in phase 2) what happens to work larger than one launch (more than 2³¹ − 1 blocks): it throws
-    `std::runtime_error` today, left as it is by the owner until the launcher is chosen.
+  - Phase 2, launcher candidates and benchmark: **built and measured (2026-12-14); awaiting the
+    owner's review and decisions (draft ADR 0013, status proposed).** Launchers (b) (persistent
+    blocks taking chunks of rows) and (c) (persistent blocks taking batches of simplices, with a
+    block-local scan) beside (a) in `csrc/src/k3_launchers.cuh`, chosen by a template parameter;
+    the reject-first row solver `detail::row_span_reject_first` (D2) beside `row_span`;
+    `benchmarks/k3_launchers.cu` (CMake option `TETVOX_BUILD_BENCHMARKS`, needs zlib) with a
+    check mode that `check.sh` runs (14 candidates on 4 meshes, D = 1, 2, 3, both dtypes, each
+    equal to the CPU `rasterize` bit for bit) and a time mode. **The public ops still run
+    launcher (a) with `row_span` and 256 threads per block.**
+    Results (dev laptop GPU, float32, medians in ms, `locate` / `rasterize`, (a), (b), (c)):
+    adult atlas 4.05 / 5.23, 4.07 / 5.02, 3.75 / 4.56 (float64: 3.98 / 7.79, 3.97 / 6.99, 3.62 /
+    6.99); stretched to 256³ 6.62 / 9.35, 6.69 / 8.84, 5.99 / 7.98; 2.1 M 4-voxel triangles 3.75
+    / 4.77, 3.59 / 4.57, 3.01 / 4.15; 8,192 64-voxel triangles: tie; mcrib loop step 2.81, 2.75,
+    2.61. On meshes of a few large simplices (a) is the fastest: (c) is 21–23 % slower with 48
+    tetrahedra on 256³, 2.4–2.5× with 6, 1.8× with 8 triangles on 4096² and 5.6–6.1× with 2;
+    (b), with its fixed chunk, 2.4 to 3.3× on the 2 and 8 triangles. (b) and (c) return to the
+    caller without waiting ((a): 0.45–0.93 ms). Reject first: CPU `locate` 6–8 % slower on small
+    triangles and 3–5 % faster on the atlas; GPU `rasterize` 4–8 % slower on the atlas. Tables,
+    method and limits in `rasteriser-cuda.md` ("K3 launchers").
+    Recommended in the draft: launcher (c) with 128 threads and batches of 64 simplices (the
+    main target is meshes of 10⁵ to 10⁶ simplices), with the option of launcher (a) below some
+    number of simplices if coarse meshes matter; keep `row_span`; 128 threads per block for the
+    other kernels.
+    **Owner decisions pending:** the launcher; its constants (threads, batch, the small-mesh
+    rule and its constant 16); D2; threads per block of the one-thread-per-index kernels; work
+    larger than one launch; the benchmark's build option and zlib dependency; whether tetvox
+    touches the default memory pool's release threshold (`cudaMallocAsync` costs 0.115 ms of
+    host time after each synchronisation).
+  - Phase 3, todo (after the owner decides on draft ADR 0013): keep the chosen launcher and
+    remove the others, apply the D2 verdict and the constants, extend `examples/cpp/` to run the
+    CUDA ops on the Kuhn cubes (ADR 0004), README, amendment notes to ADRs 0006, 0009 and 0012.
+    Work larger than one launch (more than 2³¹ − 1 blocks) throws `std::runtime_error` today;
+    it can only happen with launcher (a)'s row count or with buffers above 1 TB.
 
 ## Next
 - todo — `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,

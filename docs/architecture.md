@@ -4,10 +4,11 @@ Status: prototype. Built: the build chain (C++ package plus optional Python modu
 without CUDA), the atlas loader, the shared header of per-element procedures and the CPU backend of
 the rasterisation ops 1–6 of ADR 0009, for meshes of dimension D = 1, 2 and 3 (segments,
 triangles, tetrahedra; ADR 0010), with bindings and Python wrappers. On branch `cuda-backend`
-(phase 1 of brief I1, reviewed): the CUDA backend of ops 1–6 (ADR 0012) with the first K3
-launcher; the launcher choice, tuning and the C++ example are phases 2 and 3. Decided but not
-built: ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005, R2 and its addendum) and
-the deformation prior.
+(brief I1): the CUDA backend of ops 1–6 (ADR 0012, phase 1, reviewed) and, from phase 2, the three
+candidate K3 launchers side by side with their benchmark. The public ops still use the first
+launcher; the choice is the owner's (draft ADR 0013), and applying it and the C++ example are
+phase 3. Decided but not built: ops 7–12 (interpolation, gradients, fused accumulation; ADR 0005,
+R2 and its addendum) and the deformation prior.
 
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
@@ -27,7 +28,12 @@ the deformation prior.
      CUDA build enable CUDA and choose the cudart flavour themselves. `cpu.cpp` and `cuda.cu` hold
      the two backends; the private header `common.hpp` (not installed) holds what both need beyond
      the public procedures: the argument checks and their messages, the per-simplex setup body,
-     voxel and row indexing, the grid-clipped box and the `simplex_id` validity test.
+     voxel and row indexing, the grid-clipped box and the `simplex_id` validity test. Three more
+     private headers exist so that the launcher benchmark can instantiate what the library runs:
+     `cuda_common.cuh` (launch helpers: error check, one-thread-per-index launch, stream-ordered
+     temporaries), `k3_launchers.cuh` (the K3 row procedure and the three launchers, in
+     `tetvox::cuda::detail`, selected by a template parameter) and `cpu_raster.hpp` (the CPU loops
+     of `locate` and `rasterize`, in `tetvox::cpu::detail`, written over the row solver).
    - Two backends with one contract (ADR 0007): `tetvox::cpu::*` (C++, OpenMP if found) and
      `tetvox::cuda::*` (kernels, `cudaStream_t`). Both call the same shared header, so their outputs
      are bit-identical. Build option `TETVOX_ENABLE_CUDA` (default ON; OFF gives a CPU-only build),
@@ -36,17 +42,27 @@ the deformation prior.
      2, 3; outputs follow the input dtype (ADR 0008–0010). The CUDA twin of each op adds only a
      trailing `cudaStream_t`. Both backends run the same per-row procedure (`row_span`, rows along
      the last axis D − 1): the CPU with OpenMP over simplices, the GPU with K3 (one row per work
-     item). Rows currently reach threads through launcher (a) of ADR 0010 D1 (count the box rows,
-     scan, read the total back, one thread per row with a binary search); the other candidates are
-     built and benchmarked in phase 2 of the CUDA item before one is chosen.
+     item). Rows reach threads through a launcher (ADR 0010 D1). Three are built: (a) count the
+     box rows, scan, read the total back, one thread per row with a binary search; (b) the same
+     scan, then persistent blocks that take chunks of rows through a device-side counter; (c)
+     persistent blocks that take batches of simplices and scan their row counts in shared memory.
+     `locate` and `rasterize` use (a) until the owner chooses (draft ADR 0013, numbers in
+     `rasteriser-cuda.md`).
    - CUDA contract (ADR 0012, `rasteriser-cuda.md`): an op runs on the calling thread's current
      device and queues its work on the caller's stream. `count_claims` never waits; the other ops
      wait for the stream once, to validate on the device (`setup_simplices`, `barycentrics`), to
      read a result (`count_skipped`) or to read the row total (`locate`, `rasterize`, launcher (a)
      only). Invalid arguments throw `std::invalid_argument` before anything is written; a CUDA
      failure throws `std::runtime_error`. Temporaries come from `cudaMallocAsync` on the stream.
-     Every kernel is one template, `for_each_kernel<Body>`, instantiated with a functor per op.
-     A simplex count that is not positive is an empty mesh, as in the CPU loops.
+     Every kernel of the library is one template, `for_each_kernel<Body>`, instantiated with a
+     functor per op; the kernels of launchers (b) and (c) are templates of their own, instantiated
+     only by the benchmark for now. A simplex count that is not positive is an empty mesh, as in
+     the CPU loops.
+   - `benchmarks/` (built with `TETVOX_BUILD_BENCHMARKS=ON`, default OFF; needs CUDA and zlib; not
+     installed): `k3_launchers`, from `k3_launchers.cu` and `cpu_row_solvers.cpp`. Its `check` mode
+     compares every launcher, with several chunk and batch sizes and both row solvers of ADR 0010
+     D2, with the CPU `rasterize` bit for bit; `scripts/check.sh` runs it. Its `time` mode is run
+     by hand. `meshes.hpp` builds Kuhn grids and `npz.hpp` reads the local samseg meshes.
    - `examples/cpp/`: a stand-alone consumer of the installed package, built and run by
      `scripts/check.sh`; it rasterises a Kuhn cube in 1D, 2D and 3D.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`

@@ -24,6 +24,9 @@ endif()
 option(TETVOX_BUILD_PYTHON "Build the tetvox._core Python module (needs Python and nanobind)"
        ${tetvox_python_default})
 
+# ADR 0010 D1: the launcher benchmark, which scripts/check.sh builds and runs in its check mode.
+option(TETVOX_BUILD_BENCHMARKS "Build the benchmarks (needs TETVOX_ENABLE_CUDA and zlib)" OFF)
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -106,4 +109,8 @@ if(TETVOX_BUILD_PYTHON)
     TARGETS _core
     LIBRARY DESTINATION tetvox
     COMPONENT python)
+endif()
+
+if(TETVOX_BUILD_BENCHMARKS)
+  add_subdirectory(benchmarks)
 endif()

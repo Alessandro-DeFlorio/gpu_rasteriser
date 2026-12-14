@@ -10,12 +10,14 @@ diff -u src/tetvox/_core.pyi "$stubs/_core.pyi" || { echo "stale stub: regenerat
 ruff check .
 ruff format --check .
 mypy
-find csrc examples \( -name '*.hpp' -o -name '*.cpp' -o -name '*.cu' -o -name '*.cuh' \) -print0 \
+find csrc examples benchmarks \( -name '*.hpp' -o -name '*.cpp' -o -name '*.cu' -o -name '*.cuh' \) -print0 \
   | xargs -0 clang-format --dry-run --Werror
 
 # C++ packaging test (ADR 0004): plain CMake build without Python, install, then build and run the
 # stand-alone consumer in examples/cpp against the installed package. Run for the default (CUDA)
-# configuration and for the CPU-only one (ADR 0008).
+# configuration and for the CPU-only one (ADR 0008). The CUDA configuration also builds the K3
+# launcher benchmark and runs its check mode: every launcher candidate against the CPU rasterize,
+# bit for bit (ADR 0010 D1, D4).
 cpp_package_test() {
   local cpp=$1; shift
   cmake -S . -B "$cpp/core" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/$cpp/install" "$@" >/dev/null
@@ -26,7 +28,8 @@ cpp_package_test() {
   cmake --build "$cpp/example"
   "$cpp/example/tetvox_example"
 }
-cpp_package_test build/cpp
+cpp_package_test build/cpp -DTETVOX_BUILD_BENCHMARKS=ON
+build/cpp/core/benchmarks/k3_launchers check
 cpp_package_test build/cpp-cpu-only -DTETVOX_ENABLE_CUDA=OFF
 
 # Python examples (ADR 0011), headless: a smoke test that they still run.

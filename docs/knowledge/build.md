@@ -72,6 +72,25 @@ Verified on the dev machine (2026-11-23):
 - (Verified 2026-11-23) `add_subdirectory(<tetvox>)` from a CUDA project works through the
   `tetvox::tetvox` alias. The parent's `CMAKE_CUDA_ARCHITECTURES` takes precedence.
 
+## Benchmarks (`benchmarks/`, ADR 0012)
+- `-DTETVOX_BUILD_BENCHMARKS=ON` (default OFF) adds `benchmarks/` to a plain CMake build. It needs
+  `TETVOX_ENABLE_CUDA=ON` (a configure error otherwise) and zlib (`find_package(ZLIB REQUIRED)`;
+  `zlib` is listed in `environment.yml`, and conda's CMake finds the env's copy without hints).
+  Nothing of it is installed. `scripts/check.sh` turns it on in its CUDA configuration only.
+- `k3_launchers` (the K3 launcher benchmark, `rasteriser-cuda.md`) includes the library's private
+  headers from `csrc/src` and instantiates the launcher kernels itself. Its 281 kernels take nvcc
+  about 40 s, so a fresh `check.sh` build is that much longer.
+- Run it from anywhere: `build/cpp/core/benchmarks/k3_launchers check` (3 s, part of `check.sh`),
+  or `… time [launchers] [tune] [cpu] [loop]` by hand (about 3 minutes for all sections). The
+  time mode reads `atlases/adult_template/atlas_adult.npz` and the mcrib run under
+  `data/samseg_runs/` through the repository path compiled in (`TETVOX_REPOSITORY`), and skips a
+  case whose file is missing.
+- (Verified 2026-12-14.) `numpy.savez_compressed` writes deflated zip entries (the atlases);
+  `numpy.savez` stores them (the samseg runs). `benchmarks/npz.hpp` reads both, for `<f4` and
+  `<i4` arrays in C order only.
+- `cpu_row_solvers.cpp` is compiled by g++ with the library's flags, like `cpu.cpp`, and not by
+  nvcc, so that the CPU timings of the row solvers are those of the library's code.
+
 ## Type stubs
 `src/tetvox/_core.pyi` is generated and committed. Regenerate after changing bindings:
 
