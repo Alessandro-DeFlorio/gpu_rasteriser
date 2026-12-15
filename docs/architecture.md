@@ -6,6 +6,10 @@ for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA bac
 persistent simplex batches (ADR 0012, 0013). A float64 NumPy reference covers interpolation
 and gradients (ops 7–11). Native ops 7–12 and the deformation prior are planned.
 
+See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
+boundary between the library and user-defined parametrisations, and the
+[Phase 2 handoff](briefs/I2-cpu-interpolation.md) for the next implementation steps.
+
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
    framework-agnostic: raw device pointers, a caller-provided `cudaStream_t`, caller-allocated

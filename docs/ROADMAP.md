@@ -141,21 +141,26 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   Pytest passed 267 tests including the 19 pilot cases, with two multi-GPU skips.
 
 ## In progress
-None.
+- **Start here in a fresh chat** — [Phase 2 handoff](briefs/I2-cpu-interpolation.md)
+  on `differentiable-interpolation`. The [MVP](interpolation-mvp.md) is a differentiable
+  interpolator that works inside a user's optimisation loop. The Phase 2 interface and
+  numerical choices are proposals.
 
 ## Next
-- todo — Fix the shared 1D overflow in [`setup_simplex`](../csrc/include/tetvox/raster.hpp).
-  At `snap_bits=14`, the segment from `-2**48` to `+2**48` with indices `[[0, 1]]` is within
-  range. Both backends reported it inverted and returned `[-1, -1, -1]` on a three-sample grid.
-  The snapped difference is 2⁶³. The determinant subtraction runs in int64 before widening.
-  Review the `plane_at_origin` subtraction as part of the fix.
-- todo — Native `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,
-  `vertex_grad` (ADR 0009 ops 7–11, generic in D per ADR 0010). Compare both backends with the
-  NumPy reference and both pilot costs. Then build `accumulate<Cost>` on `setup` +
-  shape with the curvature policy parameter (only `None` implemented, R2 addendum A4); optional
-  torch autograd wrapper (forward `setup_simplices` + `rasterize`, backward `simplex_moments` +
-  `vertex_grad`). Scatters combine atomics per (warp, simplex) first, then per block is measured
-  (ADR 0010 D3); zero-gradient early exit (R4).
+- todo — Phase 2. Implement ops 7–11 in C++ on CPU with Python bindings, then compare with
+  the NumPy reference and both pilot costs (ADR 0009, ADR 0010).
+- todo — Phase 3. Add optional Torch autograd on CPU. Exercise the
+  [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
+  Adam, affine pullbacks and constrained transforms defined in Python. Evaluate the need
+  for a convenience sampling call before finalising the Torch interface.
+- todo — Phase 4. Add CUDA equivalents. Combine atomics per (warp, simplex) first, then measure
+  per-block reduction (ADR 0010 D3). Include the zero-gradient early exit (R4).
+  Repeat the optimisation checks on GPU.
+- todo — Phase 5. Profile complete evaluations on CPU and CUDA using R5 below. Include
+  explicit reuse, masks, derivative selection and both vertex and field layout choices.
+- todo — Phase 6. Evaluate specialised costs producing reduced gradients directly and
+  `accumulate<Cost>` on `setup` + shape with the curvature policy parameter (only `None`
+  implemented, R2 addendum A4). Compare with the generic route.
 - todo — Deformation prior as a separate per-tet op (3D only until analysed, ADR 0010), including
   the fold check (R2 addendum A2). Decide whether it reads the snapped geometry of `SimplexSetup`
   (ADR 0009).
@@ -165,7 +170,19 @@ None.
   before the first release. Once native ops 7–11 exist, switch the examples to them and keep
   the NumPy reference for tests.
 
+## Deferred
+- todo — Fix the shared 1D overflow in [`setup_simplex`](../csrc/include/tetvox/raster.hpp)
+  separately from the differentiable interpolation branch.
+  At `snap_bits=14`, the segment from `-2**48` to `+2**48` with indices `[[0, 1]]` is within
+  range. Both backends reported it inverted and returned `[-1, -1, -1]` on a three-sample grid.
+  The snapped difference is 2⁶³. The determinant subtraction runs in int64 before widening.
+  Review the `plane_at_origin` subtraction as part of the fix.
+
 ## Experiments (benchmarks that settle open choices)
+- [R5 — Interpolation efficiency](research/briefs/R5-interpolation-efficiency.md). Compare
+  mask placement, reuse and validation, selective and combined gradients, and generic,
+  reduced and fused cost evaluation. Possible speedups remain open pending measurements.
+- Vertex storage `(N,C)` vs `(C,N)` independently of the field layout, including backward.
 - Channel layout `(X, Y, Z, K)` vs `(K, X, Y, Z)` for K ∈ {8, 16, 44} (R2 addendum A6).
 - Raster buffer: 3 stored barycentrics (current choice) vs 4 vs `tet_id` only and recompute
   (`locate` + `barycentrics`, ADR 0009).
