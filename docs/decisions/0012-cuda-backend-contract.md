@@ -6,6 +6,10 @@ handling in Python is settled with the CUDA item". The K3 launcher stays open un
 item's benchmark (ADR 0010 D1); its winner gets its own ADR. Amended 2026-12-14 after the review
 of phase 1 (see "Amendments").
 
+**Amendment (2026-12-15, ADR 0013).** The launcher decision settles the stream contract. `locate` and
+`rasterize` queue work without waiting for the stream. Their only temporary allocation is an
+8-byte counter from the unchanged default pool. The validation and result waits are unchanged.
+
 ## Decision
 
 **Python stream.** Every op takes a keyword `stream: int | None = None`, a raw `cudaStream_t`

@@ -2,16 +2,14 @@
 // (tetvox/cpu.hpp). Each op has the CPU op's contract plus a required trailing stream, and calls
 // the same per-element procedures (tetvox/raster.hpp), so its outputs are bit-identical.
 //
-// Every pointer is a device pointer on the current device; selecting the device is the caller's
-// job. An op queues its work on `stream` and returns; some ops also wait for the stream:
-//   - setup_simplices and barycentrics validate on the device and read the result back, so they
-//     wait for the stream before they queue their own writes;
-//   - count_skipped waits, since it returns host values;
-//   - locate and rasterize wait (they read the number of box rows back) before they queue their
-//     last kernel. This depends on the K3 launcher, which is still open (ADR 0010 D1);
-//   - count_claims never waits.
-// Temporary device memory comes from the device's default memory pool, stream-ordered
-// (cudaMallocAsync).
+// All pointers and the trailing stream must belong to the caller's current CUDA device.
+// locate, rasterize and count_claims queue work without waiting for the stream. setup_simplices
+// and barycentrics wait for validation before queuing writes. count_skipped waits for its result.
+// Read outputs on the same stream or synchronise before using them elsewhere.
+//
+// Temporaries use cudaMallocAsync on the stream. K3 needs just an 8-byte work counter. After a
+// synchronisation the first allocation costs about 0.115 ms of host time on the benchmark GPU.
+// tetvox leaves the default memory pool settings unchanged (ADR 0013).
 //
 // Invalid arguments throw std::invalid_argument before any output is written, as on the CPU. A CUDA
 // error throws std::runtime_error with the CUDA error string; an error of queued work surfaces at

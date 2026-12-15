@@ -1,11 +1,13 @@
 // Minimal consumer of the installed tetvox C++ package (ADR 0004): reports the build, then
-// rasterises a Kuhn cube in 1D, 2D and 3D on the CPU and checks that it owns its voxels exactly
-// once (ADR 0010).
+// rasterises a Kuhn cube in 1D, 2D and 3D. Check exactly-once ownership on the CPU and compare
+// all six CUDA ops with the CPU in a CUDA build.
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -13,7 +15,47 @@
 #include "tetvox/cpu.hpp"
 #include "tetvox/device.hpp"
 
+#if TETVOX_CUDA_ENABLED
+#include "tetvox/cuda.hpp"
+#endif
+
 namespace {
+
+#if TETVOX_CUDA_ENABLED
+void check(cudaError_t result) {
+  if (result != cudaSuccess) {
+    throw std::runtime_error(cudaGetErrorString(result));
+  }
+}
+
+// Device storage on the caller's current device. Upload inputs before the ops and compare
+// outputs after synchronising their stream.
+template <class T>
+class DeviceBuffer {
+ public:
+  explicit DeviceBuffer(std::size_t count) : bytes_(count * sizeof(T)) {
+    check(cudaMalloc(&data_, bytes_));
+  }
+  explicit DeviceBuffer(const std::vector<T>& input) : DeviceBuffer(input.size()) {
+    check(cudaMemcpy(data_, input.data(), bytes_, cudaMemcpyHostToDevice));
+  }
+  ~DeviceBuffer() { cudaFree(data_); }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+  T* get() const { return static_cast<T*>(data_); }
+
+  bool matches(const std::vector<T>& expected) const {
+    std::vector<T> host(bytes_ / sizeof(T));
+    check(cudaMemcpy(host.data(), data_, bytes_, cudaMemcpyDeviceToHost));
+    return host.size() == expected.size() && std::memcmp(host.data(), expected.data(), bytes_) == 0;
+  }
+
+ private:
+  void* data_ = nullptr;
+  std::size_t bytes_;
+};
+#endif
 
 // Side of the cube [0, side]^D, in voxels.
 constexpr int64_t side = 3;
@@ -82,6 +124,44 @@ bool rasterize_kuhn_cube() {
   std::vector<float> bary(voxels * D);
   tetvox::cpu::rasterize(setup, shape, simplex_id.data(), bary.data());
   tetvox::cpu::count_claims(setup, shape, claims.data());
+
+#if TETVOX_CUDA_ENABLED
+  // The CUDA views have the same layout, with device pointers throughout.
+  DeviceBuffer<float> vertices(positions);
+  DeviceBuffer<int32_t> indices(simplices);
+  const tetvox::MeshView<float, D> device_mesh{vertices.get(), indices.get(), num_vertices, num};
+  DeviceBuffer<int64_t> n(normals.size()), c(offsets.size()), lo(box_lo.size()), hi(box_hi.size());
+  DeviceBuffer<float> f(fractions.size()), scale(bary_scale.size());
+  DeviceBuffer<tetvox::SimplexStatus> device_status(status.size());
+  const tetvox::SimplexSetupView<float, D> device_setup{
+      num, n.get(), c.get(), f.get(), scale.get(), lo.get(), hi.get(), device_status.get()};
+  DeviceBuffer<int32_t> ids(voxels), located(voxels), counts(voxels);
+  DeviceBuffer<float> weights(bary.size()), chained(bary.size());
+
+  cudaStream_t stream;
+  check(cudaStreamCreate(&stream));
+  tetvox::cuda::setup_simplices(device_mesh, tetvox::default_snap_bits, device_setup, stream);
+  const auto device_skipped = tetvox::cuda::count_skipped(device_status.get(), num, stream);
+  tetvox::cuda::locate(device_setup, shape, located.get(), stream);
+  tetvox::cuda::barycentrics(device_setup, shape, located.get(), chained.get(), stream);
+  tetvox::cuda::rasterize(device_setup, shape, ids.get(), weights.get(), stream);
+  tetvox::cuda::count_claims(device_setup, shape, counts.get(), stream);
+  check(cudaStreamSynchronize(stream));
+  check(cudaStreamDestroy(stream));
+
+  // Both the separate ops and the fused op must reproduce the CPU raster byte for byte.
+  const bool match = device_skipped.inverted == skipped.inverted &&
+                     device_skipped.outside_window == skipped.outside_window &&
+                     device_status.matches(status) && n.matches(normals) && c.matches(offsets) &&
+                     f.matches(fractions) && scale.matches(bary_scale) && lo.matches(box_lo) &&
+                     hi.matches(box_hi) && located.matches(simplex_id) && chained.matches(bary) &&
+                     ids.matches(simplex_id) && weights.matches(bary) && counts.matches(claims);
+  std::printf("tetvox: %zuD CUDA outputs %s the CPU bit for bit\n", D,
+              match ? "match" : "differ from");
+  if (!match) {
+    return false;
+  }
+#endif
 
   // The half-open box [0, side)^D is owned exactly once; the layers at index side are not owned.
   int64_t errors = 0;

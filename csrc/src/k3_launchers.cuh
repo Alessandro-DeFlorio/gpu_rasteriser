@@ -2,13 +2,8 @@
 // The row procedure solves the row and writes the voxels the simplex owns; each voxel has one
 // writer, so the writes need no atomics.
 //
-// How rows reach threads is the open choice of ADR 0010 D1. Its three candidates are built here
-// side by side, as types with one static `launch`, so that the launcher benchmark
-// (benchmarks/k3_launchers.cu) times them in one binary and the owner decides on the numbers
-// (draft ADR 0013). They write the same output.
-//
-// Launchers (b) and (c) use persistent thread blocks that fetch work through a device-side counter
-// with one atomic per chunk: the scheme of Laine & Karras, "High-Performance Software Rasterization
+// Persistent blocks fetch batches of simplices with one atomic per batch (ADR 0013), following
+// the work counter of Laine & Karras, "High-Performance Software Rasterization
 // on GPUs" (HPG 2011), also used by Laine et al., "Modular Primitives for High-Performance
 // Differentiable Rendering" (ACM TOG 39(6), 2020). The idea is taken from the papers; no code of
 // theirs is used (ADR 0010 D5, R4 §5).
@@ -20,7 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cub/device/device_scan.cuh>
+#include <stdexcept>
 
 #include "common.hpp"
 #include "cuda_common.cuh"
@@ -83,13 +78,13 @@ __device__ void store_barycentrics(const SimplexRecord<T, D>& rec, const int64_t
 }
 
 // The K3 row procedure for box row `row` of simplex t: writes t at the voxels the row owns and,
-// with Bary, their π_1..π_D. RejectFirst selects the row solver (ADR 0010 D2).
-template <bool Bary, bool RejectFirst, Real T, std::size_t D>
+// with Bary, their π_1..π_D.
+template <bool Bary, Real T, std::size_t D>
 __device__ void raster_row(const RasterJob<T, D>& job, int64_t t, int64_t row) {
   const SimplexRecord<T, D> rec = load_record(job.s, t);
   int64_t x[D];
   box_row_indices(clipped_box(rec, job.shape), row, x);
-  const RowSpan span = solve_row<RejectFirst>(rec, x, job.shape[D - 1]);
+  const RowSpan span = row_span(rec, x, job.shape[D - 1]);
   const int64_t row_start = voxel_index(job.shape, x);
   for (int64_t i = span.first; i <= span.last; ++i) {
     job.simplex_id[row_start + i] = static_cast<int32_t>(t);
@@ -116,35 +111,6 @@ __device__ inline int64_t simplex_of_row(const int64_t* row_offsets, int64_t cou
   return lo;
 }
 
-// rows[t] = the number of K3 rows of simplex t. The extra element rows[num_simplices] = 0 makes the
-// exclusive scan end with the total.
-template <Real T, std::size_t D>
-struct CountRows {
-  RasterJob<T, D> job;
-  int64_t* rows;  // (num_simplices + 1)
-
-  __device__ void operator()(int64_t t) const {
-    rows[t] = t < job.s.num_simplices ? num_rows_of(job, t) : 0;
-  }
-};
-
-// In-place exclusive prefix sum of n values.
-inline void exclusive_scan(int64_t* values, int64_t n, cudaStream_t stream) {
-  std::size_t bytes = 0;
-  check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, values, values, n, stream));
-  const Temporary<char> storage(static_cast<int64_t>(bytes), stream);
-  check(cub::DeviceScan::ExclusiveSum(storage.get(), bytes, values, values, n, stream));
-}
-
-// Queues the row counts of every simplex and their exclusive scan: row_offsets[t] is the first
-// global row of simplex t and row_offsets[num_simplices] the number of rows.
-template <Real T, std::size_t D>
-void scan_row_counts(const RasterJob<T, D>& job, int64_t* row_offsets, cudaStream_t stream) {
-  const int64_t count = job.s.num_simplices + 1;
-  for_each<threads_per_block>(count, CountRows<T, D>{job, row_offsets}, stream);
-  exclusive_scan(row_offsets, count, stream);
-}
-
 // The number of blocks of a persistent launch: as many as the device keeps resident at once, from
 // the occupancy query (ADR 0010 D4). More blocks would only wait for a multiprocessor.
 template <class Kernel>
@@ -155,7 +121,11 @@ int resident_blocks(Kernel kernel, int threads) {
   check(cudaGetDevice(&device));
   int multiprocessors = 0;
   check(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
-  return per_multiprocessor * multiprocessors;
+  const int blocks = per_multiprocessor * multiprocessors;
+  if (blocks == 0) {
+    throw std::runtime_error("K3 kernel cannot fit a thread block on this CUDA device");
+  }
+  return blocks;
 }
 
 // A device-side work counter, starting at 0.
@@ -175,78 +145,7 @@ __device__ inline int64_t take(unsigned long long* next, int count) {
   return static_cast<int64_t>(atomicAdd(next, static_cast<unsigned long long>(count)));
 }
 
-// ---- Launcher (a): global scan, total read back, one thread per row. ----
-
-template <bool Bary, bool RejectFirst, Real T, std::size_t D>
-struct RowOfScan {
-  RasterJob<T, D> job;
-  const int64_t* row_offsets;  // (num_simplices + 1)
-
-  __device__ void operator()(int64_t r) const {
-    const int64_t t = simplex_of_row(row_offsets, job.s.num_simplices, r);
-    raster_row<Bary, RejectFirst>(job, t, r - row_offsets[t]);
-  }
-};
-
-// Counts the rows of each simplex, scans the counts, reads the total back (waits for the stream
-// once) and launches one thread per row, in blocks of Threads; the thread finds its simplex by
-// binary search in the scan.
-template <int Threads>
-struct ScanLauncher {
-  template <bool Bary, bool RejectFirst, Real T, std::size_t D>
-  static void launch(const RasterJob<T, D>& job, cudaStream_t stream) {
-    const int64_t num_simplices = job.s.num_simplices;
-    const Temporary<int64_t> row_offsets(num_simplices + 1, stream);
-    scan_row_counts(job, row_offsets.get(), stream);
-    const int64_t rows = read_back(row_offsets.get() + num_simplices, stream);
-    for_each<Threads>(rows, RowOfScan<Bary, RejectFirst, T, D>{job, row_offsets.get()}, stream);
-  }
-};
-
-// ---- Launcher (b): global scan, persistent blocks taking chunks of rows. ----
-
-// Every block takes ChunkRows consecutive global rows at a time until the rows run out; the total
-// is read on the device. Thread i of the block handles rows i, i + Threads, … of the chunk.
-template <bool Bary, bool RejectFirst, int Threads, int ChunkRows, Real T, std::size_t D>
-__global__ void row_chunks_kernel(RasterJob<T, D> job, const int64_t* row_offsets,
-                                  unsigned long long* next_row) {
-  __shared__ int64_t taken;
-  const int64_t rows = row_offsets[job.s.num_simplices];
-  while (true) {
-    if (threadIdx.x == 0) {
-      taken = take(next_row, ChunkRows);
-    }
-    __syncthreads();
-    const int64_t first = taken;
-    if (first >= rows) {
-      return;
-    }
-    const int64_t end = min64(first + ChunkRows, rows);
-    for (int64_t r = first + threadIdx.x; r < end; r += Threads) {
-      const int64_t t = simplex_of_row(row_offsets, job.s.num_simplices, r);
-      raster_row<Bary, RejectFirst>(job, t, r - row_offsets[t]);
-    }
-    __syncthreads();  // every thread has read `taken` before thread 0 replaces it
-  }
-}
-
-template <int Threads, int ChunkRows>
-struct RowChunkLauncher {
-  template <bool Bary, bool RejectFirst, Real T, std::size_t D>
-  static void launch(const RasterJob<T, D>& job, cudaStream_t stream) {
-    const Temporary<int64_t> row_offsets(job.s.num_simplices + 1, stream);
-    scan_row_counts(job, row_offsets.get(), stream);
-    const WorkCounter next_row(stream);
-    const auto kernel = row_chunks_kernel<Bary, RejectFirst, Threads, ChunkRows, T, D>;
-    kernel<<<resident_blocks(kernel, Threads), Threads, 0, stream>>>(job, row_offsets.get(),
-                                                                     next_row.get());
-    check(cudaGetLastError());
-  }
-};
-
-// ---- Launcher (c): persistent blocks taking batches of simplices. ----
-
-// Fewest batches a block of launcher (c) should get, for a mesh small enough for the choice to
+// Fewest batches a block should get, for a mesh small enough for the choice to
 // exist: a small mesh is cut into smaller batches than BatchSimplices, since with few batches per
 // block the blocks that take the last ones finish long after the others (and with fewer batches
 // than blocks, some blocks get none). Chosen on 8192 triangles of 64 rows each and on 6 and 48
@@ -258,7 +157,7 @@ inline constexpr int min_batches_per_block = 16;
 // handles rows i, i + Threads, … and finds the simplex of each by binary search in the batch's
 // scan. No global scan, no temporary but the counter, no search over all simplices.
 // Precondition: 1 <= batch <= BatchSimplices.
-template <bool Bary, bool RejectFirst, int Threads, int BatchSimplices, Real T, std::size_t D>
+template <bool Bary, int Threads, int BatchSimplices, Real T, std::size_t D>
 __global__ void simplex_batches_kernel(RasterJob<T, D> job, unsigned long long* next_simplex,
                                        int batch) {
   __shared__ int64_t taken;
@@ -290,31 +189,47 @@ __global__ void simplex_batches_kernel(RasterJob<T, D> job, unsigned long long* 
     const int64_t rows = row_offsets[batch];
     for (int64_t r = threadIdx.x; r < rows; r += Threads) {
       const int64_t j = simplex_of_row(row_offsets, batch, r);
-      raster_row<Bary, RejectFirst>(job, first + j, r - row_offsets[j]);
+      raster_row<Bary>(job, first + j, r - row_offsets[j]);
     }
     __syncthreads();  // every thread is done with the shared scan before the next batch
   }
 }
 
-template <int Threads, int BatchSimplices, int MinBatchesPerBlock = min_batches_per_block>
+template <int Threads, int BatchSimplices>
 struct SimplexBatchLauncher {
-  template <bool Bary, bool RejectFirst, Real T, std::size_t D>
+  static constexpr int max_batch = BatchSimplices;
+
+  template <bool Bary, Real T, std::size_t D>
+  static int resident() {
+    return resident_blocks(simplex_batches_kernel<Bary, Threads, BatchSimplices, T, D>, Threads);
+  }
+
+  static int batch_size(int64_t simplices, int64_t blocks) {
+    return static_cast<int>(
+        max64(1, min64(max_batch, simplices / (blocks * min_batches_per_block))));
+  }
+
+  template <bool Bary, Real T, std::size_t D>
   static void launch(const RasterJob<T, D>& job, cudaStream_t stream) {
-    const WorkCounter next_simplex(stream);
-    const auto kernel = simplex_batches_kernel<Bary, RejectFirst, Threads, BatchSimplices, T, D>;
-    const int64_t resident = resident_blocks(kernel, Threads);
-    const int64_t batch =
-        max64(1, min64(BatchSimplices, job.s.num_simplices / (resident * MinBatchesPerBlock)));
+    const int64_t capacity = resident<Bary, T, D>();
+    const int batch = batch_size(job.s.num_simplices, capacity);
     const int64_t batches = (job.s.num_simplices + batch - 1) / batch;
-    const auto blocks = static_cast<unsigned int>(min64(resident, batches));
-    kernel<<<blocks, Threads, 0, stream>>>(job, next_simplex.get(), static_cast<int>(batch));
+    const auto blocks = static_cast<unsigned int>(min64(capacity, batches));
+    const WorkCounter next_simplex(stream);
+    simplex_batches_kernel<Bary, Threads, BatchSimplices>
+        <<<blocks, Threads, 0, stream>>>(job, next_simplex.get(), batch);
     check(cudaGetLastError());
   }
 };
 
+// ADR 0013, tuned on the adult atlas and jittered 2D meshes. The benchmark uses this alias too.
+inline constexpr int batch_threads = 128;
+inline constexpr int batch_simplices = 64;
+using Launcher = SimplexBatchLauncher<batch_threads, batch_simplices>;
+
 // locate (Bary false) and rasterize (Bary true): clears the outputs, then queues the rows through
 // Launch.
-template <class Launch, bool Bary, bool RejectFirst, Real T, std::size_t D>
+template <class Launch, bool Bary, Real T, std::size_t D>
 void raster(const SimplexSetupView<T, D>& s, const GridShape<D>& shape, int32_t* simplex_id,
             T* bary, cudaStream_t stream) {
   check_shape(shape);
@@ -330,7 +245,7 @@ void raster(const SimplexSetupView<T, D>& s, const GridShape<D>& shape, int32_t*
     return;
   }
   const RasterJob<T, D> job{s, to_extents(shape), simplex_id, bary};
-  Launch::template launch<Bary, RejectFirst>(job, stream);
+  Launch::template launch<Bary>(job, stream);
 }
 
 }  // namespace tetvox::cuda::detail

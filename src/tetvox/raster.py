@@ -14,8 +14,10 @@ The backend follows the arrays (ADR 0012): CPU arrays run on the CPU, CUDA array
 device, `ValueError` otherwise) on that device, with bit-identical results. A CUDA op queues its
 work on `stream`, a raw `cudaStream_t` handle; `None` means the current stream of the device for
 torch tensors (so the ops follow `with torch.cuda.stream(s):`) and the default stream 0 for other
-frameworks. CPU ops ignore `stream`. Outputs are complete once the stream has run: read them on
-the same stream, or synchronise it first. A CUDA failure raises `RuntimeError`.
+frameworks. CPU ops ignore `stream`. On CUDA, `locate`, `rasterize` and `count_claims` return
+without waiting. `setup_simplices` and `barycentrics` wait for validation before queuing writes.
+`count_skipped` waits for the counts. Read outputs on the same stream or synchronise it first.
+A CUDA failure raises `RuntimeError`.
 
 torch notes (ADR 0012). The ops record no autograd graph, so a tensor that requires grad is a
 `TypeError`: pass `tensor.detach()`. With an explicit `stream`, the tensors an op allocates are

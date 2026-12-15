@@ -17,6 +17,9 @@ from tetvox import SimplexSetup, SimplexStatus
 
 # Absolute tolerance of pi against the exact value (ADR 0008).
 PI_ATOL = {np.float32: 1e-6, np.float64: 1e-12}
+# Keep the adult atlas test's reproducible exact-reference sample for each real mesh.
+SAMPLE_SIZE = 2000
+SAMPLE_SEED = 0
 # Owned voxels satisfy pi_1..pi_D >= 0 and 1 - sum(pi) >= -SUM_TOL (ADR 0008).
 SUM_TOL = 1e-6
 DTYPES = [np.float32, np.float64]
@@ -447,12 +450,45 @@ def test_atlas_owned_exactly_once(distinct_atlas: Path) -> None:
     setup = tetvox.setup_simplices(mesh.positions, mesh.simplices)
     assert tetvox.count_skipped(setup) == tetvox.SkippedSimplices(0, 0)
     claims = tetvox.count_claims(setup, shape)
-    expected = np.zeros(shape, np.int32)
+    simplex_id, bary = tetvox.rasterize(setup, shape)
+    assert_box_raster(claims, simplex_id, bary)
+
+
+def assert_box_raster(
+    claims: npt.NDArray[np.int32],
+    simplex_id: npt.NDArray[np.int32],
+    bary: npt.NDArray[np.floating],
+) -> None:
+    """Every voxel in the half-open 3D box is claimed once, every far layer is empty."""
+    expected = np.zeros_like(claims)
     expected[:-1, :-1, :-1] = 1
     np.testing.assert_array_equal(claims, expected)
-    simplex_id, bary = tetvox.rasterize(setup, shape)
     np.testing.assert_array_equal(simplex_id >= 0, claims == 1)
     assert_barycentrics_valid(simplex_id, bary)
+
+
+def test_mcrib_boundary_stays_on_box_faces(mcrib_run: Path) -> None:
+    """Each vertex on a template face stays on that face, including edges and corners."""
+    start = tetvox.load_atlas_npz(mcrib_run / "mesh_start.npz").mesh
+    final = tetvox.load_atlas_npz(mcrib_run / "mesh_final.npz").mesh
+    assert start.positions.shape == final.positions.shape == (33882, 3)
+    assert start.simplices.shape == (210872, 4)
+    np.testing.assert_array_equal(start.simplices, final.simplices)
+    assert not np.array_equal(start.positions, final.positions)
+    assert atlas_grid_shape(start.positions) == atlas_grid_shape(final.positions) == (141, 169, 144)
+    for face in (np.zeros(3), start.positions.max(axis=0)):
+        np.testing.assert_array_equal(start.positions == face, final.positions == face)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_mcrib_raster(mcrib_mesh: Path, dtype: type[np.floating]) -> None:
+    mesh = tetvox.load_atlas_npz(mcrib_mesh, dtype=dtype).mesh
+    shape = atlas_grid_shape(mesh.positions)
+    setup = tetvox.setup_simplices(mesh.positions, mesh.simplices)
+    assert tetvox.count_skipped(setup) == tetvox.SkippedSimplices(0, 0)
+    simplex_id, bary = tetvox.rasterize(setup, shape)
+    assert_box_raster(tetvox.count_claims(setup, shape), simplex_id, bary)
+    assert_sampled_pi(mesh.positions, mesh.simplices, simplex_id, bary)
 
 
 def test_adult_atlas_pi_against_reference(adult_atlas: Path) -> None:
@@ -468,15 +504,23 @@ def test_adult_atlas_pi_against_reference(adult_atlas: Path) -> None:
         tetvox.setup_simplices(mesh64.positions, mesh64.simplices), shape
     )
     np.testing.assert_array_equal(simplex_id, simplex_id64)
-    owned = np.argwhere(simplex_id >= 0)
-    sample = owned[np.random.default_rng(0).choice(len(owned), size=2000, replace=False)]
-    for voxel in sample:
-        i0, i1, i2 = (int(v) for v in voxel)
-        t = int(simplex_id[i0, i1, i2])
-        exact = ref.owned_pi(
-            ref.setup_simplex(mesh64.positions[mesh64.simplices[t]], K), (i0, i1, i2), K
-        )
+    assert_sampled_pi(mesh64.positions, mesh64.simplices, simplex_id, bary32, bary64)
+
+
+def assert_sampled_pi(
+    positions: npt.NDArray[np.floating],
+    simplices: npt.NDArray[np.int32],
+    simplex_id: npt.NDArray[np.int32],
+    *barycentrics: npt.NDArray[np.floating],
+) -> None:
+    """Check owners and pi on the same reproducible sample as the adult atlas test."""
+    owned = np.flatnonzero(simplex_id >= 0)
+    sample = np.random.default_rng(SAMPLE_SEED).choice(owned, size=SAMPLE_SIZE, replace=False)
+    for index in sample:
+        voxel = tuple(int(v) for v in np.unravel_index(index, simplex_id.shape))
+        t = int(simplex_id[voxel])
+        exact = ref.owned_pi(ref.setup_simplex(positions[simplices[t]], K), voxel, K)
         assert exact is not None
         expected = [float(x) for x in exact[1:]]
-        np.testing.assert_allclose(bary32[i0, i1, i2], expected, rtol=0, atol=PI_ATOL[np.float32])
-        np.testing.assert_allclose(bary64[i0, i1, i2], expected, rtol=0, atol=PI_ATOL[np.float64])
+        for bary in barycentrics:
+            np.testing.assert_allclose(bary[voxel], expected, rtol=0, atol=PI_ATOL[bary.dtype.type])

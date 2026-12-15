@@ -1,5 +1,5 @@
 // Launch helpers of the CUDA backend: error check, one-thread-per-index launches, stream-ordered
-// temporaries, fills and read-backs. Shared by cuda.cu, the K3 launchers (k3_launchers.cuh) and the
+// temporaries, fills and read-backs. Shared by cuda.cu, the K3 launcher (k3_launchers.cuh) and the
 // launcher benchmark (benchmarks/k3_launchers.cu). Private to the library: not installed.
 #pragma once
 
@@ -19,10 +19,9 @@ namespace tetvox::cuda::detail {
 // `detail::` names both sets inside tetvox::cuda.
 using namespace tetvox::detail;
 
-// Threads per block of the kernels with one thread per index (setup, validation, counts,
-// barycentrics, claims). A common starting value, kept by the owner (2026-12-14); the launcher
-// benchmark times the K3 row kernels with others (ADR 0010 D4). It does not affect any result.
-inline constexpr int threads_per_block = 256;
+// One thread per index (setup, validation, counts, barycentrics, claims). ADR 0013 picked 128
+// from adult atlas timings. K3 sets its own block size in k3_launchers.cuh.
+inline constexpr int threads_per_block = 128;
 
 // Most blocks of one launch: the largest first dimension of a grid of thread blocks (2^31 − 1 on
 // every compute capability; CUDA C++ Programming Guide, "Compute Capabilities").
@@ -48,20 +47,18 @@ __global__ void for_each_kernel(int64_t n, Body body) {
   }
 }
 
-// Queues body(i) for every i in [0, n), in blocks of Threads threads. Launches nothing when the
-// range is empty (n <= 0, as a CPU loop over it). Work that needs more than one launch throws: left
-// as it is by the owner (2026-12-14) until the K3 launcher is chosen, since only launcher (a)'s row
-// count can get there.
-template <int Threads, class Body>
+// Queues body(i) for every i in [0, n). At 128 threads per block the one-launch error is
+// unreachable below about 2.7e11 items (over 1 TB for simplex_id alone, ADR 0013).
+template <class Body>
 void for_each(int64_t n, const Body& body, cudaStream_t stream) {
   if (n <= 0) {
     return;
   }
-  const int64_t blocks = (n + Threads - 1) / Threads;
+  const int64_t blocks = 1 + (n - 1) / threads_per_block;
   if (blocks > max_blocks) {
     throw std::runtime_error("the work does not fit one CUDA launch (more than 2^31 - 1 blocks)");
   }
-  for_each_kernel<<<static_cast<unsigned int>(blocks), Threads, 0, stream>>>(n, body);
+  for_each_kernel<<<static_cast<unsigned int>(blocks), threads_per_block, 0, stream>>>(n, body);
   check(cudaGetLastError());
 }
 

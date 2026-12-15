@@ -1,0 +1,5 @@
+#pragma once
+
+namespace bench {
+inline constexpr char repository[] = "@repository_path@";
+}  // namespace bench

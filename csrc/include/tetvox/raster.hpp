@@ -307,48 +307,6 @@ TETVOX_FORCEINLINE TETVOX_HD RowSpan row_span(const SimplexRecord<T, D>& rec, co
 
 namespace detail {
 
-// Candidate of ADR 0010 D2, built beside row_span until the owner decides on the timings
-// (docs/knowledge/rasteriser-cuda.md): row_span with a division-free reject of empty rows first.
-// t_j is linear along the row, so its largest value over the clipped range is at one end of it; if
-// that is negative for some face, the row owns nothing and no division is done. The test is the
-// trivial reject of Laine & Karras, "High-Performance Software Rasterization on GPUs" (HPG 2011),
-// which biases each edge function to the box corner where it is largest; here the box is one row
-// (R4 §6.2 item 4). The owned indices are those of row_span; an empty row may come back as a
-// different empty span. Same precondition as row_span.
-template <Real T, std::size_t D>
-TETVOX_FORCEINLINE TETVOX_HD RowSpan row_span_reject_first(const SimplexRecord<T, D>& rec,
-                                                           const int64_t (&x)[D], int64_t extent) {
-  constexpr std::size_t axis = D - 1;
-  RowSpan s{max64(rec.box_lo[axis], 0), min64(rec.box_hi[axis], extent - 1)};
-  if (s.first > s.last) {
-    return RowSpan{0, -1};  // the row misses the grid: both ends must lie in the box (ADR 0006)
-  }
-  const int64_t u_first = s.first - rec.box_lo[axis];
-  const int64_t u_last = s.last - rec.box_lo[axis];
-  int64_t b[D + 1];
-  int64_t any_largest = 0;  // its sign bit is set when the largest t_j of some face is negative
-  for (std::size_t j = 0; j <= D; ++j) {
-    const int64_t a = rec.normal[j][axis];
-    b[j] = rec.offset[j];
-    for (std::size_t d = 0; d < axis; ++d) {
-      b[j] += rec.normal[j][d] * (x[d] - rec.box_lo[d]);
-    }
-    any_largest |= b[j] + a * (a > 0 ? u_last : u_first);
-  }
-  if (any_largest < 0) {
-    return RowSpan{0, -1};
-  }
-  for (std::size_t j = 0; j <= D; ++j) {
-    const int64_t a = rec.normal[j][axis];
-    if (a > 0) {
-      s.first = max64(s.first, rec.box_lo[axis] + ceil_div(-b[j], a));
-    } else if (a < 0) {
-      s.last = min64(s.last, rec.box_lo[axis] + floor_div(b[j], -a));
-    }
-  }
-  return s;
-}
-
 // Gather and scatter one record from and to the structure-of-arrays view.
 template <Real T, std::size_t D>
 TETVOX_HD SimplexRecord<T, D> load_record(const SimplexSetupView<T, D>& s, int64_t i) {

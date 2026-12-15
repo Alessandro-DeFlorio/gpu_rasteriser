@@ -4,6 +4,11 @@ Status: accepted (2026-11-24). Owner answers to the decision lists of R3 ("Impac
 points 1–15) and R4 (D1–D5), in the numbering of the session's proposal (points 1–18 below). Amends
 ADRs 0005–0009 as stated under "Consequences".
 
+**Amendment (2026-12-15, ADR 0013).** D1, D2 and D4 are resolved. K3 uses persistent simplex batches
+(launcher (c)) and the existing `row_span`. Blocks have 128 threads. Batches hold up to 64
+simplices and shrink on small meshes to target 16 batches per resident block. The benchmark
+checks two batch sizes.
+
 Context: `docs/research/R3-dimension-generic-rasteriser.md` (a `template <int D>` header is bit for
 bit equal to the 3D header and as fast on CPU and GPU; a hand-written 2D path is no faster than the
 generic code with the same integer widths; 4D needs `__int128` per sample at k = 14) and

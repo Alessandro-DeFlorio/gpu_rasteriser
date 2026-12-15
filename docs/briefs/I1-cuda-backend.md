@@ -4,11 +4,17 @@ Implementation brief for the `implementer` agent. Branch: **`cuda-backend`** (cr
 by the launching session). Work one phase at a time; each phase ends at a review gate where the
 launching session reviews, runs `/check` and `/code-review`, reports to the owner and commits.
 
-**Status (2026-12-14): phases 1 and 2 are done, reviewed and committed; phase 3 is next.** Phase 3
-runs in a new session, and its section below is the complete handoff. The phase 1 and 2 sections
-are kept as the record of what was asked. Where the outcome differs from them, the record is
-ROADMAP ("In progress"), ADR 0012's amendments and ADR 0013. For example, tensors that require
-grad do not fail in the DLPack export, so the wrappers now reject them.
+**Status (2026-12-15). All three phases are implemented on `cuda-backend`.**
+The phase descriptions below preserve the original requirements and starting state. For current
+work, start with the [roadmap](../ROADMAP.md#in-progress). The remaining gate is review and
+owner approval before merging into `main`. The original phase 3 launch instructions are obsolete.
+
+- [ADR 0012](../decisions/0012-cuda-backend-contract.md) covers streams, validation and torch.
+  [ADR 0013](../decisions/0013-k3-launcher.md) records why the public ops use launcher (c).
+  Commit `e074ced` preserves the other launchers, tuning grid and alternate row solver.
+- [CUDA backend notes](../knowledge/rasteriser-cuda.md) cover the final implementation,
+  verification, kernel resources and timings. [Build notes](../knowledge/build.md) cover the
+  environment, toolchain and local data requirements.
 
 ## Goal
 `tetvox::cuda::*`, the CUDA twins of `tetvox::cpu::*` (ADR 0007, 0009, 0010): `setup_simplices`,
@@ -293,9 +299,6 @@ Until now, the exhaustive 3D tests use only the five undeformed atlas templates.
   - push `main`;
   - delete the branch locally and on origin, as was done for earlier branches;
   - move the CUDA item to "Done" in the ROADMAP.
-- **To start phase 3** in a new Claude Code session in this repo: launch the `implementer` agent
-  in the background on branch `cuda-backend` with "Do phase 3 of `docs/briefs/I1-cuda-backend.md`".
-  The launching session then runs the gate above.
 
 ## Out of scope
 - Ops 7–12 (interpolation, gradients, accumulation).

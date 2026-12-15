@@ -8,6 +8,10 @@ snapping and the arithmetic hold for simplices of dimension D = 1, 2, 3; `2k + 3
 case of `(D−1)k + DL ≤ 62 − ⌊log₂(2·D!)⌋`; K3 rows run along the last axis; "no atomics" is open for
 the K3 launcher until the CUDA item benchmarks the candidates.
 
+**Amendment (2026-12-15, ADR 0013).** K3 ownership uses persistent blocks and one atomic fetch
+per batch on a work counter. The blocks scan row counts in shared memory. There is no sorting,
+no atomic write to the CUDA ownership outputs and no state carried from one call to the next.
+
 Context: `docs/research/R1-watertight-tet-rasterisation.md` (§1–§3, "Impact on design"). Policies on
 the boundary, invalid meshes and the raster buffer are in ADR 0005; this ADR does not repeat them.
 

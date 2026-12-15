@@ -3,9 +3,7 @@
 // (cpu.cpp), so the two backends agree bit for bit.
 //
 // Ownership is found with K3 (ADR 0006): one work item per row, along the last axis, of each
-// simplex's grid-clipped box. The row procedure and the three candidate launchers of ADR 0010 D1
-// are in k3_launchers.cuh; locate and rasterize use launcher (a) until the owner chooses one
-// (draft ADR 0013).
+// simplex's grid-clipped box. Persistent blocks process batches of simplices (ADR 0013).
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -20,17 +18,6 @@
 
 namespace tetvox::cuda {
 namespace {
-
-// The K3 launcher and row solver of locate and rasterize: launcher (a) and row_span, as built in
-// phase 1 of the CUDA item, until the owner decides on the benchmark (draft ADR 0013).
-using Launcher = detail::ScanLauncher<detail::threads_per_block>;
-constexpr bool reject_first = false;
-
-// Queues body(i) for every i in [0, n), one thread per index.
-template <class Body>
-void for_each(int64_t n, const Body& body, cudaStream_t stream) {
-  detail::for_each<detail::threads_per_block>(n, body, stream);
-}
 
 // Sets a flag where valid(i) fails. Every writer stores the same value, so the plain store is safe.
 template <class Valid>
@@ -54,7 +41,7 @@ bool any_invalid(int64_t n, const Valid& valid, cudaStream_t stream) {
   }
   const detail::Temporary<int> flag(1, stream);
   detail::fill_bytes(flag.get(), 1, detail::zero_byte, stream);
-  for_each(n, FlagInvalid<Valid>{valid, flag.get()}, stream);
+  detail::for_each(n, FlagInvalid<Valid>{valid, flag.get()}, stream);
   return detail::read_back(flag.get(), stream) != 0;
 }
 
@@ -171,7 +158,7 @@ void setup_simplices(const MeshView<T, D>& mesh, int snap_bits, const SimplexSet
                   stream)) {
     throw std::invalid_argument(detail::bad_simplex_index_message);
   }
-  for_each(mesh.num_simplices, SetupSimplex<T, D>{mesh, snap_bits, out}, stream);
+  detail::for_each(mesh.num_simplices, SetupSimplex<T, D>{mesh, snap_bits, out}, stream);
 }
 
 SkippedSimplices count_skipped(const SimplexStatus* status, int64_t num_simplices,
@@ -181,7 +168,7 @@ SkippedSimplices count_skipped(const SimplexStatus* status, int64_t num_simplice
   }
   const detail::Temporary<SkippedCounts> counts(1, stream);
   detail::fill_bytes(counts.get(), 1, detail::zero_byte, stream);
-  for_each(num_simplices, CountSkipped{status, counts.get()}, stream);
+  detail::for_each(num_simplices, CountSkipped{status, counts.get()}, stream);
   const SkippedCounts skipped = detail::read_back(counts.get(), stream);
   return SkippedSimplices{static_cast<int64_t>(skipped.inverted),
                           static_cast<int64_t>(skipped.outside_window)};
@@ -190,7 +177,7 @@ SkippedSimplices count_skipped(const SimplexStatus* status, int64_t num_simplice
 template <Real T, std::size_t D>
 void locate(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* simplex_id,
             cudaStream_t stream) {
-  detail::raster<Launcher, false, reject_first, T, D>(s, shape, simplex_id, nullptr, stream);
+  detail::raster<detail::Launcher, false, T, D>(s, shape, simplex_id, nullptr, stream);
 }
 
 template <Real T, std::size_t D>
@@ -202,13 +189,13 @@ void barycentrics(const SimplexSetupView<T, D>& s, GridShape<D> shape, const int
   if (any_invalid(voxels, ValidSimplexId<T, D>{s, extents, simplex_id}, stream)) {
     throw std::invalid_argument(detail::bad_simplex_id_message);
   }
-  for_each(voxels, BarycentricsOfVoxel<T, D>{s, extents, simplex_id, bary}, stream);
+  detail::for_each(voxels, BarycentricsOfVoxel<T, D>{s, extents, simplex_id, bary}, stream);
 }
 
 template <Real T, std::size_t D>
 void rasterize(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* simplex_id, T* bary,
                cudaStream_t stream) {
-  detail::raster<Launcher, true, reject_first, T, D>(s, shape, simplex_id, bary, stream);
+  detail::raster<detail::Launcher, true, T, D>(s, shape, simplex_id, bary, stream);
 }
 
 template <Real T, std::size_t D>
@@ -220,7 +207,8 @@ void count_claims(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* 
     return;
   }
   detail::fill_bytes(claims, voxels, detail::zero_byte, stream);
-  for_each(s.num_simplices, CountClaims<T, D>{s, detail::to_extents(shape), claims}, stream);
+  detail::for_each(s.num_simplices, CountClaims<T, D>{s, detail::to_extents(shape), claims},
+                   stream);
 }
 
 #define TETVOX_INSTANTIATE_CUDA(T, D)                                                              \

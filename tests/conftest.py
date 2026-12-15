@@ -97,3 +97,19 @@ DISTINCT_ATLAS_MESHES = [
 def distinct_atlas(request: pytest.FixtureRequest) -> Path:
     """Each distinct atlas mesh in turn."""
     return local_atlas(request.param)
+
+
+@pytest.fixture
+def mcrib_run() -> Path:
+    """Local samseg run with the two endpoint meshes (ADR 0003)."""
+    run = ATLAS_ROOT.parent / "data" / "samseg_runs" / "mcrib_sub-001_ses-1mo"
+    for name in ("mesh_start.npz", "mesh_final.npz"):
+        if not (run / name).is_file():
+            pytest.skip(f"{run / name} not available")
+    return run
+
+
+@pytest.fixture(params=["mesh_start.npz", "mesh_final.npz"])
+def mcrib_mesh(mcrib_run: Path, request: pytest.FixtureRequest) -> Path:
+    """Before and after deformation, in template voxel coordinates."""
+    return mcrib_run / str(request.param)

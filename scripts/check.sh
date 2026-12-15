@@ -16,8 +16,8 @@ find csrc examples benchmarks \( -name '*.hpp' -o -name '*.cpp' -o -name '*.cu' 
 # C++ packaging test (ADR 0004): plain CMake build without Python, install, then build and run the
 # stand-alone consumer in examples/cpp against the installed package. Run for the default (CUDA)
 # configuration and for the CPU-only one (ADR 0008). The CUDA configuration also builds the K3
-# launcher benchmark and runs its check mode: every launcher candidate against the CPU rasterize,
-# bit for bit (ADR 0010 D1, D4).
+# launcher benchmark and runs its check mode: two batch sizes against the CPU rasterize,
+# bit for bit (ADR 0010 D4, ADR 0013).
 cpp_package_test() {
   local cpp=$1; shift
   cmake -S . -B "$cpp/core" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/$cpp/install" "$@" >/dev/null

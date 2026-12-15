@@ -105,59 +105,26 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   `docs/briefs/I1-cuda-backend.md` for the CUDA item.
 
 ## In progress
-- doing — First CUDA backend for ops 1–6 (ADR 0009, 0010, 0012), for D = 1, 2, 3, stream as the
-  last parameter, bit-identical to the CPU backend. Brief `docs/briefs/I1-cuda-backend.md`
-  (implementer agent, three phases with owner review gates, branch `cuda-backend`).
-  - Phase 1, correct GPU ops with launcher (a): **reviewed and committed (f4cd426, 2026-12-14);
-    fix round done.** `tetvox/cuda.hpp`, `csrc/src/cuda.cu`, shared helpers in
-    `csrc/src/common.hpp`, CUDA bindings with a stream and a device guard, `stream=` and torch
-    allocation in the Python wrappers, `tests/test_raster_cuda.py` (105 tests: 103 pass, the two
-    that need two GPUs are skipped), `scripts/kernel_stats.py`. Outputs equal the CPU's bit for
-    bit for D = 1, 2, 3 and both dtypes, including the five distinct atlas meshes, which are owned
-    exactly once on the GPU. No kernel uses local memory. Adult atlas, float32, medians:
-    `setup_simplices` 0.65 ms, `rasterize` 5.98 ms, both 6.22 ms (CPU in the same run: 5.1 and
-    24.6 ms). Facts, the kernel table and the timings are in `docs/knowledge/rasteriser-cuda.md`.
-    Fix round (owner answers and review findings): tensors that require grad raise `TypeError`
-    (ADR 0012, amendment 1); the binding switches device only when needed and restores the
-    previous one only if it has a context (amendment 2); outputs allocated for an explicit
-    `stream` are recorded on it with torch; a negative simplex count is an empty mesh, as on the
-    CPU; the stream test keeps its stream busy with `torch.cuda._sleep` instead of relying on a
-    slow kernel. Not testable on the dev laptop (one GPU): the `ValueError` for arrays on
-    different CUDA devices, and the device switch and restore (their two tests are written and
-    skipped, never run).
-  - Phase 2, launcher candidates and benchmark: **reviewed and committed (`e074ced`, 2026-12-14);
-    the owner accepted ADR 0013 as recommended (launcher (c)).** Launchers (b) (persistent
-    blocks taking chunks of rows) and (c) (persistent blocks taking batches of simplices, with a
-    block-local scan) beside (a) in `csrc/src/k3_launchers.cuh`, chosen by a template parameter;
-    the reject-first row solver `detail::row_span_reject_first` (D2) beside `row_span`;
-    `benchmarks/k3_launchers.cu` (CMake option `TETVOX_BUILD_BENCHMARKS`, needs zlib) with a
-    check mode that `check.sh` runs (14 candidates on 4 meshes, D = 1, 2, 3, both dtypes, each
-    equal to the CPU `rasterize` bit for bit) and a time mode. **The public ops still run
-    launcher (a) with `row_span` and 256 threads per block.**
-    Results (dev laptop GPU, float32, medians in ms, `locate` / `rasterize`, (a), (b), (c)):
-    adult atlas 4.05 / 5.23, 4.07 / 5.02, 3.75 / 4.56 (float64: 3.98 / 7.79, 3.97 / 6.99, 3.62 /
-    6.99); stretched to 256³ 6.62 / 9.35, 6.69 / 8.84, 5.99 / 7.98; 2.1 M 4-voxel triangles 3.75
-    / 4.77, 3.59 / 4.57, 3.01 / 4.15; 8,192 64-voxel triangles: tie; mcrib loop step 2.81, 2.75,
-    2.61. On meshes of a few large simplices (a) is the fastest: (c) is 21–23 % slower with 48
-    tetrahedra on 256³, 2.4–2.5× with 6, 1.8× with 8 triangles on 4096² and 5.6–6.1× with 2;
-    (b), with its fixed chunk, 2.4 to 3.3× on the 2 and 8 triangles. (b) and (c) return to the
-    caller without waiting ((a): 0.45–0.93 ms). Reject first: CPU `locate` 6–8 % slower on small
-    triangles and 3–5 % faster on the atlas; GPU `rasterize` 4–8 % slower on the atlas. Tables,
-    method and limits in `rasteriser-cuda.md` ("K3 launchers").
-    **Owner decisions (2026-12-14, ADR 0013 accepted):**
-    - launcher (c) with 128 threads, batches of 64 simplices and `min_batches_per_block = 16`;
-      no fallback to (a) for meshes of few simplices;
-    - keep `row_span` (D2 rejected);
-    - 128 threads per block for the other kernels;
-    - keep the one-launch `std::runtime_error`;
-    - keep `TETVOX_BUILD_BENCHMARKS` (default OFF) and zlib;
-    - leave the default memory pool alone and document its cost.
-    `/code-review high` of phase 2 found seven issues, listed in the brief's phase 3, which fixes
-    them.
-  - Phase 3, **todo, next: handed off to a new implementer run** (owner, 2026-12-14). The brief's
-    "Phase 3" section is self-contained: the state at handoff, the owner's decisions to apply, the
-    review findings to fix, a new test on the deformed mcrib meshes, the C++ example, docs,
-    acceptance and the gate. The owner approves the merge into `main` before it happens.
+- doing — First CUDA backend for ops 1–6 (ADR 0009, 0010, 0012, 0013), branch `cuda-backend`.
+  **Phase 3 implemented and checked on 2026-12-15.** Review and owner approval to merge into
+  `main` are pending. Brief `docs/briefs/I1-cuda-backend.md`.
+  - Phase 1 (`f4cd426` and `f39035e`) added the CUDA ops, device guard, Python stream and torch
+    support, byte comparisons with the CPU and validation checks. Phase 2 (`e074ced`) compared
+    the launchers and row solvers. The owner accepted ADR 0013 on 2026-12-14.
+  - Phase 3 keeps only persistent simplex batches with `row_span`, 128 threads, up to 64
+    simplices per batch and a target of 16 batches per resident block. Other kernels also use
+    128 threads. `locate` and `rasterize` no longer wait for the stream. K3 uses one 8-byte
+    counter. The default pool is unchanged. CPU disassembly matches `f39035e` exactly.
+  - All seven phase 2 findings addressed. The benchmark checks the shipped alias and a
+    200-simplex batch on grids sized from occupancy. Its time mode retains the phase 2 meshes.
+    The C++ consumer compares all six CUDA ops bit for bit with CPU results in 1D, 2D and 3D.
+  - `scripts/check.sh` passed both C++ package configurations and 30 benchmark cases at both
+    batch sizes. Python passed 245 tests with two multi-GPU skips. A separate CPU-only Python
+    build passed 134 tests. Both mcrib endpoint meshes pass exhaustive ownership, exact sampled
+    barycentrics and CPU/GPU parity in both dtypes. No kernel uses local memory.
+  - Adult atlas through Python, float32 / float64 medians in ms, `rasterize` 5.28 / 7.08,
+    setup + `rasterize` 5.48 / 8.29. Details, host times, register counts and the known cost
+    for coarse meshes are in [rasteriser-cuda.md](knowledge/rasteriser-cuda.md).
 
 ## Next
 - todo — `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,

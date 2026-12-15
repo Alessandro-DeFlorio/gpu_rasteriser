@@ -11,6 +11,11 @@ open for the K3 launcher until the CUDA item benchmarks the candidates. Amended 
 `setup_simplices` and `barycentrics` synchronise on the GPU (validation read-back), the
 `cudaMallocAsync` plan is final, and Python stream handling is settled.
 
+**Amendment (2026-12-15, ADR 0013).** Of CUDA ops 1–6, `setup_simplices` and `barycentrics` wait for
+validation, and `count_skipped` waits for its result. `locate`, `rasterize` and `count_claims` run
+without a stream wait. K3 scans row counts within each batch. Its only temporary allocation is
+an 8-byte work counter on the stream, updated atomically once per batch.
+
 Context: ADR 0005–0008, `docs/research/R1-watertight-tet-rasterisation.md` ("Recommended
 algorithm", "Impact on design"), `docs/research/R2-decoupling-cost-from-rasteriser.md` (§1, "Impact
 on design", addendum). The owner's requirement: each op does one thing, and it is clear which

@@ -19,15 +19,52 @@
 #include <stdexcept>
 
 #include "common.hpp"
-#include "cpu_raster.hpp"
 #include "tetvox/raster.hpp"
 
 namespace tetvox::cpu {
 namespace {
 
-// The row solver of locate and rasterize: row_span, until the owner decides on ADR 0010 D2 (draft
-// ADR 0013).
-constexpr bool reject_first = false;
+// Simplices per OpenMP work item. Box sizes vary widely, so simplices are handed out dynamically.
+constexpr int simplex_chunk = 64;
+
+template <class V>
+void fill(V* data, int64_t n, V value) {
+#pragma omp parallel for schedule(static)
+  for (int64_t i = 0; i < n; ++i) {
+    data[i] = value;
+  }
+}
+
+// Concurrent writers only meet where the mesh is not a tiling; the result is then unspecified, but
+// relaxed atomics keep it free of data races (ADR 0008).
+template <class V>
+inline void store_relaxed(V& target, V value) {
+  std::atomic_ref<V>(target).store(value, std::memory_order_relaxed);
+}
+
+// Calls visit(x, index) for every voxel centre x the (ok) simplex owns, one box row at a time.
+template <Real T, std::size_t D, class Visit>
+inline void for_each_owned(const SimplexRecord<T, D>& rec, const GridShape<D>& shape,
+                           const Visit& visit) {
+  const detail::Box<D> box = detail::clipped_box(rec, shape);
+  detail::for_each_in_box<D - 1>(box, [&](auto... lead) {
+    const int64_t row[D] = {lead..., 0};
+    const RowSpan span = row_span(rec, row, shape[D - 1]);
+    const int64_t row_start = detail::voxel_index(shape, row);
+    for (int64_t i = span.first; i <= span.last; ++i) {
+      const int64_t x[D] = {lead..., i};
+      visit(x, row_start + i);
+    }
+  });
+}
+
+template <Real T, std::size_t D>
+inline void store_barycentrics(const SimplexRecord<T, D>& rec, const int64_t (&x)[D], T* bary) {
+  const Barycentrics<T, D> b = barycentric(rec, plane_values(rec, x));
+  for (std::size_t j = 1; j <= D; ++j) {
+    store_relaxed(bary[j - 1], b.pi[j]);
+  }
+}
 
 }  // namespace
 
@@ -63,7 +100,18 @@ SkippedSimplices count_skipped(const SimplexStatus* status, int64_t num_simplice
 
 template <Real T, std::size_t D>
 void locate(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* simplex_id) {
-  detail::locate<reject_first>(s, shape, simplex_id);
+  detail::check_shape(shape);
+  fill(simplex_id, detail::num_voxels(shape), int32_t{-1});
+#pragma omp parallel for schedule(dynamic, simplex_chunk)
+  for (int64_t t = 0; t < s.num_simplices; ++t) {
+    const SimplexRecord<T, D> rec = detail::load_record(s, t);
+    if (rec.status != SimplexStatus::ok) {
+      continue;
+    }
+    for_each_owned(rec, shape, [&](const int64_t (&)[D], int64_t index) {
+      store_relaxed(simplex_id[index], static_cast<int32_t>(t));
+    });
+  }
 }
 
 template <Real T, std::size_t D>
@@ -100,22 +148,34 @@ void barycentrics(const SimplexSetupView<T, D>& s, GridShape<D> shape, const int
         continue;
       }
       x[D - 1] = i;
-      detail::store_barycentrics(detail::load_record(s, t), x,
-                                 bary + index * static_cast<int64_t>(D));
+      store_barycentrics(detail::load_record(s, t), x, bary + index * static_cast<int64_t>(D));
     }
   }
 }
 
 template <Real T, std::size_t D>
 void rasterize(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* simplex_id, T* bary) {
-  detail::rasterize<reject_first>(s, shape, simplex_id, bary);
+  detail::check_shape(shape);
+  fill(simplex_id, detail::num_voxels(shape), int32_t{-1});
+  fill(bary, detail::num_voxels(shape) * static_cast<int64_t>(D), T{0});
+#pragma omp parallel for schedule(dynamic, simplex_chunk)
+  for (int64_t t = 0; t < s.num_simplices; ++t) {
+    const SimplexRecord<T, D> rec = detail::load_record(s, t);
+    if (rec.status != SimplexStatus::ok) {
+      continue;
+    }
+    for_each_owned(rec, shape, [&](const int64_t (&x)[D], int64_t index) {
+      store_relaxed(simplex_id[index], static_cast<int32_t>(t));
+      store_barycentrics(rec, x, bary + index * static_cast<int64_t>(D));
+    });
+  }
 }
 
 template <Real T, std::size_t D>
 void count_claims(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* claims) {
   detail::check_shape(shape);
-  detail::fill(claims, detail::num_voxels(shape), int32_t{0});
-#pragma omp parallel for schedule(dynamic, detail::simplex_chunk)
+  fill(claims, detail::num_voxels(shape), int32_t{0});
+#pragma omp parallel for schedule(dynamic, simplex_chunk)
   for (int64_t t = 0; t < s.num_simplices; ++t) {
     const SimplexRecord<T, D> rec = detail::load_record(s, t);
     if (rec.status != SimplexStatus::ok) {

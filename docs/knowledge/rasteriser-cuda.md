@@ -1,28 +1,17 @@
-# The CUDA backend (facts, 2026-12-14)
+# The CUDA backend (2026-12-15)
 
-Code: `csrc/include/tetvox/cuda.hpp`, `csrc/src/cuda.cu`, the private headers
-`csrc/src/common.hpp` (helpers shared with the CPU backend), `csrc/src/cuda_common.cuh` (launch
-helpers) and `csrc/src/k3_launchers.cuh` (the K3 row procedure and the three candidate launchers),
-the `Cuda` overloads in `csrc/bindings/module.cpp` with their device guard
-`csrc/bindings/cuda_device_scope.hpp`, `src/tetvox/raster.py`.
-Tests: `tests/test_raster_cuda.py` (torch CUDA tensors against the CPU backend) and the check mode
-of `benchmarks/k3_launchers` (every launcher candidate against the CPU). Contract: ADR 0012.
-State: phases 1 and 2 of brief `I1-cuda-backend`. The public ops run launcher (a); launchers (b)
-and (c) and the reject-first row solver are built beside it and measured (section "K3 launchers"
-below). The owner chose launcher (c) and accepted every recommendation of ADR 0013 (2026-12-14);
-phase 3 applies them, and until then the public ops still run (a) at 256 threads per block.
+The six array ops in `tetvox/cuda.hpp` run on the current device and caller-supplied stream.
+`cuda.cu` and `cpu.cpp` use the same per-element procedures in `tetvox/raster.hpp`.
+The Python wrappers in `src/tetvox/raster.py` call the CUDA overloads in
+`csrc/bindings/module.cpp`. ADR 0012 covers device selection, validation and allocations.
+ADR 0013 selects the K3 launcher and records the performance trade-offs.
 
 ## How it is built
-- **One kernel template.** `for_each_kernel<Body>` runs `body(i)` in thread `i`; every op is a
-  functor (`SetupSimplex`, `CountRows`, `RowOfScan`, `BarycentricsOfVoxel`, `CountClaims`,
-  `CountSkipped`, `FlagInvalid<Valid>`) queued by the host function
-  `detail::for_each<Threads>(n, body, stream)`, which checks the launch with `cudaGetLastError`
-  (`cuda_common.cuh`; `cuda.cu` calls it with `threads_per_block`). The kernels of launchers (b)
-  and (c) are templates of their own; only the benchmark instantiates them. Nothing is launched
-  for `n ≤ 0`: a negative
-  simplex count is an empty mesh, as in the CPU loops (`count_skipped` then returns {0, 0}, and
-  `locate`/`rasterize` only clear their outputs). Checked with a scratch C++ program against the
-  CPU ops; Python cannot pass a negative count, so no committed test covers it.
+- **One thread per index.** `detail::for_each` in `csrc/src/cuda_common.cuh` launches
+  `for_each_kernel<Body>` with 128 threads per block for setup, both validation passes, skipped
+  counts, barycentrics and claims. It checks `cudaGetLastError` after launch. A non-positive
+  count launches nothing. More than 2³¹ − 1 blocks (about 2.7·10¹¹ items) raises
+  `std::runtime_error`. The K3 row count has no such limit.
 - **Shared with the CPU** (`csrc/src/common.hpp`, private, not installed): the host argument
   checks and their messages, `voxel_index`, `row_indices`, `Box`/`clipped_box`, `for_each_in_box`,
   `valid_simplex_id`, `valid_vertex` and `setup_simplex_of` (the per-simplex body of
@@ -32,19 +21,21 @@ phase 3 applies them, and until then the public ops still run (a) at 256 threads
   `cpu.cpp` left `locate`, `barycentrics`, `rasterize` and `count_claims` with identical machine
   code (instruction streams compared with `objdump`); the `setup_simplices` loops differ by a few
   register moves (308 against 310 instructions for float 3D, same calls and multiplications).
-- **`locate` / `rasterize` (launcher (a)).** `cudaMemsetAsync` clears the outputs (bytes `0xFF`
-  give −1 in `simplex_id`, zero bytes give 0 in π) → `CountRows` writes the number of rows of each
-  simplex's clipped box (0 for a skipped simplex or an empty box) into a `cudaMallocAsync` buffer
-  of `T + 1` int64 → `cub::DeviceScan::ExclusiveSum` in place → the last element, the total, is
-  read back (`cudaMemcpyAsync` + `cudaStreamSynchronize`) → `RowOfScan`, one thread per row: binary
-  search for the simplex, then the row procedure `raster_row`, which all launchers share:
-  `load_record`, `row_span`, then one store of the id and, for `rasterize`, `plane_values` +
-  `barycentric` and D stores per owned voxel. `detail::raster<Launch, Bary, RejectFirst>` does the
-  clears and hands the rows to `Launch`; `cuda.cu` names the launcher and the row solver in one
-  place (`Launcher`, `reject_first`).
-  The stores are plain: a valid mesh gives each voxel one writer, and a voxel claimed by several
-  simplices is unspecified (ADR 0008, 0012), so its id and its π may come from different claimants.
-  Rows are numbered in int64. A box that is empty on any axis counts 0 rows.
+- **`locate` and `rasterize`.** `cudaMemsetAsync` clears the outputs (−1 for ids, 0 for π).
+  Both ops use `detail::Launcher` from `csrc/src/k3_launchers.cuh`, the same alias as the
+  benchmark. It selects `SimplexBatchLauncher<128, 64>`, launcher (c). The occupancy query
+  times the multiprocessor count gives the number of resident blocks. Zero capacity raises
+  `std::runtime_error` before division. With T simplices and R resident blocks, the batch size
+  is `max(1, min(64, T / (16 * R)))` using integer division. At most one block per batch
+  launches. This targets 16 batches per block on smaller meshes.
+- Each persistent block claims consecutive simplices with one `atomicAdd` per batch on the only
+  global temporary, an 8-byte work counter. The block counts clipped box rows (zero for a
+  skipped simplex or an empty box), then thread 0 scans the counts in shared memory. Each
+  thread takes every 128th row and finds its simplex by binary search within the batch.
+  `raster_row` uses `load_record` and `row_span`, writes the id and, for `rasterize`,
+  computes π with `plane_values` and `barycentric`. On a tiling each voxel has one writer.
+  Output stores need no atomics. Results at multiply claimed voxels are unspecified (ADR 0008).
+  There is no global scan, host readback or sorting.
 - **`barycentrics`**: one thread per voxel, after the validation pre-pass.
 - **`count_claims`**: `cudaMemsetAsync`, then one thread per simplex walks its clipped box with
   `for_each_in_box` and `owns`, with `atomicAdd`. No scan and no read-back, so it never waits.
@@ -68,16 +59,15 @@ phase 3 applies them, and until then the public ops still run (a) at 256 threads
 |---|---|---|
 | `setup_simplices` | yes, then queues the setup kernel | index validation |
 | `count_skipped` | yes | the two counts |
-| `locate`, `rasterize` | yes, then queue the row kernel | the row total (launcher (a) only) |
+| `locate`, `rasterize` | no | — |
 | `barycentrics` | yes, then queues its kernel | `simplex_id` validation |
 | `count_claims` | no | — |
 
-An op with nothing to do (no simplices, or an empty grid) neither launches nor waits. Outputs are
-complete only once the stream has run: read them on the same stream or synchronise it first. The
-same holds between ops: a `SimplexSetup` written on one stream must be complete before it is used
-on another.
+An empty grid needs no work. With an empty mesh, `locate`, `rasterize` and `count_claims`
+still clear the grid. Read outputs on the same stream or synchronise before using them on
+another stream. This also applies to the setup record between ops.
 
-## Verified results (2026-12-14, dev laptop, `sm_120`)
+## Verified results (2026-12-15, dev laptop, `sm_120`)
 - **Bit-identical to the CPU backend** (dtype, shape and every byte of every record field of ok
   simplices, every status, the counts, `claims`, `simplex_id`, π from `rasterize` and from
   `barycentrics ∘ locate`), float32 and float64, D = 1, 2, 3: the small meshes of `test_raster.py`,
@@ -89,15 +79,25 @@ on another.
   meshes, each on its template grid, and all their outputs equal the CPU's bit for bit.
 - The same `ValueError`s as the CPU, raised before anything is written (checked by passing `out=`
   and comparing it afterwards). CPU and CUDA arrays in one call: nanobind's `TypeError`.
-- 105 tests in `tests/test_raster_cuda.py`: 103 pass and 2 are skipped because they need two
-  GPUs and the laptop has one. So the `ValueError` for arrays on different devices and the
-  binding's switch to another device and back are untested: those two tests have never run.
-- **Streams.** The ops give the CPU's results inside `with torch.cuda.stream(s):` and with
-  `stream=s.cuda_stream`. `count_claims` called on a stream that `torch.cuda._sleep` keeps busy
-  for about 0.1 s returns while the stream is still busy, and `out`, read on the default stream,
-  still holds its old values then; after the stream has run it holds the claims. So the work is
-  queued on the given stream, and a stream created by torch's CUDA runtime is usable from
-  tetvox's statically linked one (ADR 0001).
+- **Real deformation.** The start and final meshes in `data/samseg_runs/mcrib_sub-001_ses-1mo/`
+  share 210,872 tetrahedra on 33,882 vertices. The same vertices lie on each of the six faces
+  before and after deformation. The low faces contain 38, 26 and 42 vertices by axis, the high
+  faces 43, 29 and 31. At k = 14 both meshes skip zero simplices. On 141×169×144, all 3,363,360
+  voxel centres in the half-open box have one claim each and the three far layers have none.
+  The owners and claims agree everywhere. Both backends pass the barycentric bounds and the
+  comparison with exact rational values at 2,000 sampled owned voxels per mesh (seed 0, ADR 0008
+  tolerances). All six ops agree byte for byte between CPU and GPU in both dtypes.
+- **Streams.** After warm-up, `locate`, `rasterize` and `count_claims` return while
+  `torch.cuda._sleep` still occupies the selected stream. On the default stream the test sees
+  the old values, then the expected output after synchronisation. This holds both inside
+  `with torch.cuda.stream(s):` and with `stream=s.cuda_stream`.
+- **Gate.** `scripts/check.sh` passed both C++ package builds, the benchmark and 245 Python
+  tests. Two tests require a second GPU and were skipped (mixed CUDA devices and device
+  switch/restore). The C++ consumer compares the six CUDA ops with CPU results in 1D, 2D and 3D.
+  A separate CPU-only Python build passed 134 tests and skipped the 113 CUDA tests.
+- **CPU code.** After removing the alternate solver, Release builds of `f39035e` and phase 3
+  produced identical `objdump -dr` output for `cpu.cpp.o` after excluding the object path
+  (13,987 lines).
 - **No fused multiply-add reaches a result.** The SASS of the per-voxel kernels has only separate
   `FADD`/`FMUL` (`DADD`/`DMUL`): π = (T(t) + f) · scale is an add followed by a multiply, which
   cannot be contracted. The only `DFMA`s are inside the IEEE double division of the setup kernel.
@@ -105,74 +105,113 @@ on another.
   does not, so a float multiply-add in a shared procedure (ops 7–12) would break bit-identity
   unless one side is told otherwise.
 
-## Kernels: registers and local memory
-nvcc 13.5 `-O3`, `sm_120`, from `python scripts/kernel_stats.py` (cuobjdump). **Every kernel has
-frame size 0: no local memory.** SASS counts include alignment padding.
+## Reproducing the checks
 
-| Kernel body | float: registers 1D / 2D / 3D | double | SASS, float 3D |
+From the repository root in `tetvox-dev` with the editable install (see [build notes](build.md)),
+run the following on a CUDA machine. The first command builds both C++ configurations, runs the
+examples and benchmark check, and runs pytest against the CUDA-enabled Python package.
+
+```bash
+scripts/check.sh -rs
+python scripts/kernel_stats.py
+python scripts/kernel_stats.py build/cpp/core/benchmarks/CMakeFiles/k3_launchers.dir/k3_launchers.cu.o
+build/cpp/core/benchmarks/k3_launchers time
+```
+
+Check the skip reasons. The five template meshes under `atlases/` and the start and final meshes
+under `data/samseg_runs/mcrib_sub-001_ses-1mo/` are local only. Missing data skips the affected
+tests and timings. The mixed-device and device-restore tests require two GPUs. To rerun just the real
+deformation and asynchronous stream tests, use `pytest -q -rs -k 'mcrib or queued_on_the_stream'`.
+The benchmark's time mode measures C++ calls. The Python timing protocol below includes wrapper
+overhead.
+
+## Registers and local memory
+
+`python scripts/kernel_stats.py` on the Release objects (nvcc 13.5, `sm_120`) reports
+**zero bytes of local memory for all 38 library kernels and all 24 benchmark kernels**.
+The table gives registers per thread by dimension and SASS instructions including alignment
+padding. The two K3 rows are instantiations of `simplex_batches_kernel`.
+
+| Kernel body | float 1D / 2D / 3D | double 1D / 2D / 3D | SASS, float 3D |
 |---|---|---|---|
 | `SetupSimplex` | 40 / 61 / 92 | 43 / 64 / 96 | 1,072 |
-| `RowOfScan`, ids only (`locate`) | 34 / 48 / 64 | 34 / 48 / 64 | 872 |
-| `RowOfScan`, ids and π (`rasterize`) | 40 / 48 / 72 | 40 / 56 / 80 | 976 |
+| K3 ids (`locate`) | 46 / 56 / 80 | 46 / 56 / 80 | 1,080 |
+| K3 ids and π (`rasterize`) | 48 / 60 / 80 | 50 / 64 / 90 | 1,088 |
 | `BarycentricsOfVoxel` | 20 / 38 / 40 | 20 / 40 / 40 | 360 |
 | `CountClaims` | 40 / 128 / 96 | 40 / 128 / 96 | 184 |
-| `CountRows` | 14 / 20 / 24 | same | 72 |
-| `FlagInvalid<ValidSimplexId>` | 14 / 18 / 24 | same | 312 |
-| `FlagInvalid<ValidVertexIndex>`, `CountSkipped` | 8 | | 32, 56 |
-| cub scan (`DeviceScanKernel`, init, empty) | 93, 8, 4 | | 1,448 |
+| `FlagInvalid<ValidSimplexId>` | 14 / 18 / 24 | 14 / 18 / 24 | 312 |
+| `FlagInvalid<ValidVertexIndex>` | 8 | same | 32 |
+| `CountSkipped` | 8 | same | 56 |
 
-R3's throwaway generic kernels (float, 3D) had 92 registers (setup) and 72 (rows, ids and π), with
-1,104 and 928 instructions: the same.
+## Public Python timings (2026-12-15)
 
-## First timings (adult atlas, 181×217×181, k = 14, dev laptop GPU)
-Method: `scratch/i1/first_timings.py` (throwaway, not committed), through the Python API with
-torch CUDA tensors and `out=`. A CUDA event is recorded on the stream before and after each call;
-10 warm-up calls, then 100; the device is synchronised before each call, so every call starts on an
-idle GPU. Milliseconds. "Returns after" is the median wall time until the Python call returns (its
-queued work may still run). The CPU column is the same op on numpy arrays in the same process
-(14 threads, wall, median of 20). `threads_per_block = 256`. One run per dtype.
+Adult atlas, 181×217×181, k = 14, RTX PRO 1000 Blackwell laptop GPU. As in phase 1,
+`scratch/i1/first_timings.py` (local only) reused torch CUDA tensors with `out=`, synchronised
+the device before each call and recorded CUDA events around the call. One run per dtype, 10
+warm-up and 100 measured calls per op. All times are milliseconds. Event columns give minimum,
+median and p95. Host columns give median wall time through return to Python including recording
+the two events, before waiting for the end event.
 
-| Op | float32 min / median / p95 | float64 median | returns after | CPU float32 median |
+To repeat this without the scratch script, load `atlases/adult_template/atlas_adult.npz` with
+`tetvox.load_atlas_npz(path, dtype=dtype)`, copy the mesh positions and simplices to CUDA with
+`torch.from_numpy(array).cuda()`, and run setup, rasterisation and claims once to allocate the
+outputs. Use the same stream for the events and ops. For each sample, synchronise the device,
+create two timing events and start the host timer. Record the first event, run the op with the
+allocated outputs, record the second event and stop the host timer. Synchronise the second event
+before reading `start.elapsed_time(end)`. For the combined measurement, queue both ops between
+the same two events with no extra wait.
+
+| Op | float32 events | host | float64 events | host |
 |---|---|---|---|---|
-| `setup_simplices` | 0.64 / 0.65 / 0.66 | 0.58 | 0.17 | 5.1 |
-| `count_skipped` | 0.10 / 0.11 / 0.12 | (no dtype) | 0.13 | — |
-| `locate` | 3.63 / 3.83 / 4.00 | 3.79 | 0.22 | 19.4 |
-| `rasterize` | 5.30 / 5.98 / 7.47 | 8.03 | 0.48 | 24.6 |
-| `barycentrics` | 1.99 / 2.36 / 2.39 | 2.86 | 0.98 | 21.6 |
-| `count_claims` | 7.84 / 8.24 / 8.66 | 8.24 | 0.06 | 17.0 |
-| `setup_simplices` + `rasterize` | 5.89 / 6.22 / 7.10 | 9.12 | 1.14 | — |
+| `setup_simplices` | 0.520 / 0.541 / 0.558 | 0.154 | 0.491 / 0.537 / 0.560 | 0.154 |
+| `count_skipped` | 0.097 / 0.100 / 0.102 | 0.105 | 0.117 / 0.122 / 0.125 | 0.127 |
+| `locate` | 3.256 / 3.466 / 3.505 | 0.116 | 3.001 / 3.227 / 3.266 | 0.128 |
+| `rasterize` | 4.111 / 5.279 / 6.804 | 0.143 | 6.245 / 7.082 / 9.499 | 0.144 |
+| `barycentrics` | 1.976 / 2.377 / 2.471 | 0.970 | 2.406 / 2.797 / 2.830 | 0.973 |
+| `count_claims` | 7.180 / 7.594 / 7.940 | 0.056 | 7.160 / 7.634 / 8.006 | 0.062 |
+| `setup_simplices` + `rasterize` | 4.520 / 5.484 / 5.673 | 0.218 | 6.875 / 8.287 / 8.634 | 0.226 |
 
-- **Run-to-run spread.** A second run of the same script gave medians within 4 % of these
-  (`locate` 3.99, `rasterize` 6.08, `setup_simplices` 0.66), and `count_skipped`, which does not
-  depend on the dtype, gave 0.11 ms in one process and 0.21 ms in the next. Treat differences of
-  5 % as noise. The pair is the sum of its parts within that spread (float32 6.22 against 6.63,
-  float64 9.12 against 8.61).
-- **The CPU column is lower than earlier records.** `examples/python/samseg_atlas.py` printed
-  10.2 ms (setup) and 22.3 ms (`rasterize`, `out=`) today against 12.3 and 42.6 ms on 2026-12-12
-  (`rasteriser-cpu.md`). The machine code of the CPU `rasterize` did not change; the cause was not
-  investigated (the laptop's power state is the likely one). Compare CPU and GPU only within one
-  run.
-- Clears alone (an empty mesh on the same grid): `simplex_id` 0.10 ms, `simplex_id` and π 0.42 ms
-  (torch's `fill_(-1)` and `zero_()` on the same two tensors: 0.32 ms).
-- `rasterize` returns to Python after 0.48 ms: the clears are queued, and the row count, the scan
-  and the read-back are done. That wait is the cost of launcher (a)'s synchronisation.
-- `count_skipped` with every simplex skipped (the atlas with flipped orientation, 338,993 atomics
-  on one address): 0.10 ms. The per-simplex atomic costs nothing measurable.
-- **Call overhead.** On a Kuhn cube with a 3³ grid, a call on torch CUDA tensors takes 20–45 µs of
-  wall time per op (`count_claims` 20, `count_skipped` 21, `setup_simplices` 32, `rasterize` 38,
-  45 when it also allocates), against 19–69 µs on numpy arrays (46, 19, 50, 48 and 69 for the same
-  ops; `scratch/i1/more_timings.py`).
-- **Threads per block** (one run each, medians, float32): 64 → `rasterize` 5.60, `locate` 3.68,
-  `count_claims` 7.55; 128 → 5.72, 3.92, 7.54; 256 → 5.99, 3.83, 8.16; 512 → 7.29, 3.96, 10.41.
-  64–256 are within noise of each other; 512 is slower. Phase 2 measured it per kernel (section
-  "K3 launchers" below).
-- **Row index arithmetic.** Decomposing the row number with 32-bit divisions when the operands fit
-  gave `locate` 3.80 ms against 3.99 in the run before it and left `rasterize` unchanged. That
-  difference is no larger than the run-to-run spread of the unchanged code (3.83 to 3.99), so it
-  shows no gain; not kept.
+`count_skipped` only reads status bytes. Its two columns show run-to-run variation.
+Phase 1 measured 5.98 ms for float32 `rasterize` and 0.48 ms until return. The runs are from
+different days. The controlled comparison used to choose the launcher is below.
+
+## K3 benchmark after consolidation (2026-12-15)
+
+`k3_launchers check` compares `locate` and `rasterize` with the CPU `rasterize` byte for
+byte after poisoning outputs. Both the shipped batch cap of 64 and a cap of 200 passed 30 cases
+each (five grids × three dimensions × two dtypes). The centred Kuhn grid is sized from the
+occupancy of both kernels at both caps so the full batches run, including more than one simplex
+per thread for 200. Jittered and clipped grids exercise reduced batches, and the coarse grids
+cover one and two cells per axis. One cube has at most six simplices, so the batch is always one.
+
+`k3_launchers time [launchers] [loop]` measures the public ops. One run with the phase 2
+cases, 60 repetitions after at least five warm-ups lasting at least one second in total. The
+clears alone (empty mesh) and full ops run in random order each round. The table gives CUDA
+event medians in ms, float32 unless marked. The last row gives `setup_simplices` plus
+`rasterize` per step (500 steps in five 100-step loops). Timing whole loops on the host with
+a final wait instead gave 2.686 ms per step.
+
+| Case | `locate` | `rasterize` |
+|---|---|---|
+| adult atlas | 3.470 | 4.205 |
+| adult atlas, float64 | 3.350 | 6.589 |
+| adult atlas scaled to 256³ | 5.772 | 7.719 |
+| 4096², 4-voxel triangles | 2.800 | 3.924 |
+| 4096², 64-voxel triangles | 1.158 | 3.204 |
+| 256³, 48 tetrahedra | 1.376 | 5.056 |
+| 256³, 6 tetrahedra | 2.726 | 9.466 |
+| 4096², 8 triangles | 2.063 | 5.913 |
+| 4096², 2 triangles | 6.365 | 18.771 |
+| mcrib loop, setup + rasterize | — | 2.427 |
+
+A second run after the archive reader checks gave 3.480 / 4.181 ms on the float32 adult atlas,
+3.357 / 6.557 ms in float64 and 2.600 ms per mcrib step (2.667 ms per step for whole loops).
+The event median for a loop step varied by 7% between these runs.
 
 ## K3 launchers: candidates, benchmark and timings (phase 2, 2026-12-14)
-Everything here is measured on the dev laptop (RTX PRO 1000 Blackwell laptop GPU, `sm_120`, 20
+The following comparisons describe commit `e074ced`. That commit retains all three launchers,
+the tuning grid and the reject-first solver. Only (c) and `row_span` remain in the library.
+Everything here was measured on the dev laptop (RTX PRO 1000 Blackwell laptop GPU, `sm_120`, 20
 multiprocessors, on mains power), in float32 unless float64 is named, in one afternoon. The decision drawn from it
 is ADR 0013 (accepted by the owner, 2026-12-14).
 
@@ -215,21 +254,7 @@ with a static `launch`; `detail::raster<Launch, Bary, RejectFirst>` selects one 
   | (b) `row_chunks_kernel` | 40 / 54 / 72 (72) | 46 / 56 / 80 (88) | 40 / 56 / 64 (64) and 44 / 64 / 92 (94) |
   | (c) `simplex_batches_kernel` | 46 / 56 / 80 (80) | 48 / 60 / 80 (90) | 44 / 56 / 64 (64) and 46 / 68 / 92 (96) |
 
-### The benchmark (`benchmarks/k3_launchers.cu`)
-Built with `-DTETVOX_BUILD_BENCHMARKS=ON` (needs CUDA and zlib). Two modes.
-
-**`k3_launchers check`** (run by `scripts/check.sh`, 3 s): `locate` and `rasterize` of 14
-candidates against the CPU `rasterize`, every byte of `simplex_id` and π, on outputs filled with
-`0x5A` first. Candidates: (a); (b) with 512, 100 and 1000 rows per chunk; (c) with batches of 64
-and 3 simplices at 128 threads and of 200 simplices at 64 threads; each with `row_span` and with
-the reject-first row solver. The CPU loops with the reject-first solver are compared too. Meshes,
-for D = 1, 2, 3 and both dtypes: a Kuhn grid on voxel centres, a jittered Kuhn grid, the same grid
-shifted by −2.5 voxels on a smaller grid (clipped on every side), and a coarse jittered grid of
-2^D cubes (fewer simplices than blocks). Negative control: with the last row of each chunk and of
-each batch skipped and the reject test moved by one voxel, the check failed for every (b), (c)
-and reject-first candidate and for none of the plain (a) runs.
-
-**`k3_launchers time [launchers] [tune] [cpu] [loop]`** (by hand, 3 minutes for all):
+### Phase 2 measurement method
 - Each call is timed with two CUDA events recorded on the stream around it, so waiting inside
   the call ((a)'s read-back) is inside the interval.
 - 60 timed repetitions per candidate, after at least 5 untimed ones lasting at least 1 s. The
@@ -376,12 +401,11 @@ value (`scratch/i1/tpb_timings.py`, not committed):
 |---|---|---|---|---|
 | 64 | 0.53, 0.53 | 0.12, 0.12 | 2.00, 2.00 | 7.69, 7.73 |
 | 128 | 0.53, 0.54 | 0.11, 0.11 | 2.01, 2.02 | 7.72, 7.78 |
-| 256 (current) | 0.66, 0.63 | 0.12, 0.11 | 1.92, 1.89 | 8.64, 8.34 |
+| 256 | 0.66, 0.63 | 0.12, 0.11 | 1.92, 1.89 | 8.64, 8.34 |
 | 512 | 0.72, 0.70 | 0.11, 0.11 | 1.83, 1.83 | 10.50, 10.53 |
 
 `setup_simplices` and `count_claims` are fastest at 64–128 (17 % and 8–10 % below 256);
-`barycentrics` is fastest at 512 (4 % below 256, 9 % below 128). `threads_per_block` is still 256
-for all of them.
+`barycentrics` is fastest at 512 (4 % below 256, 9 % below 128). ADR 0013 selected 128 for all of them.
 
 ### Facts found while measuring
 - **`cudaMallocAsync` is slow after a synchronisation.** The device's default memory pool has a
@@ -394,17 +418,11 @@ for all of them.
   threshold raised in the benchmark (one run), `rasterize` of (b) and (c) returns after 0.02–0.03
   ms instead of 0.14–0.16 ms and (a) after 0.38 instead of 0.45 ms; device times change by less
   than 2 %, except `locate` on the 4096² grids (5–6 % faster for every launcher, where the clear
-  is shorter than the allocation). The ranking of the launchers does not change. The owner decided that tetvox leaves the
-  pool alone and documents this cost (ADR 0013, 2026-12-14); a caller who minds can raise the
-  default pool's release threshold.
+  is shorter than the allocation). The ranking of the launchers does not change. The library
+  leaves the default pool unchanged (ADR 0013). The caller can raise the release threshold.
 - `cudaOccupancyMaxActiveBlocksPerMultiprocessor` costs 0.07 µs per call and
   `cudaDeviceGetAttribute` 0.01 µs, so the block count is queried on every call and not cached.
   A 128-thread block of the scratch kernel fits 12 times per multiprocessor.
-- nvcc 13.5 compiles the 281 kernels of the benchmark in 40 s. A `__global__` function template
-  with a static `__shared__` array sized by a template parameter works, and so does a kernel
-  template instantiated in two translation units (the library and the benchmark).
-- `atlases/adult_template/atlas_adult.npz` holds deflated entries (the mcrib meshes are stored),
-  so the benchmark's reader needs zlib; CMake finds the conda env's zlib without hints.
 
 ## Facts found while building
 - **The DLPack export does not stop `requires_grad=True` tensors** (nanobind 3.1.0, torch
@@ -460,32 +478,6 @@ for all of them.
   function template, and a generic lambda inside a `__device__` function passed to a
   `__host__ __device__` template (`for_each_in_box`), without `--extended-lambda` and without
   warnings.
-- `cub::DeviceScan::ExclusiveSum` (CCCL 3.5, shipped with CUDA 13.5) still has the two-call form
-  with a stream; it scans in place and does not wait for the stream.
-
-## Owner decisions on phase 1 (2026-12-14)
-- `threads_per_block = 256` for every kernel (numbers above): kept by the owner until phase 2
-  tunes it with the launcher.
-- One launch holds at most 2³¹ − 1 blocks, about 5.5·10¹¹ work items at 256 threads. `for_each`
-  throws `std::runtime_error` beyond that. Only the row count of launcher (a) on a heavily
-  overlapping mesh could reach it; candidates (b) and (c) have no such limit. Left as it is by
-  the owner until the launcher is chosen; decided in phase 2 or 3 if (a) wins.
-- Tensors that require grad: rejected with `TypeError` (above; ADR 0012, amendment).
-
-## Owner decisions on phase 2 (2026-12-14; ADR 0013, accepted as recommended)
-Phase 3 applies all of these.
-- Launcher (c) (simplex batches) for `locate` and `rasterize`, at 128 threads per block, batches
-  of 64 simplices and `min_batches_per_block = 16`. Launchers (a) and (b) are removed; they stay
-  in commit `e074ced`. Its known cost, a 2–6× slowdown against (a) on meshes of fewer than about
-  50 simplices on large grids, is accepted. The fallback to (a) below a simplex count was not
-  chosen.
-- D2: `row_span` stays; the reject-first solver is removed.
-- 128 threads per block for every one-thread-per-index kernel (`setup_simplices`,
-  `count_skipped`, the validation pre-passes, `barycentrics`, `count_claims`).
-- Work larger than one launch keeps the `std::runtime_error`, which no real output reaches.
-- `TETVOX_BUILD_BENCHMARKS` (default OFF) and zlib in the dev env stay.
-- The default memory pool is left alone; its cost of about 0.115 ms of host time per op after a
-  synchronisation is documented.
 
 ## Error checking of CUDA API calls (internal)
 - CUDA API calls other than launches are checked like launches and raise the same

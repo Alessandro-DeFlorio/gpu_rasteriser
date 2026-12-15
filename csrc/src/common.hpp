@@ -160,18 +160,6 @@ TETVOX_HD inline void for_each_in_box(const Box<D>& box, const Body& body, Is...
   }
 }
 
-// The row solver under test for ADR 0010 D2: row_span, or with RejectFirst its candidate with the
-// division-free reject of empty rows. Both own the same voxels.
-template <bool RejectFirst, Real T, std::size_t D>
-TETVOX_FORCEINLINE TETVOX_HD RowSpan solve_row(const SimplexRecord<T, D>& rec,
-                                               const int64_t (&x)[D], int64_t extent) {
-  if constexpr (RejectFirst) {
-    return row_span_reject_first(rec, x, extent);
-  } else {
-    return row_span(rec, x, extent);
-  }
-}
-
 // Provisional check of a caller's simplex_id (ROADMAP open question): −1, or an ok simplex whose
 // box holds the voxel, so that plane_values stays inside the int64 budget.
 template <Real T, std::size_t D>

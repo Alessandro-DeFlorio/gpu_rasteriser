@@ -15,8 +15,8 @@ and it amends ADR 0006, 0009 and 0012 (see "What acceptance changes").
 The owner also accepted the benchmark's build option `TETVOX_BUILD_BENCHMARKS` (default OFF, CUDA
 only) and its zlib dependency in the dev env. Option 4 of section 1, falling back to (a) on meshes
 of few simplices, was not chosen: revisit it only if a use case with a few large simplices on a
-large grid appears. Phase 3 of the brief applies the decision. The candidates as measured, (a), (b)
-and the reject-first solver included, are kept in commit `e074ced` on branch `cuda-backend`.
+large grid appears. Phase 3 applied this decision on 2026-12-15. Commit `e074ced`
+preserves the candidates as measured, including (a), (b) and the reject-first solver.
 
 ## Context
 ADR 0010 D1 left open how the rows of K3 reach GPU threads and asked for the candidates to be
@@ -27,7 +27,7 @@ row procedure and their outputs equal the CPU `rasterize` bit for bit (D = 1, 2,
 
 - **(a) scan and read back.** Row counts of all simplices, `cub` exclusive scan, the total read
   back by the host, then one thread per row; the thread finds its simplex by binary search over
-  all simplices. `locate` and `rasterize` wait for the stream once. Used by the public ops today.
+  all simplices. `locate` and `rasterize` wait for the stream once. Used in phases 1 and 2.
 - **(b) row chunks.** The same scan. As many blocks as the device keeps resident (occupancy
   query) each take 512 rows at a time from a device-side counter, one `atomicAdd` per chunk. No
   wait.
@@ -87,7 +87,7 @@ Options for the owner:
    launch is sized by the row total; but each call waits for the stream, and on the large meshes
    it is never faster than (b) or (c).
 4. **(c), with (a) below some number of simplices.** It would remove (c)'s loss on coarse meshes;
-   small meshes would then wait for the stream as today. The price is two launchers to keep and
+   small meshes would then wait for the stream as in phase 1. The price is two launchers to keep and
    a threshold constant, to be measured between 48 and 8,192 simplices. Not built. Worth it only
    if meshes of fewer than a few thousand simplices on large grids matter to the owner.
 
@@ -112,7 +112,7 @@ ADR 0010 D2 adopts the division-free reject "if a measurement shows no CPU slowd
 - GPU `rasterize` on the atlas: 4–8 % slower with every launcher in float32; in float64 7 %
   slower with (a) and unchanged with (b) and (c). GPU `locate`: 5 % faster to 2 % slower.
 
-So the condition is not met and the GPU gains nothing where it matters. Phase 3 deletes
+So the condition is not met and the GPU gains nothing where it matters. Phase 3 removed
 `row_span_reject_first` and `detail::solve_row`; the phase-2 commit (`e074ced`) keeps them for
 reference.
 
@@ -122,8 +122,8 @@ Measured per op on the adult atlas (two builds per value; table in the knowledge
 `barycentrics` 2.01 at 128, 1.90 at 256, 1.83 at 512; `count_skipped` flat.
 
 Options:
-1. **128 for all of them** (recommended): one constant; `barycentrics` loses 6 % against today.
-2. Per kernel: 128, and 512 for `barycentrics` (4 % faster than today); two constants.
+1. **128 for all of them** (recommended): one constant; `barycentrics` loses 6 % against 256 threads.
+2. Per kernel: 128, and 512 for `barycentrics` (4 % faster than 256 threads); two constants.
 3. Keep 256.
 
 ### 5. Work larger than one launch
@@ -149,7 +149,7 @@ loop does not change. Options:
 3. tetvox creates its own pool per device (new library state).
 4. The caller passes the counter or a workspace (API change; ADR 0009's alternative).
 
-## What acceptance changes (phase 3)
+## What acceptance changes (implemented in phase 3)
 - `cuda.cu`: `Launcher` becomes `SimplexBatchLauncher<128, 64>`; launchers (a) and (b), the
   reject-first solver and their benchmark candidates are removed; the benchmark keeps its check
   with two batch sizes and its time mode.

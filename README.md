@@ -10,7 +10,8 @@ Status: early development. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Install
 
-Requirements: an NVIDIA GPU, a CUDA toolkit (nvcc ≥ 12) on `PATH`, CMake ≥ 3.26, Python ≥ 3.10.
+The default build needs an NVIDIA GPU, a CUDA toolkit (nvcc ≥ 12) on `PATH`, CMake ≥ 3.26 and
+Python ≥ 3.10. For CPU only, use `pip install . -Ccmake.define.TETVOX_ENABLE_CUDA=OFF`.
 
 ```bash
 pip install .
@@ -39,7 +40,28 @@ target_link_libraries(my_app PRIVATE tetvox::tetvox)
 ```
 
 `add_subdirectory` works too. Your project chooses the CUDA runtime (`CMAKE_CUDA_RUNTIME_LIBRARY`).
-See [examples/cpp](examples/cpp).
+Include `<tetvox/cuda.hpp>` for `tetvox::cuda::*`. Each op takes the same arguments as its
+`tetvox::cpu` counterpart plus a trailing `cudaStream_t`. Select the device that owns the buffers
+and stream before calling. See the [C++ example](examples/cpp/main.cpp).
+
+`locate`, `rasterize` and `count_claims` queue work without waiting. `setup_simplices` and
+`barycentrics` wait for validation before queuing writes. `count_skipped` waits for its result.
+Use outputs on the same stream or synchronise first. After a synchronisation, the first temporary
+allocation cost about 0.115 ms of host time on our GPU. tetvox leaves the default pool unchanged.
+
+### From Python
+
+```python
+setup = tetvox.setup_simplices(positions, simplices)
+simplex_id, bary = tetvox.rasterize(setup, shape)
+```
+
+The arrays select CPU or CUDA. Keep all arrays on one device. Outputs follow the input framework
+and device for NumPy and torch. Pass `out=` to reuse buffers or use other DLPack arrays.
+CUDA calls follow torch’s current stream for torch tensors and use stream 0 otherwise.
+Pass `stream=s.cuda_stream` to select a torch stream explicitly. CPU calls ignore `stream=`.
+The ops raise `TypeError` for tensors with `requires_grad=True`. Use `tensor.detach()` for a
+computation outside autograd.
 
 ## Accuracy
 

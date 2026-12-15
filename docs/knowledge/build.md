@@ -77,19 +77,24 @@ Verified on the dev machine (2026-11-23):
   `TETVOX_ENABLE_CUDA=ON` (a configure error otherwise) and zlib (`find_package(ZLIB REQUIRED)`;
   `zlib` is listed in `environment.yml`, and conda's CMake finds the env's copy without hints).
   Nothing of it is installed. `scripts/check.sh` turns it on in its CUDA configuration only.
-- `k3_launchers` (the K3 launcher benchmark, `rasteriser-cuda.md`) includes the library's private
-  headers from `csrc/src` and instantiates the launcher kernels itself. Its 281 kernels take nvcc
-  about 40 s, so a fresh `check.sh` build is that much longer.
-- Run it from anywhere: `build/cpp/core/benchmarks/k3_launchers check` (3 s, part of `check.sh`),
-  or `… time [launchers] [tune] [cpu] [loop]` by hand (about 3 minutes for all sections). The
-  time mode reads `atlases/adult_template/atlas_adult.npz` and the mcrib run under
-  `data/samseg_runs/` through the repository path compiled in (`TETVOX_REPOSITORY`), and skips a
-  case whose file is missing.
-- (Verified 2026-12-14.) `numpy.savez_compressed` writes deflated zip entries (the atlases);
-  `numpy.savez` stores them (the samseg runs). `benchmarks/npz.hpp` reads both, for `<f4` and
-  `<i4` arrays in C order only.
-- `cpu_row_solvers.cpp` is compiled by g++ with the library's flags, like `cpu.cpp`, and not by
-  nvcc, so that the CPU timings of the row solvers are those of the library's code.
+- `k3_launchers` includes the private headers from `csrc/src`. Check mode instantiates K3 with
+  the shipped launcher alias and a second batch size (24 kernel instantiations). Time mode calls
+  the public CUDA ops. Phase 2's tuning grid and alternate solvers remain in commit `e074ced`.
+- Run `build/cpp/core/benchmarks/k3_launchers check` or
+  `build/cpp/core/benchmarks/k3_launchers time [launchers] [loop]`. With no section, both run.
+  An unknown section prints usage and returns 2. Time mode skips cases missing local data.
+  `configure_file` generates `repository.hpp` with the repository path. CMake escapes backslashes
+  before double quotes so both survive in the C++ string literal (verified 2026-12-15).
+- `benchmarks/npz.hpp` reads C-order `<f4` and `<i4` arrays, stored in the mcrib run
+  (`numpy.savez`) or deflated in the adult atlas (`numpy.savez_compressed`). **Both** use
+  `0xffffffff` placeholders for the two local sizes despite their small files. The reader
+  accepts those only when the local extra field gives both sizes and they match the 32-bit
+  central directory. ZIP64 sizes and offsets in the directory are unsupported. Checking the
+  local headers without accounting for NumPy's placeholders would reject all three meshes.
+  A local check with AddressSanitizer and UndefinedBehaviorSanitizer accepted three valid
+  archives and rejected 110 malformed ones, including truncated headers and invalid sizes.
+- On this machine CMake warns that the conda library path for zlib can hide the system
+  `libgomp.so.1`. The benchmark links and runs in `tetvox-dev` (also observed in phase 2).
 
 ## Type stubs
 `src/tetvox/_core.pyi` is generated and committed. Regenerate after changing bindings:

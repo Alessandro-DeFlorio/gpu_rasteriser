@@ -19,7 +19,8 @@ from test_raster import (
     DTYPES,
     SMALL,
     K,
-    assert_barycentrics_valid,
+    assert_box_raster,
+    assert_sampled_pi,
     assert_tensors_requiring_grad_rejected,
     atlas_grid_shape,
     bit_budget_cube,
@@ -232,13 +233,20 @@ def test_atlas_owned_exactly_once(distinct_atlas: Path) -> None:
     shape = atlas_grid_shape(mesh.positions)
     gpu = run_ops(to_gpu(mesh.positions), to_gpu(mesh.simplices), shape)
     assert gpu.skipped == tetvox.SkippedSimplices(0, 0)
-    claims = to_host(gpu.claims)
-    expected = np.zeros(shape, np.int32)
-    expected[:-1, :-1, :-1] = 1
-    np.testing.assert_array_equal(claims, expected)
+    assert_box_raster(to_host(gpu.claims), to_host(gpu.simplex_id), to_host(gpu.bary))
+    assert_outputs_match(gpu, run_ops(mesh.positions, mesh.simplices, shape))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_mcrib_raster(mcrib_mesh: Path, dtype: type[np.floating]) -> None:
+    """Check both endpoints against exact geometry and compare all six ops byte for byte."""
+    mesh = tetvox.load_atlas_npz(mcrib_mesh, dtype=dtype).mesh
+    shape = atlas_grid_shape(mesh.positions)
+    gpu = run_ops(to_gpu(mesh.positions), to_gpu(mesh.simplices), shape)
+    assert gpu.skipped == tetvox.SkippedSimplices(0, 0)
     simplex_id, bary = to_host(gpu.simplex_id), to_host(gpu.bary)
-    np.testing.assert_array_equal(simplex_id >= 0, claims == 1)
-    assert_barycentrics_valid(simplex_id, bary)
+    assert_box_raster(to_host(gpu.claims), simplex_id, bary)
+    assert_sampled_pi(mesh.positions, mesh.simplices, simplex_id, bary)
     assert_outputs_match(gpu, run_ops(mesh.positions, mesh.simplices, shape))
 
 
@@ -286,30 +294,43 @@ def test_ops_take_an_explicit_stream() -> None:
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_count_claims_is_queued_on_the_stream(explicit: bool) -> None:
-    """count_claims does not wait (ADR 0012), and its work is on the stream of the call, given by
-    torch or explicitly. Called on a busy stream, it returns while the stream is still busy, and
-    `out` is still untouched then: the work is queued behind what keeps the stream busy."""
+@pytest.mark.parametrize("op", ["count_claims", "locate", "rasterize"])
+def test_async_op_is_queued_on_the_stream(explicit: bool, op: str) -> None:
+    """On a busy stream the call returns before touching its output (ADR 0012, 0013)."""
     cube, simplices = kuhn_cube()
     shape = (3, 3, 3)
     setup = tetvox.setup_simplices(to_gpu(cube * 3.0), to_gpu(simplices))
-    # The first launch of a kernel in a process loads it, after which a read on another stream
-    # waits for the busy one (docs/knowledge/rasteriser-cuda.md): get that over with.
-    tetvox.count_claims(setup, shape)
-    claims = to_gpu(np.full(shape, 7, np.int32))
-    torch.cuda.synchronize()  # the setup is complete and nothing is pending on any stream
+    out = to_gpu(np.full(shape, 7, np.int32))
+    bary = to_gpu(np.zeros((*shape, 3), np.float32))
+
+    def submit(handle: int | None = None) -> None:
+        if op == "count_claims":
+            tetvox.count_claims(setup, shape, out=out, stream=handle)
+        elif op == "locate":
+            tetvox.locate(setup, shape, out=out, stream=handle)
+        else:
+            tetvox.rasterize(setup, shape, out=(out, bary), stream=handle)
+
+    # Warm up lazy kernel loading before keeping a stream busy (rasteriser-cuda.md).
+    submit()
+    cpu = tetvox.setup_simplices(cube * 3.0, simplices)
+    expected = (
+        tetvox.count_claims(cpu, shape) if op == "count_claims" else tetvox.locate(cpu, shape)
+    )
+    torch.as_tensor(out).fill_(7)
+    torch.cuda.synchronize()
     stream = torch.cuda.Stream()
     keep_busy(stream)
     if explicit:
-        tetvox.count_claims(setup, shape, out=claims, stream=stream.cuda_stream)
+        submit(stream.cuda_stream)
     else:
         with torch.cuda.stream(stream):
-            tetvox.count_claims(setup, shape, out=claims)
-    untouched = to_host(claims)  # read on the default stream, which does not wait for `stream`
-    assert not stream.query()  # a call that waited would have returned with the stream idle
+            submit()
+    untouched = to_host(out)  # the default stream does not wait for the busy stream
+    assert not stream.query()
     assert (untouched == 7).all()
     stream.synchronize()
-    assert (to_host(claims) == 1).all()
+    np.testing.assert_array_equal(to_host(out), expected)
 
 
 @pytest.mark.parametrize(
