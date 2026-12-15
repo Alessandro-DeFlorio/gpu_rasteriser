@@ -3,8 +3,8 @@
 The prototype provides a C++ package and an optional Python module, each with a CPU-only or
 CUDA build. It includes the atlas loader, shared per-element procedures and CPU and CUDA backends
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
-persistent simplex batches (ADR 0012, 0013). Interpolation, gradients, fused accumulation
-(ops 7–12) and the deformation prior are planned.
+persistent simplex batches (ADR 0012, 0013). A float64 NumPy reference covers interpolation
+and gradients (ops 7–11). Native ops 7–12 and the deformation prior are planned.
 
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
@@ -118,6 +118,15 @@ positions, simplices ──► setup_simplices ──► SimplexSetup (per simpl
 - `snap_bits` (k, default 14) is an argument of `setup_simplices` only; every later op reads the
   record.
 - The caller sums the data term and `κ·prior`, then applies the boundary condition to the gradient.
+
+### Executable reference for ops 7–11
+
+The [pilot](../examples/python/differentiable_interpolation.py) runs the generic path on a
+small CPU mesh. It shares a single raster and field between two costs. Each cost consumes the
+field and active mask, and returns a scalar and a field gradient. The same NumPy backward pass
+then produces both mesh gradients. These helpers live with the examples, outside the installed
+package. The [reference tests](../tests/test_interpolation.py) compare them with independent
+linear solves, finite differences and the [SAMSEG derivation](knowledge/samseg-math.md#differentiable-interpolation).
 
 ## CUDA ownership and invalid trials
 

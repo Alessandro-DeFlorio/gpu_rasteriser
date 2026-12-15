@@ -70,6 +70,11 @@ def template_shape(*positions: npt.NDArray[F]) -> tuple[int, ...]:
     return tuple(int(v) + 1 for v in np.floor(top))
 
 
+def full_bary(bary: npt.NDArray[F]) -> npt.NDArray[F]:
+    """Reconstruct pi_0 from the stored pi_1..pi_D, returning weights (..., D + 1)."""
+    return np.concatenate((1 - bary.sum(axis=-1, keepdims=True), bary), axis=-1)
+
+
 def interpolate(
     values: npt.NDArray[F],
     simplices: npt.NDArray[np.int32],
@@ -91,12 +96,13 @@ def interpolate(
         (*grid, C) in the dtype of `values`, 0 where unowned.
     """
     owned = simplex_id >= 0
-    vertices = simplices[np.where(owned, simplex_id, 0)]  # (*grid, D + 1)
-    pi_0 = 1 - bary.sum(axis=-1)
-    out = pi_0[..., None] * values[vertices[..., 0]]
+    vertices = simplices[simplex_id[owned]]  # (num_owned, D + 1)
+    pi = full_bary(bary[owned])
+    field = pi[:, :1] * values[vertices[:, 0]]
     for j in range(1, vertices.shape[-1]):
-        out += bary[..., j - 1, None] * values[vertices[..., j]]
-    out[~owned] = 0
+        field += pi[:, j, None] * values[vertices[:, j]]
+    out = np.zeros((*simplex_id.shape, values.shape[1]), dtype=values.dtype)
+    out[owned] = field
     return out
 
 

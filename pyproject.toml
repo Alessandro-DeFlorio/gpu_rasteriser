@@ -56,3 +56,5 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ANN"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Exercise the same private NumPy reference that the gradient example runs.
+pythonpath = ["examples/python"]

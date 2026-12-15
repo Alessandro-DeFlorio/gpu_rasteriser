@@ -130,6 +130,16 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
     setup + `rasterize` 5.48 / 8.29. Details, host times, register counts and the known cost
     for coarse meshes are in [rasteriser-cuda.md](knowledge/rasteriser-cuda.md).
 
+- 2026-12-15 [Differentiable interpolation pilot](../examples/python/differentiable_interpolation.py).
+  The float64 NumPy reference for ops 7–11 runs on the CPU raster. SAMSEG and half-squared error
+  use the same backward pass for vertex positions and values. The
+  [derivation](knowledge/samseg-math.md#differentiable-interpolation) connects both to R2 and
+  the PDF. [Tests](../tests/test_interpolation.py) cover 1D–3D and an optional sample of the
+  44-class adult atlas. Reconstructing π₀ can introduce tiny negative weights
+  ([measurements](knowledge/snapping-and-interpolation-error.md#4-rounding-of-the-dtype)).
+  `scripts/check.sh` passed both C++ builds, the CUDA comparisons and all Python examples.
+  Pytest passed 267 tests including the 19 pilot cases, with two multi-GPU skips.
+
 ## In progress
 None.
 
@@ -139,8 +149,9 @@ None.
   range. Both backends reported it inverted and returned `[-1, -1, -1]` on a three-sample grid.
   The snapped difference is 2⁶³. The determinant subtraction runs in int64 before widening.
   Review the `plane_at_origin` subtraction as part of the fix.
-- todo — `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,
-  `vertex_grad` (ADR 0009 ops 7–11, generic in D per ADR 0010); `accumulate<Cost>` on `setup` +
+- todo — Native `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,
+  `vertex_grad` (ADR 0009 ops 7–11, generic in D per ADR 0010). Compare both backends with the
+  NumPy reference and both pilot costs. Then build `accumulate<Cost>` on `setup` +
   shape with the curvature policy parameter (only `None` implemented, R2 addendum A4); optional
   torch autograd wrapper (forward `setup_simplices` + `rasterize`, backward `simplex_moments` +
   `vertex_grad`). Scatters combine atomics per (warp, simplex) first, then per block is measured
@@ -151,8 +162,8 @@ None.
 - todo — CI (lint, mypy, compile-only CUDA build in a CUDA container); prebuilt wheels
   (cibuildwheel) before first release.
 - todo — Decide on a rendered example gallery (sphinx-gallery over `examples/python/`, ADR 0011)
-  before the first release. Once ops 7–11 exist: replace `_common.interpolate` with
-  `tetvox.interpolate` and add a gradient example.
+  before the first release. Once native ops 7–11 exist, switch the examples to them and keep
+  the NumPy reference for tests.
 
 ## Experiments (benchmarks that settle open choices)
 - Channel layout `(X, Y, Z, K)` vs `(K, X, Y, Z)` for K ∈ {8, 16, 44} (R2 addendum A6).
@@ -179,7 +190,7 @@ None.
   1. Every user computes the grid shape covering a mesh by hand (`_common.template_shape`:
      `floor(max) + 1` per axis).
   2. `rasterize` returns π₁..π_D only; users rebuild π₀ = 1 − Σ for display or interpolation.
-  3. No `interpolate` yet (op 7, planned); the examples carry a numpy stand-in.
+  3. The examples use the NumPy reference until native `interpolate` (op 7) ships.
   (Item 4, the snapping error in the user documentation, is done: 2026-12-14.)
 - Deferred to the prototype (owner, 2026-11-24). Each is built provisionally as noted and must be
   confirmed or changed:

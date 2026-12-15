@@ -6,7 +6,11 @@ centre in the domain has one owning simplex and a set of barycentric coordinates
 piecewise-linear interpolator whose output is differentiable with respect to vertex positions and
 vertex values.
 
-Status: early development. See [docs/ROADMAP.md](docs/ROADMAP.md).
+The native CPU and CUDA implementations currently cover rasterisation. The
+[differentiable interpolation example](examples/python/differentiable_interpolation.py) uses a
+float64 NumPy reference to compute gradients of both positions and values for two different
+costs. See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
+and [roadmap](docs/ROADMAP.md).
 
 ## Install
 

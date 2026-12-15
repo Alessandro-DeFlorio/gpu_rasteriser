@@ -78,16 +78,22 @@ vertices, `np.linalg.solve` on the edge matrix). **[verified]**
   **[verified]** (the p50 values)
 - The k = 19 reference has its own error, at most `‖∇g‖₁ 2⁻²⁰` (≤ 9.5e-6 here). k = 19 is the
   largest k at which neither mesh skips a tet (see §6).
-- Structure kept exactly: π ≥ 0 at every owned voxel (tests `test_barycentric_bounds`), so an
-  interpolated prior is a convex combination of vertex alphas. It is never negative and its sum
-  over classes is 1 up to rounding, whatever the snapping. **[inferred]** from π ≥ 0 and Σπ = 1
-  (**[verified]** by the tests).
+- In exact arithmetic the snapped interpolant is a convex combination of vertex alphas.
+  Stored weights are nonnegative, but rounding when reconstructing π₀ can introduce a small
+  negative weight (§4). `test_barycentric_bounds` allows for this rounding.
 
 ## 4. Rounding of the dtype
 - `π_j = (T(t_j) + f_j) · T(2ᵏ/D)` (ADR 0008). `t_j` is an exact int64 converted to T, `f_j` is
   exact for k ≤ 24, and `2ᵏ/D` is correctly rounded. So π_j carries a few ulps of T relative to
   its magnitude ≤ 1: about 1e-7 in float32 and 1e-16 in float64. **[inferred]** The CPU tests
   bound it by 1e-6 and 1e-12 against exact rationals. **[verified]** (`rasteriser-cpu.md`)
+- The raster stores π₁…π_D. On the adult atlas at k = 14, the NumPy reconstruction
+  `pi_0 = 1 - bary.sum(axis=-1)` was negative at 1,656 of 6,998,400 owned samples in float32
+  (minimum −1.19e−7) and 1,374 in float64 (minimum −2.22e−16). Among these, 276 and 356
+  samples respectively had at least one negative interpolated prior. **[verified 2026-12-15]**
+  Rasterise the half-open grid (180, 216, 180) on the CPU and run `_common.interpolate` on
+  the samples with negative π₀ using all 44 classes. The
+  [SAMSEG pilot](samseg-math.md#swapping-costs) checks the active mixture before taking its log.
 - The interpolation `Σ π_i g_i` adds the rounding of `g` itself in T. The quickstart field reaches
   about 10, so its float32 floor is 7.6e-7 (about one ulp at 8–16), reached from k ≈ 19.
   **[verified]**
@@ -98,9 +104,9 @@ vertices, `np.linalg.solve` on the edge matrix). **[verified]**
 ## 5. Gradients and optimisation
 - `v ↦ L(snap(v))` is piecewise constant, with steps where a vertex coordinate crosses a lattice
   half-step. `examples/python/snapping_error.py` (b) shows the staircase of one pixel's value
-  while a vertex slides. Its true gradient is zero almost everywhere; tetvox returns the
-  straight-through gradient, which is the exact gradient of L at the snapped mesh. **[inferred]**
-  (R1 §2.4)
+  while a vertex slides. Its true gradient is zero almost everywhere. The NumPy pilot returns
+  the straight-through gradient of the continuous interpolant at the snapped mesh, using the
+  chosen owner's slope at ties. **[verified]** (`tests/test_interpolation.py`, R1 §2.4)
 - To first order, the cost at the snapped mesh differs from the cost at the unsnapped one by
   `Σ_i ∂L/∂v_i · (q_i/S − v_i)`, at most `Σ_i ‖∂L/∂v_i‖₁ · 2^-(k+1)`. That is the cost
   "noise" a line search sees. An Armijo test is reliable while the predicted decrease
