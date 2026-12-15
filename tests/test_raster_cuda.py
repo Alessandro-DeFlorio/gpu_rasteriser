@@ -46,6 +46,9 @@ S = TypeVar("S", bound=np.generic)
 # cycle, measured): a thousand times longer than the few host statements a test runs meanwhile.
 BUSY_CYCLES = 250_000_000
 
+# Enough failures to set the same validation flag from several 128-thread blocks (ADR 0013).
+INVALID_ENTRIES = 512
+
 
 def to_gpu(array: npt.NDArray[S], device: str = "cuda") -> npt.NDArray[S]:
     """`array` as a torch tensor on a CUDA device."""
@@ -293,6 +296,38 @@ def test_ops_take_an_explicit_stream() -> None:
     assert_outputs_match(gpu, run_ops(positions, simplices, shape))
 
 
+def test_explicit_stream_waits_for_previous_use_of_output_storage() -> None:
+    """A pending fill on the allocation stream must finish before locate reuses its storage."""
+    positions = np.array([[0], [8]], np.float32)
+    simplices = np.array([[0, 1]], np.int32)
+    shape = (262144,)
+    expected = tetvox.locate(tetvox.setup_simplices(positions, simplices), shape)
+    setup = tetvox.setup_simplices(to_gpu(positions), to_gpu(simplices))
+    torch.cuda.current_stream().synchronize()  # setup is ready for either stream
+
+    allocation_stream, writer = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(allocation_stream):
+        # Warm up both kernels and the allocator before delaying the old write.
+        tetvox.locate(setup, shape, stream=writer.cuda_stream)
+        torch.empty(shape, dtype=torch.int32, device="cuda").fill_(77)
+        allocation_stream.synchronize()
+        writer.synchronize()
+
+        previous = torch.empty(shape, dtype=torch.int32, device="cuda")
+        pointer = previous.data_ptr()
+        keep_busy(allocation_stream)
+        previous.fill_(77)
+        del previous
+        result = tetvox.locate(setup, shape, stream=writer.cuda_stream)
+        reused = torch.as_tensor(result).data_ptr() == pointer
+        allocation_stream.synchronize()
+        writer.synchronize()
+
+    if not reused:
+        pytest.skip("torch's CUDA allocator did not reuse the block with the pending fill")
+    assert_same_bits(to_host(result), expected)
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("op", ["count_claims", "locate", "rasterize"])
 def test_async_op_is_queued_on_the_stream(explicit: bool, op: str) -> None:
@@ -418,6 +453,19 @@ def test_simplex_index_out_of_range_rejected_before_writing(dim: int) -> None:
         assert_same_bits(to_host(array), expected)
 
 
+def test_many_invalid_vertex_indices_leave_every_setup_field_untouched() -> None:
+    positions, simplices = kuhn_grid(INVALID_ENTRIES, dim=1)
+    vertices = to_gpu(positions)
+    out = tetvox.setup_simplices(vertices, to_gpu(simplices))
+    for field in dataclasses.fields(out):
+        getattr(out, field.name).fill_(77)
+    bad = to_gpu(np.full_like(simplices, -1))
+    with pytest.raises(ValueError, match="simplex index"):
+        tetvox.setup_simplices(vertices, bad, out=out)
+    for field in dataclasses.fields(out):
+        assert (to_host(getattr(out, field.name)) == 77).all(), field.name
+
+
 @pytest.mark.parametrize("dim", DIMS)
 def test_barycentrics_rejects_invalid_simplex_id_before_writing(dim: int) -> None:
     """Provisional (ROADMAP open question 2), as on the CPU: ids outside [-1, T), or whose box
@@ -434,6 +482,15 @@ def test_barycentrics_rejects_invalid_simplex_id_before_writing(dim: int) -> Non
         with pytest.raises(ValueError, match="simplex_id"):
             tetvox.barycentrics(setup, to_gpu(bad), out=out)
     assert (to_host(out) == 7).all()
+
+
+def test_many_invalid_simplex_ids_leave_barycentrics_untouched() -> None:
+    setup = tetvox.setup_simplices(*gpu_kuhn_cube(dim=1))
+    bad = to_gpu(np.full((INVALID_ENTRIES,), -2, np.int32))
+    out = to_gpu(np.full((INVALID_ENTRIES, 1), 77, np.float32))
+    with pytest.raises(ValueError, match="simplex_id"):
+        tetvox.barycentrics(setup, bad, out=out)
+    assert (to_host(out) == 77).all()
 
 
 def test_barycentrics_rejects_a_skipped_simplex() -> None:

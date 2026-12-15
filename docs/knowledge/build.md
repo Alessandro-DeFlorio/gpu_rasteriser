@@ -35,6 +35,16 @@ Verified on the dev machine (2026-11-23):
   runtime (ADR 0001). The C++ target leaves the choice to consumers (ADR 0004).
 
 ## CUDA or CPU-only (ADR 0007/0008)
+- CUDA-enabled Python builds require **CUDA Toolkit 12.5 or newer**. The binding's `DeviceScope`
+  uses `cudaGetDriverEntryPointByVersion`, absent from the
+  [12.4.1 runtime API](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-runtime-api/group__CUDART__DRIVER__ENTRY__POINT.html)
+  and present in [12.5](https://docs.nvidia.com/cuda/archive/12.5.0/cuda-runtime-api/group__CUDART__DRIVER__ENTRY__POINT.html).
+  The root build requests `find_package(CUDAToolkit 12.5 REQUIRED)` only when both
+  `TETVOX_ENABLE_CUDA` and `TETVOX_BUILD_PYTHON` are on. Standalone CUDA C++ builds and installed
+  consumers still request the toolkit without this minimum. CPU-only builds skip CUDA discovery.
+  On 2026-12-15 the CUDA builds passed with 13.5. No toolkit below 12.5 was installed. With a
+  simulated version passed to CMake's `FindCUDAToolkit`, CUDA Python configuration rejected
+  12.4.1 and accepted 12.5.0. Standalone C++ and the installed consumer accepted 12.4.1.
 - `TETVOX_ENABLE_CUDA` (default ON). `project()` lists only CXX; CUDA is enabled under the option.
   With ON and no CUDA compiler, configuration stops with CMake's own error (provisional; owner
   question pending, see ROADMAP). OFF builds `csrc/src/device_cpu_only.cpp` instead of
@@ -163,7 +173,7 @@ Verified on the dev machine (2026-11-23):
 - (Verified 2026-12-14, CUDA backend.) CMake passes the toolkit's include directory to nvcc only.
   A C++ source that includes `<cuda_runtime_api.h>` (through `tetvox/cuda.hpp`: `module.cpp`, or a
   consumer's `.cpp`) fails under g++ with "cuda_runtime_api.h: No such file or directory", even in
-  a project that enables CUDA. `tetvox_core` therefore calls `find_package(CUDAToolkit REQUIRED)`
+  a project that enables CUDA. The root build therefore finds `CUDAToolkit` (version rule above)
   and links `CUDA::toolkit` PUBLIC, which carries the include and link directories and no library
   (the runtime flavour still comes from `CUDA_RUNTIME_LIBRARY`), and `tetvoxConfig.cmake` calls
   `find_dependency(CUDAToolkit)` for CUDA builds. `tetvox/cuda.hpp` is installed in every

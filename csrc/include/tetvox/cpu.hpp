@@ -1,5 +1,6 @@
-// CPU backend of the rasterisation ops (ADR 0007, 0009, 0010). Same contract as tetvox::cuda, and
-// the same per-element procedures (tetvox/raster.hpp), so the results are bit-identical.
+// CPU backend of the rasterisation ops (ADR 0007, 0009, 0010). Shared per-element procedures
+// (tetvox/raster.hpp) give bit-identical results on inputs supported by both backends. See
+// tetvox/cuda.hpp for the additional CUDA ownership precondition.
 //
 // Every op is instantiated for float and double and for D = 1, 2, 3 (segments, triangles,
 // tetrahedra). Outputs are caller-allocated; each op writes every element of its outputs. Grids are

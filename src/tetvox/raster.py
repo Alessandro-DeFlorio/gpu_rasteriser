@@ -10,21 +10,33 @@ Every op works for D = 1, 2 and 3 (segments, triangles, tetrahedra); D is read f
 Grids are in voxel index space: voxel (i_0, ..., i_{D-1}) has its centre at that integer point, and
 position column d is grid axis d (C order, the last axis fastest; ADR 0007, 0010).
 
-The backend follows the arrays (ADR 0012): CPU arrays run on the CPU, CUDA arrays (all on one
-device, `ValueError` otherwise) on that device, with bit-identical results. A CUDA op queues its
-work on `stream`, a raw `cudaStream_t` handle; `None` means the current stream of the device for
-torch tensors (so the ops follow `with torch.cuda.stream(s):`) and the default stream 0 for other
-frameworks. CPU ops ignore `stream`. On CUDA, `locate`, `rasterize` and `count_claims` return
+The backend follows the arrays (ADR 0012). CUDA arrays must share one device (`ValueError`
+otherwise). Results agree bit for bit on inputs supported by both backends.
+
+CUDA `locate` and `rasterize` require at most one claim per voxel centre after snapping and
+skipping. Holes are allowed. The tie-break resolves shared faces of a valid tiling. Multiple
+claims cause concurrent writes and are unsupported. No winner, agreement between IDs and
+weights, or CPU/GPU parity is guaranteed. To check for overlap, call `count_claims` directly
+on the setup before requesting owners.
+
+A CUDA op queues work on `stream`, a raw `cudaStream_t` handle. For torch tensors, `None` uses
+the device's current stream (following `with torch.cuda.stream(s):`). Other frameworks default
+to stream 0. CPU ops ignore `stream`. On CUDA, `locate`, `rasterize` and `count_claims` return
 without waiting. `setup_simplices` and `barycentrics` wait for validation before queuing writes.
 `count_skipped` waits for the counts. Read outputs on the same stream or synchronise it first.
 A CUDA failure raises `RuntimeError`.
 
-torch notes (ADR 0012). The ops record no autograd graph, so a tensor that requires grad is a
-`TypeError`: pass `tensor.detach()`. With an explicit `stream`, the tensors an op allocates are
-registered with torch as used by that stream (`Tensor.record_stream`), so torch does not reuse
-their memory before the stream has run, even if they are dropped early. For the tensors a caller
-passes (inputs and `out=`) that is the caller's job, as for any work on a stream other than
-torch's current one.
+The ops record no autograd graph. A torch tensor that requires grad raises `TypeError`. Pass
+`tensor.detach()`. With an explicit CUDA stream, tetvox still allocates torch outputs on the
+device's current stream. A different writer waits on the device for earlier uses of that
+storage (`wait_stream`). Each output records the writer (`Tensor.record_stream`) to prevent
+later reuse if dropped before the write finishes. Callers must order access to their inputs
+and `out=` buffers and keep them alive until the stream finishes using them.
+
+Writes to torch `out=` buffers bypass PyTorch's version counters. Do not overwrite storage
+needed for backward, including through detached aliases. Tensors with a lazy negative flag
+(`tensor.is_neg()`) are unsupported. Use `tensor.resolve_neg()` for inputs and a regular
+writable tensor for `out=`.
 """
 
 import sys
@@ -149,13 +161,12 @@ def _stream(like: npt.NDArray[Any], stream: int | None) -> int:
     return 0
 
 
-def _record_stream(stream: int | None, *outputs: npt.NDArray[Any]) -> None:
-    """Tells torch that the outputs an op has just allocated are written on an explicit `stream`.
+def _prepare_outputs(stream: int | None, *outputs: npt.NDArray[Any]) -> None:
+    """Order explicit CUDA writes to newly allocated torch outputs against storage reuse.
 
-    torch allocated them on its current stream and reuses the memory of a dropped tensor at once,
-    unless it knows of another stream using it: then it waits for the work that stream holds at
-    that moment. Does nothing for `stream=None` (the op runs on torch's current stream) and for
-    outputs that are not torch CUDA tensors.
+    The allocator may recycle blocks with writes still pending on torch's current stream.
+    Make the writer wait once for those earlier uses, even for write-only outputs. Recording
+    each output separately keeps torch from reusing it later while the writer is still busy.
     """
     torch = _torch_cuda_of(outputs[0])
     if stream is None or torch is None:
@@ -167,6 +178,9 @@ def _record_stream(stream: int | None, *outputs: npt.NDArray[Any]) -> None:
         if stream == 0
         else torch.cuda.ExternalStream(stream, device=device)
     )
+    allocation_stream = torch.cuda.current_stream(device)
+    if writer.cuda_stream != allocation_stream.cuda_stream:
+        writer.wait_stream(allocation_stream)
     for output in outputs:
         output.record_stream(writer)  # type: ignore[attr-defined]  # a tensor
 
@@ -210,7 +224,9 @@ def setup_simplices(
         stream: the CUDA stream of the call (module docstring); the same for every op.
 
     Returns:
-        The record (`out` if given). Count skipped simplices with `count_skipped`.
+        The record (`out` if given). Nonpositive snapped determinants are flagged as inverted.
+        `count_skipped` reports skipped simplices. Even with zero skips, two identical
+        positively oriented simplices can claim the same voxel centres.
     """
     _reject_grad("positions", positions)
     _reject_grad("simplices", simplices)
@@ -225,7 +241,7 @@ def setup_simplices(
             box_hi=_empty(positions, (num, dim), np.int64),
             status=_empty(positions, (num,), np.uint8),
         )
-        _record_stream(stream, *_arrays(out))
+        _prepare_outputs(stream, *_arrays(out))
     else:
         _reject_grad("a field of out", *_arrays(out))
     _core.setup_simplices(
@@ -248,11 +264,15 @@ def locate(
     out: npt.NDArray[np.int32] | None = None,
     stream: int | None = None,
 ) -> npt.NDArray[np.int32]:
-    """The simplex owning each voxel centre: `shape` (D extents) int32, -1 where none does."""
+    """The simplex owning each voxel centre: `shape` (D extents) int32, -1 where none does.
+
+    CUDA requires at most one claim per centre after snapping and skipping. If in doubt,
+    check `count_claims(setup, shape)` first. Multiple writers race.
+    """
     _reject_grad("a field of setup", *_arrays(setup))
     if out is None:
         out = _empty(setup.status, shape, np.int32)
-        _record_stream(stream, out)
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.locate(*_arrays(setup), out, _stream(setup.status, stream))
@@ -276,7 +296,7 @@ def barycentrics(
     _reject_grad("simplex_id", simplex_id)
     if out is None:
         out = _empty(setup.fractions, (*simplex_id.shape, _dim(setup)))
-        _record_stream(stream, out)
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.barycentrics(*_arrays(setup), simplex_id, out, _stream(setup.status, stream))
@@ -290,7 +310,10 @@ def rasterize(
     out: tuple[npt.NDArray[np.int32], npt.NDArray[F]] | None = None,
     stream: int | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[F]]:
-    """`locate` and `barycentrics` in one pass, equal to them bit for bit.
+    """`locate` and `barycentrics` in one pass, equal to them bit for bit on supported inputs.
+
+    CUDA requires at most one claim per centre after snapping and skipping. If in doubt,
+    check `count_claims(setup, shape)` first. Racing writes can mix IDs and weights.
 
     Returns:
         simplex_id `shape` int32, -1 where unowned, and bary (*shape, D) pi_1..pi_D in the dtype
@@ -302,7 +325,7 @@ def rasterize(
             _empty(setup.status, shape, np.int32),
             _empty(setup.fractions, (*shape, _dim(setup))),
         )
-        _record_stream(stream, *out)
+        _prepare_outputs(stream, *out)
     else:
         _reject_grad("a tensor of out", *out)
     _core.rasterize(*_arrays(setup), *out, _stream(setup.status, stream))
@@ -316,12 +339,15 @@ def count_claims(
     out: npt.NDArray[np.int32] | None = None,
     stream: int | None = None,
 ) -> npt.NDArray[np.int32]:
-    """Diagnostic: how many simplices claim each voxel centre, `shape` int32; 1 where a mesh
-    tiles."""
+    """Count claims at each voxel centre (`shape` int32), including overlaps.
+
+    A tiling gives 1, a hole gives 0. Check for counts above 1 before CUDA `locate` or
+    `rasterize` when unique ownership is uncertain.
+    """
     _reject_grad("a field of setup", *_arrays(setup))
     if out is None:
         out = _empty(setup.status, shape, np.int32)
-        _record_stream(stream, out)
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.count_claims(*_arrays(setup), out, _stream(setup.status, stream))

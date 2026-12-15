@@ -46,7 +46,12 @@ if(TETVOX_CUDA_ENABLED)
   target_compile_features(tetvox_core PUBLIC cuda_std_20)
   # tetvox/cuda.hpp includes <cuda_runtime_api.h>. nvcc finds it by itself; C++ sources, here and
   # in consumers, get the toolkit's include directory from this target (no library is linked).
-  find_package(CUDAToolkit REQUIRED)
+  if(TETVOX_BUILD_PYTHON)
+    # DeviceScope in the bindings uses cudaGetDriverEntryPointByVersion.
+    find_package(CUDAToolkit 12.5 REQUIRED)
+  else()
+    find_package(CUDAToolkit REQUIRED)
+  endif()
   target_link_libraries(tetvox_core PUBLIC CUDA::toolkit)
 else()
   target_sources(tetvox_core PRIVATE csrc/src/device_cpu_only.cpp)

@@ -1,8 +1,8 @@
 # tetvox
 
 Fast, watertight, differentiable CUDA voxeliser for simplicial meshes in 1D, 2D and 3D: segments,
-triangles and tetrahedra (e.g. samseg probabilistic atlases). Every voxel (or pixel) is assigned to
-exactly one simplex, together with its barycentric coordinates. This turns the mesh into a
+triangles and tetrahedra (e.g. samseg probabilistic atlases). For a valid tiling, each voxel
+centre in the domain has one owning simplex and a set of barycentric coordinates. This gives a
 piecewise-linear interpolator whose output is differentiable with respect to vertex positions and
 vertex values.
 
@@ -10,8 +10,9 @@ Status: early development. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Install
 
-The default build needs an NVIDIA GPU, a CUDA toolkit (nvcc ≥ 12) on `PATH`, CMake ≥ 3.26 and
-Python ≥ 3.10. For CPU only, use `pip install . -Ccmake.define.TETVOX_ENABLE_CUDA=OFF`.
+The default Python build needs an NVIDIA GPU, **CUDA Toolkit ≥ 12.5** with `nvcc` on `PATH`,
+CMake ≥ 3.26 and Python ≥ 3.10. For a CPU-only build without CUDA, use
+`pip install . -Ccmake.define.TETVOX_ENABLE_CUDA=OFF`.
 
 ```bash
 pip install .
@@ -25,7 +26,8 @@ pip install . -Ccmake.define.CMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;120"
 
 ### From C++/CUDA
 
-The library can be used without Python. A plain CMake build skips the Python module:
+The library can be used without Python. A plain CMake build skips the Python module and its
+CUDA Toolkit 12.5 minimum.
 
 ```bash
 cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
@@ -60,8 +62,36 @@ The arrays select CPU or CUDA. Keep all arrays on one device. Outputs follow the
 and device for NumPy and torch. Pass `out=` to reuse buffers or use other DLPack arrays.
 CUDA calls follow torch’s current stream for torch tensors and use stream 0 otherwise.
 Pass `stream=s.cuda_stream` to select a torch stream explicitly. CPU calls ignore `stream=`.
+For torch outputs allocated by tetvox, a different writer stream waits for earlier uses of the
+storage on the current stream. Recording the writer prevents premature reuse if you drop the
+outputs. Order access to inputs and `out=` buffers yourself and keep them alive through the call's
+queued work. Wait for the writer before reading results on another stream.
 The ops raise `TypeError` for tensors with `requires_grad=True`. Use `tensor.detach()` for a
 computation outside autograd.
+
+Writes to torch `out=` buffers bypass PyTorch's version counters. Keep any storage needed
+for backward intact until backward finishes, even if the buffer itself requires no gradients.
+Detached tensors still share storage with the original tensor.
+
+For torch inputs and outputs, use tensors with `is_neg() == False`. The kernels access raw
+storage and cannot apply a lazy negative flag. Use `tensor.resolve_neg()` for inputs and
+pass a regular writable tensor for `out=`.
+
+## CUDA ownership
+
+`locate` and `rasterize` require **at most one claim per voxel centre** among the simplices
+remaining after snapping and skipping. Holes are allowed. The tie-break handles shared faces in
+a valid tiling. Multiple claims cause concurrent writes and are unsupported. There is no
+guarantee of a winner, agreement between IDs and weights, or parity with the CPU.
+
+`setup_simplices` flags nonpositive snapped determinants and `count_skipped` reports them.
+Two identical positively oriented simplices can both pass and claim the same centres. If
+overlap is possible, run `count_claims(setup, shape)` **before** either ownership op and check
+for counts above 1.
+
+The geometry ops return no energy. A future optimiser should reject a folded or collapsed trial
+with `+inf` before launching ownership rasterisation. A penalty applied afterwards cannot prevent
+the write race.
 
 ## Accuracy
 

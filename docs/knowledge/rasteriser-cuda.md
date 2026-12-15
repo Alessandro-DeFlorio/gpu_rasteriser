@@ -33,15 +33,15 @@ ADR 0013 selects the K3 launcher and records the performance trade-offs.
   skipped simplex or an empty box), then thread 0 scans the counts in shared memory. Each
   thread takes every 128th row and finds its simplex by binary search within the batch.
   `raster_row` uses `load_record` and `row_span`, writes the id and, for `rasterize`,
-  computes π with `plane_values` and `barycentric`. On a tiling each voxel has one writer.
-  Output stores need no atomics. Results at multiply claimed voxels are unspecified (ADR 0008).
-  There is no global scan, host readback or sorting.
+  computes π with `plane_values` and `barycentric`. The output stores rely on the ownership
+  precondition below. There is no global scan, host readback or sorting.
 - **`barycentrics`**: one thread per voxel, after the validation pre-pass.
 - **`count_claims`**: `cudaMemsetAsync`, then one thread per simplex walks its clipped box with
   `for_each_in_box` and `owns`, with `atomicAdd`. No scan and no read-back, so it never waits.
-- **Validation pre-pass** (`any_invalid`): a kernel stores 1 into a one-int temporary where an
-  item is invalid (every writer stores the same value), and the flag is read back. Used for the
-  simplex indices (`setup_simplices`) and for `simplex_id` (`barycentrics`).
+- **Validation pre-pass** (`any_invalid`). Only invalid entries execute `atomicExch(flag, 1)`.
+  Concurrent plain stores race even if they all write 1. Both the vertex index check in
+  `setup_simplices` and the `simplex_id` check in `barycentrics` read back a single zero-initialised
+  flag before queuing any output writes.
 - **`count_skipped`**: one `atomicAdd` per skipped simplex into two counters, read back.
 - **Device guard of the bindings** (`DeviceScope`, ADR 0012 as amended). The binding reads the
   thread's current device (`cudaGetDevice`) and calls `cudaSetDevice` only if the arrays are on
@@ -50,12 +50,31 @@ ADR 0013 selects the K3 launcher and records the performance trade-offs.
   arrays' device. Both `cudaSetDevice` calls are checked: a failed restore after a successful op
   raises `RuntimeError`. If the op itself threw, the restore is attempted in the destructor and
   its own failure is dropped, so the op's exception is the one reported.
-- **Python wrappers.** Every tensor argument is checked for `requires_grad` (`TypeError`). With
-  an explicit `stream`, the torch CUDA outputs a wrapper allocates are passed to
-  `Tensor.record_stream` (below).
+- **Python wrappers.** Every tensor argument is checked for `requires_grad` (`TypeError`). For
+  newly allocated torch CUDA outputs, `_prepare_outputs` handles both earlier and later uses of
+  recycled storage on explicit streams (see the allocator notes below).
+
+## Ownership precondition
+
+CUDA `locate` and `rasterize` require **at most one claim per voxel centre** among the
+simplices remaining after snapping and skipping. Unowned voxels and holes are allowed. The
+tie-break handles shared faces of a valid tiling. Multiple claims race on K3's ordinary stores
+and are unsupported. No winner, agreement between IDs and weights, or CPU/GPU parity is
+guaranteed. The weaker unspecified-result wording in ADR 0008 and ADR 0012 covers the CPU's
+relaxed atomic stores. [Proposed ADR 0014](../decisions/0014-cuda-ownership.md) clarifies the
+CUDA restriction for owner review.
+
+`setup_simplices` flags nonpositive snapped determinants and `count_skipped` reports them.
+Two identical positively oriented simplices can have zero skips and claim the same centres.
+If needed, run the atomic diagnostic `count_claims(setup, shape)` directly and check for
+counts above 1 **before** calling either ownership op. Neither op checks for overlap.
+
+The geometry ops return no energy. A future optimiser should reject a folded or collapsed
+trial with `+inf` before launching ownership rasterisation (ADR 0005, R2 §A2). A later penalty
+cannot prevent the race. The prior and its choice of snapped or original geometry remain open.
 
 ## Which calls wait for the stream
-| Op | Waits | For |
+| Op | Host waits | For |
 |---|---|---|
 | `setup_simplices` | yes, then queues the setup kernel | index validation |
 | `count_skipped` | yes | the two counts |
@@ -77,8 +96,10 @@ another stream. This also applies to the setup record between ops.
   and 24, empty meshes and empty grids.
 - **Exhaustive exactly-once ownership on the GPU** for the adult mesh and the four distinct infant
   meshes, each on its template grid, and all their outputs equal the CPU's bit for bit.
-- The same `ValueError`s as the CPU, raised before anything is written (checked by passing `out=`
-  and comparing it afterwards). CPU and CUDA arrays in one call: nanobind's `TypeError`.
+- The same `ValueError`s as the CPU, raised before anything is written. With 1,024 invalid vertex
+  indices, all seven setup fields kept their `out=` sentinels. With 512 invalid voxel IDs, the
+  entire barycentric array kept its sentinel. Both checks span multiple blocks. CPU and CUDA
+  arrays in one call raise nanobind's `TypeError`.
 - **Real deformation.** The start and final meshes in `data/samseg_runs/mcrib_sub-001_ses-1mo/`
   share 210,872 tetrahedra on 33,882 vertices. The same vertices lie on each of the six faces
   before and after deformation. The low faces contain 38, 26 and 42 vertices by axis, the high
@@ -91,10 +112,10 @@ another stream. This also applies to the setup record between ops.
   `torch.cuda._sleep` still occupies the selected stream. On the default stream the test sees
   the old values, then the expected output after synchronisation. This holds both inside
   `with torch.cuda.stream(s):` and with `stream=s.cuda_stream`.
-- **Gate.** `scripts/check.sh` passed both C++ package builds, the benchmark and 245 Python
+- **Gate.** `scripts/check.sh` passed both C++ package builds, the benchmark and 248 Python
   tests. Two tests require a second GPU and were skipped (mixed CUDA devices and device
   switch/restore). The C++ consumer compares the six CUDA ops with CPU results in 1D, 2D and 3D.
-  A separate CPU-only Python build passed 134 tests and skipped the 113 CUDA tests.
+  A separate CPU-only Python build passed 134 tests and skipped the 116 CUDA tests.
 - **CPU code.** After removing the alternate solver, Release builds of `f39035e` and phase 3
   produced identical `objdump -dr` output for `cpu.cpp.o` after excluding the object path
   (13,987 lines).
@@ -434,23 +455,27 @@ value (`scratch/i1/tpb_timings.py`, not committed):
   raise `TypeError("<argument> requires grad; pass tensor.detach()")` for every torch tensor
   argument that requires grad (inputs, fields of a setup, `out=`), on both backends, before
   `_core` is called. Tested on CPU and CUDA tensors.
-- **An explicit `stream` and torch's allocator** (review finding, 2026-12-14). torch allocates a
-  wrapper's outputs on its current stream and hands the memory of a dropped tensor to the next
-  allocation on that stream at once, while a kernel queued on the explicit stream may still be
-  writing it. The wrappers therefore call `Tensor.record_stream` on the CUDA outputs they
-  allocate when `stream` is given: torch then holds a dropped block back until the work that
-  stream had at that moment is done. Recording was chosen over allocating on the explicit stream
-  because the tensors stay at home on torch's current stream, where the caller goes on using
-  them; allocated on the explicit stream they would have the mirror problem (dropped, then
-  reused by the next call on that stream while the caller's stream still reads them). Tensors
-  the caller passes (inputs, `out=`) are not recorded: that stays the caller's job. Details:
+- **An explicit `stream` and torch's allocator** (review, 2026-12-15). The wrappers allocate
+  on the output device's current stream A. For explicit writer B there are two dependencies
+  (see [PyTorch's write-only example](https://docs.pytorch.org/docs/2.12/notes/cuda.html#cuda-streams)).
+  - **Earlier uses.** A cached block can still have pending writes on A. After allocating all
+    outputs and before dispatch, enqueue `B.wait_stream(A)` once if the handles differ. This
+    orders B after those writes on the device, with no host or device-wide synchronisation.
+  - **Later reuse.** Call `output.record_stream(B)` on every allocated output, including all
+    seven setup fields and both raster outputs. If the caller drops one early, torch holds
+    its storage until B finishes the work queued at disposal. Recording alone cannot order
+    earlier writes. The caller handles ordering and lifetime for inputs and supplied `out=`.
+  - **Reproduction.** On torch 2.12.1's native allocator, `locate` on B reused the pointer of a
+    dropped int32 tensor on A. A delayed `fill_(77)` overwrote all 262,144 IDs on `a8829f8`.
+    With the wait, the same reuse gave a byte-for-byte match with the CPU. The regression
+    warms both kernels and reports a skip if an allocator does not return the same pointer.
   - `torch.cuda.ExternalStream(0)` is a new stream, not the default one (its `cuda_stream` is not
     0), so handle 0 is recorded as `torch.cuda.default_stream(device)`.
   - Observable without timing: `torch.cuda.memory_stats()["active_bytes.all.current"]` keeps
     counting a dropped block that waits for a stream, until the stream has run and torch next
     allocates (it looks for finished blocks only then). The tests use it.
-  - Cost on that path: 3.3 µs for the `ExternalStream` object, once per call, and 0.5 µs per
-    output. Recording the stream a block was allocated on does nothing.
+  - Before adding the wait, the `ExternalStream` object cost 3.3 µs once per call and recording
+    cost 0.5 µs per output. Recording the stream a block was allocated on does nothing.
 - **The first launch of a kernel can make another stream wait** (CUDA's lazy module loading). In
   a fresh process, with a stream kept busy for 0.1 s, the first `count_claims` of the process
   queued on that stream returned at once (0.12 ms), but the next read-back on the default stream

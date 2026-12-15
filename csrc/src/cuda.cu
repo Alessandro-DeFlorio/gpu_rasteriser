@@ -1,6 +1,6 @@
 // CUDA backend of the rasterisation ops (ADR 0007, 0009, 0010, 0012). Every kernel is a loop over
 // the shared procedures of tetvox/raster.hpp and the helpers of common.hpp, as in the CPU backend
-// (cpu.cpp), so the two backends agree bit for bit.
+// (cpu.cpp), so the two backends agree bit for bit on inputs supported by both.
 //
 // Ownership is found with K3 (ADR 0006): one work item per row, along the last axis, of each
 // simplex's grid-clipped box. Persistent blocks process batches of simplices (ADR 0013).
@@ -19,7 +19,7 @@
 namespace tetvox::cuda {
 namespace {
 
-// Sets a flag where valid(i) fails. Every writer stores the same value, so the plain store is safe.
+// Invalid entries can set the same flag concurrently, even across blocks.
 template <class Valid>
 struct FlagInvalid {
   Valid valid;
@@ -27,7 +27,7 @@ struct FlagInvalid {
 
   __device__ void operator()(int64_t i) const {
     if (!valid(i)) {
-      *flag = 1;
+      atomicExch(flag, 1);
     }
   }
 };

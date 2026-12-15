@@ -106,8 +106,8 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 
 ## In progress
 - doing — First CUDA backend for ops 1–6 (ADR 0009, 0010, 0012, 0013), branch `cuda-backend`.
-  **Phase 3 implemented and checked on 2026-12-15.** Review and owner approval to merge into
-  `main` are pending. Brief `docs/briefs/I1-cuda-backend.md`.
+  **Phase 3 and the I1 review fixes implemented and checked on 2026-12-15.** Owner review
+  and merge approval are pending. Original brief [I1](briefs/I1-cuda-backend.md).
   - Phase 1 (`f4cd426` and `f39035e`) added the CUDA ops, device guard, Python stream and torch
     support, byte comparisons with the CPU and validation checks. Phase 2 (`e074ced`) compared
     the launchers and row solvers. The owner accepted ADR 0013 on 2026-12-14.
@@ -118,8 +118,13 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   - All seven phase 2 findings addressed. The benchmark checks the shipped alias and a
     200-simplex batch on grids sized from occupancy. Its time mode retains the phase 2 meshes.
     The C++ consumer compares all six CUDA ops bit for bit with CPU results in 1D, 2D and 3D.
+  - Review of `a8829f8` reproduced stale IDs in all 262,144 elements of a reused torch output.
+    Explicit writers now wait for prior uses on the allocation stream and record each output
+    for its lifetime. Both validation kernels set their failure flag atomically. CUDA Python
+    builds require Toolkit 12.5 or newer. [Proposed ADR 0014](decisions/0014-cuda-ownership.md)
+    clarifies the one-claim limit for CUDA `locate` and `rasterize` without changing CPU semantics.
   - `scripts/check.sh` passed both C++ package configurations and 30 benchmark cases at both
-    batch sizes. Python passed 245 tests with two multi-GPU skips. A separate CPU-only Python
+    batch sizes. Python passed 248 tests with two multi-GPU skips. A separate CPU-only Python
     build passed 134 tests. Both mcrib endpoint meshes pass exhaustive ownership, exact sampled
     barycentrics and CPU/GPU parity in both dtypes. No kernel uses local memory.
   - Adult atlas through Python, float32 / float64 medians in ms, `rasterize` 5.28 / 7.08,
@@ -127,6 +132,11 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
     for coarse meshes are in [rasteriser-cuda.md](knowledge/rasteriser-cuda.md).
 
 ## Next
+- todo — Fix the shared 1D overflow in [`setup_simplex`](../csrc/include/tetvox/raster.hpp).
+  At `snap_bits=14`, the segment from `-2**48` to `+2**48` with indices `[[0, 1]]` is within
+  range. Both backends reported it inverted and returned `[-1, -1, -1]` on a three-sample grid.
+  The snapped difference is 2⁶³. The determinant subtraction runs in int64 before widening.
+  Review the `plane_at_origin` subtraction as part of the fix.
 - todo — `interpolate`, `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments`,
   `vertex_grad` (ADR 0009 ops 7–11, generic in D per ADR 0010); `accumulate<Cost>` on `setup` +
   shape with the curvature policy parameter (only `None` implemented, R2 addendum A4); optional

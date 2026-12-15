@@ -28,10 +28,11 @@ persistent simplex batches (ADR 0012, 0013). Interpolation, gradients, fused acc
      headers are shared with the benchmark. `cuda_common.cuh` holds launch helpers and
      stream-ordered temporaries. `k3_launchers.cuh` defines the row procedure, the simplex batch
      kernel and the `Launcher` alias used by the library and benchmark.
-   - Two backends with one contract (ADR 0007): `tetvox::cpu::*` (C++, OpenMP if found) and
-     `tetvox::cuda::*` (kernels, `cudaStream_t`). Both call the same shared header, so their outputs
-     are bit-identical. Build option `TETVOX_ENABLE_CUDA` (default ON; OFF gives a CPU-only build),
-     reported to consumers by the generated `tetvox/config.hpp` (`tetvox::cuda_enabled`). Ops are
+   - The two backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
+     (kernels, `cudaStream_t`), use the same header and give bit-identical results on inputs
+     supported by both. CUDA ownership has an extra precondition (below).
+     The generated `tetvox/config.hpp` exposes the build option `TETVOX_ENABLE_CUDA` (ON by
+     default, OFF for CPU only) as `tetvox::cuda_enabled` to consumers. Ops are
      templates `<Real T, std::size_t D>` explicitly instantiated for float and double and for D = 1,
      2, 3; outputs follow the input dtype (ADR 0008–0010). The CUDA twin of each op adds only a
      trailing `cudaStream_t`. Both backends run the same per-row procedure (`row_span`, rows along
@@ -73,13 +74,15 @@ persistent simplex batches (ADR 0012, 0013). Interpolation, gradients, fused acc
    tensors (on the input's device; other frameworks pass `out=`); dispatch on device, dtype and D
    happens in `_core` (ADR 0009, 0010). Each op takes `stream: int | None = None`: `None` is
    torch's current stream of the device for torch CUDA tensors, else stream 0 (ADR 0012). With an
-   explicit stream, the torch CUDA outputs a wrapper allocates are recorded on it
-   (`Tensor.record_stream`), so torch does not reuse their memory before the stream has run. A
-   torch tensor argument that requires grad is a `TypeError` (the ops record no graph). torch
-   stays optional and is never imported by tetvox. Plus the generic container
+   explicit stream, wrappers still allocate torch CUDA outputs on the device's current stream.
+   If the writer differs, it waits once on that stream for earlier uses of the storage. Each
+   output records the writer (`Tensor.record_stream`) to prevent later reuse until its writes
+   finish. Callers handle ordering and lifetime for inputs and `out=`. A torch tensor argument
+   that requires grad raises `TypeError` (the ops record no graph). torch stays optional and
+   tetvox never imports it. The package also provides the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
-   (`samseg.py`, holding a `SimplexMesh` plus samseg model data), and an optional torch autograd
-   wrapper later.
+   (`samseg.py`, holding a `SimplexMesh` plus samseg model data). An optional torch autograd
+   wrapper is planned.
 
 ## Data flow (ADR 0005, R2, ADR 0010)
 - Inputs are in **voxel index space**. Voxel centres are the integer points of
@@ -115,5 +118,23 @@ positions, simplices ──► setup_simplices ──► SimplexSetup (per simpl
 - `snap_bits` (k, default 14) is an argument of `setup_simplices` only; every later op reads the
   record.
 - The caller sums the data term and `κ·prior`, then applies the boundary condition to the gradient.
-- Invalid meshes: `setup_simplices` marks each skipped simplex in `status` (`count_skipped` gives
-  the counts) and the fused cost is `+inf`; the evaluation path does not raise.
+
+## CUDA ownership and invalid trials
+
+After snapping and skipping, CUDA `locate` and `rasterize` require **at most one claim per voxel
+centre**. The tie-break handles shared faces in a valid tiling. Holes are allowed. Multiple
+claims race on K3's ordinary stores, so they are unsupported. No winner, ID/weight agreement or
+CPU/GPU parity is guaranteed. This is stronger than the unspecified-result wording of ADR 0008
+and ADR 0012. The CPU keeps its relaxed atomic stores and existing semantics. See
+[proposed ADR 0014](decisions/0014-cuda-ownership.md).
+
+`setup_simplices` marks nonpositive snapped determinants in `status` and `count_skipped`
+reports them. Two identical positively oriented simplices can have zero skips and duplicate
+claims. If overlap is possible, run `count_claims` on the setup before ownership rasterisation.
+
+Today's geometry ops return no energy. The future evaluation path should report invalid
+simplices and return `+inf` without raising ([ADR 0005](decisions/0005-scope-and-contracts.md)).
+Reject folded or collapsed trials **before** launching ownership rasterisation
+([R2 §A2](research/R2-decoupling-cost-from-rasteriser.md#a2-the-deformation-prior-is-a-separate-op)).
+A later penalty cannot prevent a write race. The prior and the choice of snapped or original
+geometry for its checks remain open.
