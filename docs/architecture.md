@@ -124,9 +124,9 @@ positions, simplices ──► setup_simplices ──► SimplexSetup (per simpl
 After snapping and skipping, CUDA `locate` and `rasterize` require **at most one claim per voxel
 centre**. The tie-break handles shared faces in a valid tiling. Holes are allowed. Multiple
 claims race on K3's ordinary stores, so they are unsupported. No winner, ID/weight agreement or
-CPU/GPU parity is guaranteed. This is stronger than the unspecified-result wording of ADR 0008
+CPU/GPU parity is guaranteed. This is stronger than the original unspecified-result wording of ADR 0008
 and ADR 0012. The CPU keeps its relaxed atomic stores and existing semantics. See
-[proposed ADR 0014](decisions/0014-cuda-ownership.md).
+[ADR 0014](decisions/0014-cuda-ownership.md).
 
 `setup_simplices` marks nonpositive snapped determinants in `status` and `count_skipped`
 reports them. Two identical positively oriented simplices can have zero skips and duplicate

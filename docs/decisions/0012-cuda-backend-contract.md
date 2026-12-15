@@ -44,7 +44,8 @@ if the benchmark shows a cost.
   work surface at the next checked call.
 - `count_claims` counts with integer `atomicAdd` (diagnostic op; ADR 0006's "no atomics" concerns
   the ownership path).
-- Voxels claimed by several simplices stay unspecified, as on the CPU (ADR 0008).
+- Amended by [ADR 0014](0014-cuda-ownership.md) on 2026-12-15. CUDA `locate` and `rasterize`
+  require at most one claim per voxel centre after snapping and skipping. CPU semantics are unchanged.
 - CCCL/cub, shipped with the CUDA toolkit, may be used for scans and reductions.
 - `tetvox/cuda.hpp` declares `tetvox::cuda::*`, includes `<cuda_runtime_api.h>`, is installed in
   every build configuration, and stops with `#error` when included in a CPU-only build.

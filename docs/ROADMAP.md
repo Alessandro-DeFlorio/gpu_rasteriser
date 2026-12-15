@@ -104,10 +104,9 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   pre-pass, `cudaMallocAsync`). `implementer` agent (Fable, xhigh) and brief
   `docs/briefs/I1-cuda-backend.md` for the CUDA item.
 
-## In progress
-- doing — First CUDA backend for ops 1–6 (ADR 0009, 0010, 0012, 0013), branch `cuda-backend`.
-  **Phase 3 and the I1 review fixes implemented and checked on 2026-12-15.** Owner review
-  and merge approval are pending. Original brief [I1](briefs/I1-cuda-backend.md).
+- 2026-12-15 Merged the first CUDA backend for ops 1–6 (ADR 0009, 0010, 0012, 0013)
+  from `cuda-backend` (fast-forward).
+  All three phases and review fixes passed the checks. See the [I1 brief](briefs/I1-cuda-backend.md).
   - Phase 1 (`f4cd426` and `f39035e`) added the CUDA ops, device guard, Python stream and torch
     support, byte comparisons with the CPU and validation checks. Phase 2 (`e074ced`) compared
     the launchers and row solvers. The owner accepted ADR 0013 on 2026-12-14.
@@ -121,7 +120,7 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   - Review of `a8829f8` reproduced stale IDs in all 262,144 elements of a reused torch output.
     Explicit writers now wait for prior uses on the allocation stream and record each output
     for its lifetime. Both validation kernels set their failure flag atomically. CUDA Python
-    builds require Toolkit 12.5 or newer. [Proposed ADR 0014](decisions/0014-cuda-ownership.md)
+    builds require Toolkit 12.5 or newer. [ADR 0014](decisions/0014-cuda-ownership.md)
     clarifies the one-claim limit for CUDA `locate` and `rasterize` without changing CPU semantics.
   - `scripts/check.sh` passed both C++ package configurations and 30 benchmark cases at both
     batch sizes. Python passed 248 tests with two multi-GPU skips. A separate CPU-only Python
@@ -130,6 +129,9 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   - Adult atlas through Python, float32 / float64 medians in ms, `rasterize` 5.28 / 7.08,
     setup + `rasterize` 5.48 / 8.29. Details, host times, register counts and the known cost
     for coarse meshes are in [rasteriser-cuda.md](knowledge/rasteriser-cuda.md).
+
+## In progress
+None.
 
 ## Next
 - todo — Fix the shared 1D overflow in [`setup_simplex`](../csrc/include/tetvox/raster.hpp).

@@ -60,9 +60,9 @@ CUDA `locate` and `rasterize` require **at most one claim per voxel centre** amo
 simplices remaining after snapping and skipping. Unowned voxels and holes are allowed. The
 tie-break handles shared faces of a valid tiling. Multiple claims race on K3's ordinary stores
 and are unsupported. No winner, agreement between IDs and weights, or CPU/GPU parity is
-guaranteed. The weaker unspecified-result wording in ADR 0008 and ADR 0012 covers the CPU's
-relaxed atomic stores. [Proposed ADR 0014](../decisions/0014-cuda-ownership.md) clarifies the
-CUDA restriction for owner review.
+guaranteed. The original unspecified-result wording in ADR 0008 and ADR 0012 covers the CPU's
+relaxed atomic stores. [ADR 0014](../decisions/0014-cuda-ownership.md) clarifies the
+CUDA restriction.
 
 `setup_simplices` flags nonpositive snapped determinants and `count_skipped` reports them.
 Two identical positively oriented simplices can have zero skips and claim the same centres.
