@@ -82,6 +82,55 @@ Verified on the dev machine (2026-11-23):
 - (Verified 2026-11-23) `add_subdirectory(<tetvox>)` from a CUDA project works through the
   `tetvox::tetvox` alias. The parent's `CMAKE_CUDA_ARCHITECTURES` takes precedence.
 
+## CPU interpolation checks
+
+Verified on 2026-12-16 for Phase 2A. `scripts/check.sh -rs` built both C++ packages,
+checked the CUDA launchers, ran the examples and passed 331 Python tests. Two tests
+needed a second GPU. The installed C++ example currently exercises rasterisation.
+The [native forward tests](../../tests/test_interpolation_cpu.py) exercise interpolation
+through the Python binding. See the [atlas comparison](snapping-and-interpolation-error.md#native-cpu-forward-interpolation-phase-2a)
+for the rounding and OpenMP results.
+
+**Installed C++ probes.** Temporary consumers used the
+[example CMake project](../../examples/cpp/CMakeLists.txt) with assertions enabled
+(`CMAKE_BUILD_TYPE=Debug`). Configure a fresh consumer build for each of
+`build/cpp/install` and `build/cpp-cpu-only/install` via `CMAKE_PREFIX_PATH`.
+For each dtype and D, both passed the two layouts, shared procedures, invalid counts,
+invalid layout and size checks. Rejected calls left the sentinel field unchanged.
+
+For element type T, set `L = PTRDIFF_MAX / sizeof(T)`. Check vertex storage at L
+elements and L + 1 with zero samples and empty connectivity. For field sizes,
+use one sample with an invalid owner so validation must reach the owner error at
+L channels and fail earlier with `array size overflow` at L + 1. For weights,
+use invalid connectivity and zero channels with `floor(L / D)` samples and one
+more. The invalid index stops the in-range case before the owner scan. These
+checks require no large allocation or traversal. The probes were temporary.
+
+**Serial Python check.** Configure an isolated build under `scratch/` with
+`-DTETVOX_BUILD_PYTHON=ON -DTETVOX_ENABLE_CUDA=OFF -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE`.
+Install the `python` component to a temporary prefix and copy `src/tetvox/*.py`
+beside the extension in `<prefix>/tetvox/`. Run the following from the repository root
+in `tetvox-dev` with `prefix` set to the install prefix. The `-S` flag bypasses
+the editable import hook. Verify the actual module path before trusting the result.
+All 83 interpolation tests passed in this configuration, including the pilot.
+
+```bash
+python -S - "$prefix" <<'PY'
+import sys
+import sysconfig
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+sys.path.append(sysconfig.get_paths()["purelib"])
+import pytest
+import tetvox
+
+assert not tetvox.cuda_enabled
+assert Path(tetvox._core.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+raise SystemExit(pytest.main(["-q", "-rs", "-k", "interpolation"]))
+PY
+```
+
 ## Benchmarks (`benchmarks/`, ADR 0012)
 - `-DTETVOX_BUILD_BENCHMARKS=ON` (default OFF) adds `benchmarks/` to a plain CMake build. It needs
   `TETVOX_ENABLE_CUDA=ON` (a configure error otherwise) and zlib (`find_package(ZLIB REQUIRED)`;
@@ -165,6 +214,13 @@ Verified on the dev machine (2026-11-23):
   `CONDA_OVERRIDE_CUDA_ARCH` does not help). The newest build that solves is
   `pytorch=2.12.*=cuda129*`: its arch list includes sm_100 and sm_120, and it needs a driver for
   CUDA ≥ 12.9 (driver 580 gives 13.0). A newer conda would allow newer torch.
+- (Verified 2026-12-16.) PyTorch 2.12.1 accepts a contiguous, empty CPU tensor with
+  shape `(2**31, 2**32, 0)`. The first two extents multiply to 2⁶³. The interpolation
+  binding must check for a zero extent before multiplying any axes in signed 64-bit
+  arithmetic. See the [regression test](../../tests/test_interpolation_cpu.py).
+- (Verified 2026-12-16.) A pinned PyTorch CPU tensor reports DLPack device type
+  `kDLCUDAHost` (3) and works as `simplex_id` alongside NumPy inputs. A CUDA tensor
+  reports `kDLCUDA` (2) even when a wrapper exposes only the DLPack protocol and shape.
 - (Verified 2026-12-14.) torch pulls `cuda-nvcc-tools` (for triton), which puts a CUDA 12.9 `nvcc`
   in `$CONDA_PREFIX/bin`, ahead of `/usr/local/cuda/bin` on PATH. A fresh CMake configure would pick
   it up. `environment.yml` therefore sets `CUDACXX=/usr/local/cuda/bin/nvcc` (conda `variables:`,

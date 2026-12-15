@@ -1,6 +1,6 @@
-// CPU backend of the rasterisation ops (ADR 0007, 0009, 0010). Shared per-element procedures
-// (tetvox/raster.hpp) give bit-identical results on inputs supported by both backends. See
-// tetvox/cuda.hpp for the additional CUDA ownership precondition.
+// CPU rasterisation and interpolation (ADR 0007, 0009, 0010, 0015). Shared procedures live in
+// tetvox/raster.hpp and tetvox/interpolation.hpp. Rasterisation gives bit-identical results on
+// inputs supported by both backends. See tetvox/cuda.hpp for the CUDA ownership precondition.
 //
 // Every op is instantiated for float and double and for D = 1, 2, 3 (segments, triangles,
 // tetrahedra). Outputs are caller-allocated; each op writes every element of its outputs. Grids are
@@ -47,5 +47,15 @@ void rasterize(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* sim
 // (diagnostic: 1 everywhere a mesh tiles the grid). Zeroed by the call. Throws on a negative shape.
 template <Real T, std::size_t D>
 void count_claims(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* claims);
+
+// Interpolate values (num_vertices, num_channels) on a full raster or a selection of samples.
+// simplex_id (num_samples) and bary (num_samples, D) must describe the same samples in order.
+// field is (num_samples, num_channels) for last or (num_channels, num_samples) for first.
+// Storage must be disjoint from inputs. Unowned samples (-1) give zeros. Empty arrays are valid.
+// Checks counts, size products, layout, connectivity and owner ranges before writing.
+template <Real T, std::size_t D>
+void interpolate(const int32_t* simplex_id, const T* bary, const ConnectivityView<D>& connectivity,
+                 const T* values, int64_t num_samples, int64_t num_channels, ChannelLayout layout,
+                 T* field);
 
 }  // namespace tetvox::cpu

@@ -347,6 +347,68 @@ void bind_ops(nb::module_& m) {
       std::tuple<>{}, std::make_tuple(nb::arg("claims").noconvert()));
 }
 
+// A slice or gathered sample vector can have fewer axes than the original raster.
+// Validate the full shape before passing a flat count to the C++ operation.
+template <std::size_t D, class Ids>
+int64_t sample_count(const Ids& ids) {
+  require(ids.ndim() >= 1 && ids.ndim() <= D, "simplex_id must have rank 1 through D");
+  // An empty grid can have leading extents whose product would overflow.
+  for (std::size_t d = 0; d < ids.ndim(); ++d) {
+    if (ids.shape(d) == 0) {
+      return 0;
+    }
+  }
+  int64_t count = 1;
+  for (std::size_t d = 0; d < ids.ndim(); ++d) {
+    const int64_t extent = static_cast<int64_t>(ids.shape(d));
+    require(count <= INT64_MAX / extent, "sample count overflow");
+    count *= extent;
+  }
+  return count;
+}
+
+template <class Ids, class A>
+void require_sample_shape(const Ids& ids, const A& array, std::size_t components,
+                          tetvox::ChannelLayout layout, const char* message) {
+  const bool first = layout == tetvox::ChannelLayout::first;
+  require(array.ndim() == ids.ndim() + 1 && array.shape(first ? 0 : ids.ndim()) == components,
+          message);
+  for (std::size_t d = 0; d < ids.ndim(); ++d) {
+    require(array.shape(first ? d + 1 : d) == ids.shape(d), message);
+  }
+}
+
+template <class T>
+void bind_interpolation(nb::module_& m) {
+  using Dev = nb::device::cpu;
+  using Layout = tetvox::ChannelLayout;
+  m.def(
+      "interpolate",
+      [](Grid<const int32_t, Dev> simplex_id, Grid<const T, Dev> bary,
+         Array<const int32_t, 2, Dev> simplices, Array<const T, 2, Dev> values, int channel_axis,
+         Grid<T, Dev> field, std::uintptr_t /*stream*/) {
+        require(channel_axis == -1 || channel_axis == 0, "channel_axis must be -1 or 0");
+        const auto layout = channel_axis == 0 ? Layout::first : Layout::last;
+        const auto width = simplices.shape(1);
+        with_dim(width == 0 ? 0 : width - 1, [&]<std::size_t D>() {
+          const int64_t samples = sample_count<D>(simplex_id);
+          require_sample_shape(simplex_id, bary, D, Layout::last,
+                               "bary must have shape (*simplex_id.shape, D)");
+          require_sample_shape(simplex_id, field, values.shape(1), layout,
+                               "field shape disagrees with simplex_id, values or channel_axis");
+          const tetvox::ConnectivityView<D> connectivity{simplices.data(),
+                                                         static_cast<int64_t>(values.shape(0)),
+                                                         static_cast<int64_t>(simplices.shape(0))};
+          tetvox::cpu::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(),
+                                   samples, static_cast<int64_t>(values.shape(1)), layout,
+                                   field.data());
+        });
+      },
+      nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
+      nb::arg("simplices").noconvert(), nb::arg("values").noconvert(), nb::arg("channel_axis"),
+      nb::arg("field").noconvert(), nb::arg("stream"), nb::call_guard<nb::gil_scoped_release>());
+}
+
 template <class Backend>
 void bind_backend(nb::module_& m) {
   m.def(
@@ -374,6 +436,8 @@ NB_MODULE(_core, m) {
   m.def("device_count", &tetvox::device_count,
         "Number of visible CUDA devices (always 0 in a CPU-only build).");
   bind_backend<Cpu>(m);
+  bind_interpolation<float>(m);
+  bind_interpolation<double>(m);
 #if TETVOX_CUDA_ENABLED
   bind_backend<Cuda>(m);
 #endif

@@ -1,10 +1,10 @@
 # Differentiable interpolation as the MVP
 
-Planning direction, 2026-12-15. The [roadmap](ROADMAP.md#next) tracks delivery. The
-[Phase 2 handoff](briefs/I2-cpu-interpolation.md) is the starting point for implementation.
-The Torch examples below are **design sketches**. At the end of Phase 1, native CPU and
-CUDA ops cover rasterisation. Only the [NumPy pilot](../examples/python/differentiable_interpolation.py)
-implements interpolation and its backward pass.
+The [roadmap](ROADMAP.md#next) tracks delivery. Phase 2A provides native CPU forward
+interpolation alongside CPU and CUDA rasterisation. The
+[NumPy pilot](../examples/python/differentiable_interpolation.py) remains the reference
+for the full forward and backward passes. Next is [Phase 2B](briefs/I2B-cpu-interpolation-backward.md).
+The Torch examples below are **design sketches**.
 
 ## What should be easy?
 
@@ -27,13 +27,13 @@ a separate Torch interface. Specialised costs can come later where measurements 
 ## Two ways to use the same operations
 
 The explicit path exposes intermediate results so callers can reuse the raster, inspect
-ownership, share a field between costs or supply their own gradients. The proposed Phase 2
-forward call follows the existing setup and rasterisation operations.
+ownership, share a field between costs or supply their own gradients. The forward call is
+available on CPU as of [Phase 2A](decisions/0015-cpu-interpolation.md).
 
 ```python
 setup = tetvox.setup_simplices(positions, simplices)
 ids, bary = tetvox.rasterize(setup, shape)
-field = tetvox.interpolate(ids, bary, simplices, values)  # proposed op 7
+field = tetvox.interpolate(ids, bary, simplices, values)  # CPU
 ```
 
 In the proposed Torch path, a user fitting values on a fixed mesh should rasterise

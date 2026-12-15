@@ -101,6 +101,32 @@ vertices, `np.linalg.solve` on the edge matrix). **[verified]**
   unit-size gradients. At the default k = 14 both dtypes give the same error (1.44e-5 against
   1.39e-5 on the quickstart mesh). **[verified]**
 
+### Native CPU forward interpolation (Phase 2A)
+
+**[verified 2026-12-15]** On the adult atlas at k = 14, the native field matched the
+[NumPy helper](../../examples/python/_common.py) exactly when supplied with float64
+values and the original stored weights, then cast to the input dtype. This comparison
+keeps π₀ reconstruction in the input dtype while widening products and additions per
+[ADR 0015](../decisions/0015-cpu-interpolation.md). Only the independent helper receives
+mixed dtypes. All real arrays of a native call have one dtype.
+
+| Input dtype | Max absolute error against the widened helper before final cast | Max absolute difference from the original same-dtype helper | Entries differing from the original |
+|---|---:|---:|---:|
+| float32 | 5.96e-8 | 1.19e-7 | 4,621 of 360,448 |
+| float64 | 0 | 0 | 0 of 360,448 |
+
+No sample changed its winning class. The layouts agreed after moving the channel axis.
+The output bytes matched between one and four OpenMP threads in each dtype.
+These observations concern this sample and build. Compiler contraction can change
+the last bits of float64 sums on other builds.
+
+The [native atlas test](../../tests/test_interpolation_cpu.py) loads the 44-class mesh
+in each dtype, rasterises the half-open (180, 216, 180) grid on CPU and takes 8,192
+flat indices without replacement using `np.random.default_rng(20261215)`.
+Run `python -m pytest -q tests/test_interpolation_cpu.py -k adult_atlas` with
+`OMP_DYNAMIC=FALSE` and `OMP_NUM_THREADS=1` or `4`. For the same-dtype comparison
+pass the original mesh values to the helper instead of widening them.
+
 ## 5. Gradients and optimisation
 - `v ↦ L(snap(v))` is piecewise constant, with steps where a vertex coordinate crosses a lattice
   half-step. `examples/python/snapping_error.py` (b) shows the staircase of one pixel's value

@@ -140,22 +140,51 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   `scripts/check.sh` passed both C++ builds, the CUDA comparisons and all Python examples.
   Pytest passed 267 tests including the 19 pilot cases, with two multi-GPU skips.
 
+- 2026-12-15 Phase 2A on `differentiable-interpolation`. Native CPU `interpolate`
+  (op 7) with [ADR 0015](decisions/0015-cpu-interpolation.md), public host/device
+  procedures, C++ API, Python wrapper and stubs. The [forward tests](../tests/test_interpolation_cpu.py)
+  cover both layouts, both dtypes, D = 1–3, subsets, validation and output reuse.
+  The 8,192-sample atlas comparison matched the NumPy oracle with widened value
+  arithmetic after rounding ([measurements](knowledge/snapping-and-interpolation-error.md#native-cpu-forward-interpolation-phase-2a)).
+  `scripts/check.sh` passed, including both C++ builds and 328 Python tests with two
+  multi-GPU skips. A separate CPU-only build without OpenMP passed all 80 interpolation
+  tests. Temporary C++ checks exercised op 7 and invalid counts, size products and
+  layouts against both installed libraries. nvcc compiled both shared procedures for
+  all six dimension and dtype combinations. The NumPy pilot is unchanged.
+
+- 2026-12-16 Phase 2A review fixes. Empty sample grids short-circuit before multiplying
+  extents, and C++ bounds array byte sizes by `PTRDIFF_MAX`. With `out=None`, invalid
+  channel axes and CUDA inputs are rejected before field allocation. The 64 forward
+  tests include mixed devices, non-contiguous views and mismatched real dtypes.
+  `scripts/check.sh` passed both C++ builds and 331 Python tests with two multi-GPU
+  skips. The CPU-only build without OpenMP passed all 83 interpolation tests. Temporary
+  C++ checks passed against both installed libraries, including the signed size boundary.
+  See the [validation notes](knowledge/build.md#cpu-interpolation-checks) and
+  [layout measurements from review](research/briefs/R5-interpolation-efficiency.md#e-vertex-and-field-layout).
+
 ## In progress
-- **Start here in a fresh chat** — [Phase 2 handoff](briefs/I2-cpu-interpolation.md)
-  on `differentiable-interpolation`. The [MVP](interpolation-mvp.md) is a differentiable
-  interpolator that works inside a user's optimisation loop. The Phase 2 interface and
-  numerical choices are proposals.
+- Phase 2 on `differentiable-interpolation`. The owner approved Phase 2A on 2026-12-16.
+  Start the next session with the [Phase 2B handoff](briefs/I2B-cpu-interpolation-backward.md).
+  Follow [ADR 0015](decisions/0015-cpu-interpolation.md) for the agreed contract and the
+  [Phase 2 plan](briefs/I2-cpu-interpolation.md) for the full sequence.
+  The [MVP](interpolation-mvp.md) is an interpolator for a user's optimisation loop.
 
 ## Next
-- todo — Phase 2. Implement ops 7–11 in C++ on CPU with Python bindings, then compare with
-  the NumPy reference and both pilot costs (ADR 0009, ADR 0010).
+- todo — Phase 2B. Independent CPU `interpolate_vjp_values` and
+  `interpolate_vjp_bary` with bindings, tests and regenerated stubs.
+- todo — Phase 2C. CPU `simplex_moments` and `vertex_grad` with bindings and tests.
+- todo — Phase 2D. Integrate both pilot costs, switch examples, extend the installed
+  C++ consumer, verify the full chain and document errors, timings and temporary memory.
 - todo — Phase 3. Add optional Torch autograd on CPU. Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
   Adam, affine pullbacks and constrained transforms defined in Python. Evaluate the need
   for a convenience sampling call before finalising the Torch interface.
 - todo — Phase 4. Add CUDA equivalents. Combine atomics per (warp, simplex) first, then measure
   per-block reduction (ADR 0010 D3). Include the zero-gradient early exit (R4).
-  Repeat the optimisation checks on GPU.
+  Repeat the optimisation checks on GPU. [`tetvox::interpolate_channel`](../csrc/include/tetvox/interpolation.hpp)
+  currently accumulates in `double`. When choosing CUDA precision, consider a defaulted
+  accumulator template parameter (`Real Acc = double`) if FP32 accumulation is preferable
+  on consumer GPUs. Keep the CPU baseline in double precision (ADR 0015).
 - todo — Phase 5. Profile complete evaluations on CPU and CUDA using R5 below. Include
   explicit reuse, masks, derivative selection and both vertex and field layout choices.
 - todo — Phase 6. Evaluate specialised costs producing reduced gradients directly and
@@ -197,6 +226,8 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 - (R1) int64 division speed on GPUs other than the dev laptop.
 
 ## Open questions
+- Revisit ADR 0015's provisional backward shortcut for an exactly zero upstream vector.
+  Check both its effect on nonfinite data and its performance at different sparsities in R5.
 - `SimplexMesh.values` is required, so a mesh without data uses shape `(N, 0)`. Make it optional if
   that proves awkward (a small, local change).
 - How far to take curvature after `None` (`GaussNewton` is the cheapest next step, R2 addendum A4).
@@ -207,7 +238,7 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   1. Every user computes the grid shape covering a mesh by hand (`_common.template_shape`:
      `floor(max) + 1` per axis).
   2. `rasterize` returns π₁..π_D only; users rebuild π₀ = 1 − Σ for display or interpolation.
-  3. The examples use the NumPy reference until native `interpolate` (op 7) ships.
+  3. Native `interpolate` is available on CPU. Migrate examples in Phase 2D.
   (Item 4, the snapping error in the user documentation, is done: 2026-12-14.)
 - Deferred to the prototype (owner, 2026-11-24). Each is built provisionally as noted and must be
   confirmed or changed:

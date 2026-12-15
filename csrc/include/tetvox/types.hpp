@@ -96,6 +96,18 @@ struct MeshView {
   int64_t num_simplices;
 };
 
+// Connectivity without positions, for operations on an existing raster (ADR 0015).
+template <std::size_t D>
+  requires SupportedDim<D>
+struct ConnectivityView {
+  const int32_t* simplices;  // (num_simplices, D + 1), C order
+  int64_t num_vertices;
+  int64_t num_simplices;
+};
+
+// Contiguous sample fields. Vertex values always have channels last.
+enum class ChannelLayout { last, first };
+
 // Caller-owned per-simplex setup record (structure of arrays, ADR 0009), written only by
 // setup_simplices. For a simplex whose status is not ok, every field other than status is
 // unspecified.

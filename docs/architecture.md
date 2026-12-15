@@ -3,12 +3,13 @@
 The prototype provides a C++ package and an optional Python module, each with a CPU-only or
 CUDA build. It includes the atlas loader, shared per-element procedures and CPU and CUDA backends
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
-persistent simplex batches (ADR 0012, 0013). A float64 NumPy reference covers interpolation
-and gradients (ops 7–11). Native ops 7–12 and the deformation prior are planned.
+persistent simplex batches (ADR 0012, 0013). Native forward interpolation (op 7) runs on
+CPU in both builds. A NumPy reference covers interpolation and gradients (ops 7–11).
+Native ops 8–12, CUDA interpolation and the deformation prior are planned.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
-[Phase 2 handoff](briefs/I2-cpu-interpolation.md) for the next implementation steps.
+[Phase 2B handoff](briefs/I2B-cpu-interpolation-backward.md) for the next implementation steps.
 
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
@@ -18,7 +19,8 @@ boundary between the library and user-defined parametrisations, and the
      `setup_simplex`, `plane_values`, `owns`, `barycentric`, `row_span`; later moment
      accumulation) and the fused-path templates (`accumulate<Cost>`), usable from kernels, from the
      CPU backend, and from users' own `.cu` files. Each procedure is written once for every D.
-     `types.hpp` holds the view structs (`MeshView<T, D>`, `SimplexSetupView<T, D>`),
+     `types.hpp` holds the view structs (`MeshView<T, D>`, `ConnectivityView<D>`,
+     `SimplexSetupView<T, D>`), `ChannelLayout`,
      `GridShape<D>`, `SimplexStatus`, the concepts `Real` and `SupportedDim`, `default_snap_bits`
      and the bit budget per D (`int64_budget_bits<D>`, `window_bits<D>`); `cpu.hpp` and `cuda.hpp`
      declare the array ops. `cuda.hpp` includes `<cuda_runtime_api.h>`, is installed in every
@@ -32,7 +34,15 @@ boundary between the library and user-defined parametrisations, and the
      headers are shared with the benchmark. `cuda_common.cuh` holds launch helpers and
      stream-ordered temporaries. `k3_launchers.cuh` defines the row procedure, the simplex batch
      kernel and the `Launcher` alias used by the library and benchmark.
-   - The two backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
+   - CPU interpolation ([ADR 0015](decisions/0015-cpu-interpolation.md)) lives in
+     `interpolation_cpu.cpp`. It shares the connectivity pre-pass in `cpu_common.hpp` with
+     CPU setup. Before writing, it checks counts, layout, array byte sizes against
+     `PTRDIFF_MAX`, all connectivity indices and every owner, even for zero channels.
+     After validation it loops over samples with OpenMP. The vertex and field
+     strides are independent. In `tetvox/interpolation.hpp`, `reconstruct_barycentrics`
+     rebuilds the full weights from the stored ones and `interpolate_channel` computes
+     a weighted sum in local vertex order. Both procedures are callable on host and device.
+   - The two raster backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
      (kernels, `cudaStream_t`), use the same header and give bit-identical results on inputs
      supported by both. CUDA ownership has an extra precondition (below).
      The generated `tetvox/config.hpp` exposes the build option `TETVOX_ENABLE_CUDA` (ON by
@@ -72,7 +82,10 @@ boundary between the library and user-defined parametrisations, and the
    that device current if it is not already, and afterwards restores the previous device only if
    it switched and that device has an active primary context, so that no context is created on a
    GPU the process never used. The state is read through the runtime's driver entry points;
-   `_core` does not link the driver library.
+   `_core` does not link the driver library. Op 7 has CPU overloads only. They infer D from
+   the width of `simplices`, check matching sample axes of rank 1 through D, then pass the
+   sample count to C++. A zero extent anywhere makes the count zero before any
+   multiplication. Sliced and gathered samples need no original grid coordinates.
 3. **Python package** (`src/tetvox/`). Thin: one wrapper per C++ op with the same name, taking
    arrays (not `SimplexMesh`), with `out=` and, without it, allocation for numpy arrays and torch
    tensors (on the input's device; other frameworks pass `out=`); dispatch on device, dtype and D
@@ -86,7 +99,11 @@ boundary between the library and user-defined parametrisations, and the
    tetvox never imports it. The package also provides the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
    (`samseg.py`, holding a `SimplexMesh` plus samseg model data). An optional torch autograd
-   wrapper is planned.
+   wrapper is planned. The `interpolation.py` wrapper allocates the field like `values`
+   or returns the supplied `out`. Both channel layouts are C-contiguous. Before allocating,
+   the wrapper rejects invalid channel axes and CUDA inputs across all four arguments
+   (including DLPack device metadata). The binding still enforces the CPU and layout
+   restrictions for direct calls and caller-provided outputs.
 
 ## Data flow (ADR 0005, R2, ADR 0010)
 - Inputs are in **voxel index space**. Voxel centres are the integer points of

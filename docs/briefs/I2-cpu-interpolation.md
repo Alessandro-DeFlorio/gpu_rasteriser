@@ -1,22 +1,14 @@
 # Phase 2 handoff — Native CPU interpolation and gradients
 
-Draft for review on `differentiable-interpolation`. The proposals below apply to the CPU
-implementation of ops 7–11. The [NumPy pilot](../../examples/python/differentiable_interpolation.py)
+**Status (2026-12-16).** Phase 2A is complete on `differentiable-interpolation`.
+Start the next session with the [Phase 2B handoff](I2B-cpu-interpolation-backward.md).
+[ADR 0015](../decisions/0015-cpu-interpolation.md) records the agreed CPU contract,
+including the provisional zero-gradient shortcut. The [roadmap](../ROADMAP.md#in-progress)
+tracks progress across phases.
+
+The independent [NumPy pilot](../../examples/python/differentiable_interpolation.py)
 in `94c4916` supplies the reference. Keep CUDA kernels, autograd, fused costs, curvature,
 the deformation prior and the 1D setup overflow fix separate.
-
-## Start here in a fresh chat
-
-> Continue Phase 2 on `differentiable-interpolation`. Read this brief, the
-> [MVP goals](../interpolation-mvp.md) and the [roadmap](../ROADMAP.md#in-progress).
-> Review the proposed public signatures and numerical choices with the owner, then start
-> with 2A, native CPU forward interpolation. Preserve the independent NumPy reference.
-> Leave the separate 1D overflow issue deferred. No need to rerun the literature review.
-
-**Starting state on 2026-12-15.** Native ops 1–6 work on CPU and CUDA. Ops 7–11 exist
-only in the examples. The pilot passed 19 tests, including the optional adult atlas test.
-The full suite at that commit passed 267 tests with two multi-GPU skips. Check the current
-branch and local changes before starting. Use the existing branch.
 
 **Why this order.** The product goal is differentiable interpolation in a user's own
 optimisation loop. Phase 3 will exercise Torch autograd on CPU, including non-leaf vertex
@@ -25,25 +17,10 @@ Phase 5 checks performance hypotheses from [R5](../research/briefs/R5-interpolat
 Phase 6 covers specialised and fused cost evaluation. Keep Phase 2 independent of Torch
 autograd and of any particular objective.
 
-**Before coding.** Read the repository conventions in [CLAUDE.md](../../CLAUDE.md),
-the [architecture](../architecture.md) and the decisions linked below. The operation
-names and mathematical decomposition are settled. The keyword arguments, layout,
-precision, validation details, parallel reduction strategy and test tolerances below are
-proposals. Record agreed public decisions in an ADR. Keep benchmark hypotheses separate
-from measured results.
-
-**Baseline commands** from the repository root
-
-```bash
-git status --short --branch
-source ~/miniconda3/etc/profile.d/conda.sh
-conda activate tetvox-dev
-python -m pytest -q tests/test_interpolation.py
-python examples/python/differentiable_interpolation.py
-```
-
-See the [build notes](../knowledge/build.md) for editable installation and CPU-only builds.
-Synthetic tests need no local data. The optional atlas check uses synthetic likelihoods.
+**Before coding.** Read [CLAUDE.md](../../CLAUDE.md), the [architecture](../architecture.md)
+and the [MVP goals](../interpolation-mvp.md). Resolve any outstanding public or numerical
+choices with the owner and record the answers. See the [build notes](../knowledge/build.md)
+for editable installation and CPU-only builds.
 
 ## Code map
 
@@ -54,7 +31,7 @@ Synthetic tests need no local data. The optional atlas check uses synthetic like
 | [Public types](../../csrc/include/tetvox/types.hpp) and [CPU backend](../../csrc/src/cpu.cpp) | Dimension and scalar constraints, setup views, validation before writes, OpenMP and explicit instantiation |
 | [Bindings](../../csrc/bindings/module.cpp) and [Python wrappers](../../src/tetvox/raster.py) | Dimension dispatch, array checks, allocation, stream conventions and gradient guards |
 
-The pilot helper takes `values` first. The proposed public op 7 takes owners first.
+The pilot helper takes `values` first. The public op 7 takes owners first.
 Update call sites explicitly. A 2D image slice of a tetrahedral atlas still has D = 3.
 
 ## Goal
@@ -64,12 +41,12 @@ field gradient to the native ops to recover gradients of vertex values, position
 Neither cost needs to know which backend computed the field. Keep the two cost objects
 unchanged and outside the library.
 
-## Proposed interface
+## CPU interface
 
 Use the names and decomposition in [ADR 0009](../decisions/0009-op-inventory-and-rasterize-api.md)
 and the dimension-generic shapes in [ADR 0010](../decisions/0010-dimension-generic-rasteriser.md).
 With `ids` denoting `simplex_id`, `G` the sample shape, `S` the simplex count, `N` the
-vertex count and `C` the channel count, the Python calls would be
+vertex count and `C` the channel count, the Python calls agreed in ADR 0015 are
 
 | Call in `tetvox` | Output |
 |---|---|
@@ -84,7 +61,7 @@ for NumPy, detached CPU torch tensors and other CPU DLPack arrays. CPU ignores t
 Reject CUDA arrays for these five ops until Phase 4. Preserve the existing rejection of
 tensors requiring grad in plain ops.
 
-### Decisions proposed for review
+### Decisions and rationale
 
 - **Vertex count.** Require `num_vertices` on ops 8 and 11 even with `out=`. Inferring it from
   the largest index loses trailing unused vertices and fails on empty connectivity. Passing
@@ -113,12 +90,10 @@ tensors requiring grad in plain ops.
 
 ## Implementation sequence
 
-1. **2A. Forward interpolation.** Add a public `tetvox/interpolation.hpp` for small
-   `TETVOX_HD` procedures. Declare `tetvox::cpu` operations alongside the raster ops and
-   implement them in a separate CPU translation unit. Use `<Real T, std::size_t D>` for
-   float and double in 1D–3D. Pass flat sample counts, caller-owned pointers, connectivity
-   with N and S, and explicit channel layout with C. Use 64-bit counts and offsets. Bind
-   op 7 and compare with the NumPy forward pass before adding gradients.
+1. **2A. Forward interpolation (complete).** The [CPU implementation](../../csrc/src/interpolation_cpu.cpp)
+   and [shared procedures](../../csrc/include/tetvox/interpolation.hpp) support both layouts
+   for float and double in 1D–3D. See the [tests](../../tests/test_interpolation_cpu.py)
+   and [atlas measurements](../knowledge/snapping-and-interpolation-error.md#native-cpu-forward-interpolation-phase-2a).
 2. **2B. Interpolation backward.** Implement op 8 by scattering `π_i grad_field` to vertices.
    Implement op 9 independently using `(F_m − F_0) · grad_field` for m = 1…D. It reads no
    weights. Keep the two operations independently callable so frozen values cost no scatter.

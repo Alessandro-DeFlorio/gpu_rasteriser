@@ -6,7 +6,8 @@ centre in the domain has one owning simplex and a set of barycentric coordinates
 piecewise-linear interpolator whose output is differentiable with respect to vertex positions and
 vertex values.
 
-The native CPU and CUDA implementations currently cover rasterisation. The
+Native CPU and CUDA operations cover rasterisation. The CPU also supports forward
+interpolation in 1D, 2D and 3D. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses a
 float64 NumPy reference to compute gradients of both positions and values for two different
 costs. See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
@@ -80,6 +81,27 @@ Detached tensors still share storage with the original tensor.
 For torch inputs and outputs, use tensors with `is_neg() == False`. The kernels access raw
 storage and cannot apply a lazy negative flag. Use `tensor.resolve_neg()` for inputs and
 pass a regular writable tensor for `out=`.
+
+### Interpolate on CPU
+
+For fixed geometry, reuse the owner IDs and weights as the vertex values change.
+
+```python
+field = tetvox.interpolate(simplex_id, bary, simplices, values)
+tetvox.interpolate(simplex_id, bary, simplices, updated_values, out=field)
+```
+
+For `values` of shape `(N, C)` and IDs of shape `G`, the result has shape `(*G, C)`.
+Use `channel_axis=0` for `(C, *G)`. The barycentric array always has shape `(*G, D)`.
+G can have one through D axes, including a slice or a vector of selected samples.
+Use C-contiguous arrays and make any slice copies explicitly. Match the dtype of
+`values` to `bary` (float32 or float64). With mixed CPU inputs, allocation follows
+`values`. Keep `out` disjoint from the inputs.
+
+Unowned samples give zero. Use `simplex_id >= 0` to distinguish them from owned
+samples whose interpolated value is zero. The CPU reconstructs the first weight in
+the input dtype without clamping and computes each weighted sum in double precision.
+See the [rounding measurements](docs/knowledge/snapping-and-interpolation-error.md#4-rounding-of-the-dtype).
 
 ## CUDA ownership
 

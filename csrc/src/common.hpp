@@ -19,18 +19,22 @@ inline constexpr const char* bad_simplex_id_message =
     "simplex_id holds a value outside [-1, num_simplices), a skipped simplex, or a simplex whose "
     "box does not contain the voxel";
 
+inline void check_connectivity_counts(int64_t num_vertices, int64_t num_simplices) {
+  if (num_vertices < 0) {
+    throw std::invalid_argument("num_vertices is negative");
+  }
+  if (!(0 <= num_simplices && num_simplices <= INT32_MAX)) {
+    throw std::invalid_argument("num_simplices must lie in [0, 2^31 - 1]");
+  }
+}
+
 // The host checks of setup_simplices (ADR 0008, 0009).
 template <Real T, std::size_t D>
 void check_setup_arguments(const MeshView<T, D>& mesh, int snap_bits) {
   if (snap_bits < 0 || snap_bits > max_snap_bits) {
     throw std::invalid_argument("snap_bits must lie in [0, 24]");
   }
-  if (mesh.num_vertices < 0) {
-    throw std::invalid_argument("num_vertices is negative");
-  }
-  if (!(0 <= mesh.num_simplices && mesh.num_simplices <= INT32_MAX)) {
-    throw std::invalid_argument("num_simplices must lie in [0, 2^31 - 1]");
-  }
+  check_connectivity_counts(mesh.num_vertices, mesh.num_simplices);
 }
 
 template <std::size_t D>

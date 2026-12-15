@@ -18,7 +18,7 @@
 #include <atomic>
 #include <stdexcept>
 
-#include "common.hpp"
+#include "cpu_common.hpp"
 #include "tetvox/raster.hpp"
 
 namespace tetvox::cpu {
@@ -71,15 +71,7 @@ inline void store_barycentrics(const SimplexRecord<T, D>& rec, const int64_t (&x
 template <Real T, std::size_t D>
 void setup_simplices(const MeshView<T, D>& mesh, int snap_bits, const SimplexSetupView<T, D>& out) {
   detail::check_setup_arguments(mesh, snap_bits);
-  constexpr int64_t corners = D + 1;
-  int64_t bad_indices = 0;
-#pragma omp parallel for schedule(static) reduction(+ : bad_indices)
-  for (int64_t i = 0; i < mesh.num_simplices * corners; ++i) {
-    bad_indices += detail::valid_vertex(mesh.simplices[i], mesh.num_vertices) ? 0 : 1;
-  }
-  if (bad_indices != 0) {
-    throw std::invalid_argument(detail::bad_simplex_index_message);
-  }
+  detail::check_vertex_indices<D>({mesh.simplices, mesh.num_vertices, mesh.num_simplices});
 
 #pragma omp parallel for schedule(static)
   for (int64_t t = 0; t < mesh.num_simplices; ++t) {

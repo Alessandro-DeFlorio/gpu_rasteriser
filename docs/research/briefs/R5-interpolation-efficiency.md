@@ -1,9 +1,9 @@
 # Brief R5 — Where can differentiable interpolation avoid work?
 
-Status (2026-12-15) — Proposed experiments. No interpolation speedups have been measured
-for this brief. Track results in `docs/research/R5-interpolation-efficiency.md` using the
-[research template](../_template.md). Keep the [Phase 2 draft](../../briefs/I2-cpu-interpolation.md)
-as the baseline until comparisons justify changes.
+Status (2026-12-16) — Proposed experiments. Section E includes preliminary Phase 2A
+review observations. Track results in `docs/research/R5-interpolation-efficiency.md` using the
+[research template](../_template.md). Keep the [CPU baseline](../../decisions/0015-cpu-interpolation.md)
+until comparisons justify changes.
 
 ## Evidence so far
 
@@ -43,7 +43,7 @@ Lifetimes and reuse determine peak memory. Measure peak allocation and memory tr
 
 ## Experiments to run
 
-All performance claims below are hypotheses. Record when an alternative loses as well as
+Treat proposed speedups as hypotheses. Record when an alternative loses as well as
 when it wins. Start with one change at a time.
 
 ### A. Mask placement
@@ -115,6 +115,17 @@ rasterisation outweigh the saved traffic, especially with several consumers of o
 Compare single-use and reused raster cases. Record which routes support value gradients.
 
 ### E. Vertex and field layout
+
+The [Phase 2A CPU loop](../../../csrc/src/interpolation_cpu.cpp) iterates over samples
+first and channels inside each sample for both layouts. The Phase 2A review measured
+about 4.2× the time for `ChannelLayout::first` compared with `last` on a 256³ grid
+with 44 float32 channels and about 1.4× on the adult atlas.
+
+With channels first, successive writes for one sample are a full grid apart (64 MiB
+at 256³ in float32). On power-of-two grids this stride can map many channels to the
+same cache set. Test for cache-set conflicts by varying the grid size and comparing
+the current loop with reversed loop order and sample-block tiling for
+`ChannelLayout::first` before drawing conclusions about layout.
 
 Compare contiguous vertex values `(N,C)` and `(C,N)` independently of voxel fields
 `(*grid,C)` and `(C,*grid)`. Try all four combinations on the same samples. Time forward
