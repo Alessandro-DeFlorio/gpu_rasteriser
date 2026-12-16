@@ -7,7 +7,7 @@ piecewise-linear interpolator whose output is differentiable with respect to ver
 vertex values.
 
 Native CPU and CUDA operations cover rasterisation. The CPU also supports interpolation
-and gradients for vertex values and stored weights in 1D, 2D and 3D. The
+and gradients for vertex values, stored weights and vertex positions in 1D, 2D and 3D. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses a
 float64 NumPy reference to compute gradients of both positions and values for two different
 costs. See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
@@ -118,6 +118,25 @@ grad_bary = tetvox.interpolate_vjp_bary(
 Both calls allocate like `grad_field` or overwrite `out=`. Pass `num_vertices` even
 when reusing a value gradient. Unowned samples and entirely zero upstream vectors
 contribute zero. Parallel addition order can affect the last bits of `grad_values`.
+
+To differentiate positions, pass `grad_bary` through the two geometry operations
+using the setup and connectivity that produced the raster. You can omit
+`interpolate_vjp_values` when only positions change.
+
+```python
+moments = tetvox.simplex_moments(setup, simplex_id, bary, grad_bary)  # (S, D + 1, D)
+grad_positions = tetvox.vertex_grad(
+    setup, simplices, moments, num_vertices=len(positions)
+)  # (N, D)
+```
+
+The derivative holds ownership fixed at the snapped geometry. At a shared face
+it uses the selected simplex's slope. `simplex_moments` rejects owners naming
+skipped simplices even for zero gradients. `vertex_grad` ignores skipped records
+and writes zeros for unused vertices. Both calls overwrite `out=` or allocate
+like `grad_bary` and `moments`, respectively. Pass `num_vertices` even with `out=`.
+See the [accuracy and memory measurements](docs/knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
+for the effects of parallel reduction and float32 scratch storage.
 
 ## CUDA ownership
 

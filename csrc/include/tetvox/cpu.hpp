@@ -76,4 +76,24 @@ void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& 
                           const T* values, const T* grad_field, int64_t num_samples,
                           int64_t num_channels, ChannelLayout layout, T* grad_bary);
 
+// Both geometry reductions require disjoint outputs and matching state from the same raster.
+// Each overwrites every element, accumulates in double (one output-sized double buffer for float
+// with nonempty work), and checks counts and byte sizes before writing. Parallel sums can vary
+// in their last bits.
+//
+// Sum pi_j * grad_bary by owner and corner into moments (num_simplices, D + 1, D).
+// bary and grad_bary are (num_samples, D). Checks all owners, including for zero gradients,
+// rejecting IDs outside [-1, num_simplices) or naming a skipped simplex. Unowned samples and
+// entirely zero gradients contribute nothing. Empty and skipped simplex rows are zero.
+template <Real T, std::size_t D>
+void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex_id, const T* bary,
+                     const T* grad_bary, int64_t num_samples, T* moments);
+
+// Scatter -A^-T m from moments (num_simplices, D + 1, D) into grad_positions (num_vertices, D).
+// Requires matching simplex counts and valid indices even for skipped simplices. Skipped records
+// and entirely zero corner rows contribute nothing. Unused vertex rows are zero.
+template <Real T, std::size_t D>
+void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>& connectivity,
+                 const T* moments, T* grad_positions);
+
 }  // namespace tetvox::cpu

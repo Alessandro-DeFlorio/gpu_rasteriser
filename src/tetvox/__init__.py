@@ -2,7 +2,13 @@
 (segments, triangles, tetrahedra)."""
 
 from tetvox._core import cuda_enabled, device_count
-from tetvox.interpolation import interpolate, interpolate_vjp_bary, interpolate_vjp_values
+from tetvox.interpolation import (
+    interpolate,
+    interpolate_vjp_bary,
+    interpolate_vjp_values,
+    simplex_moments,
+    vertex_grad,
+)
 from tetvox.mesh import SimplexMesh
 from tetvox.raster import (
     DEFAULT_SNAP_BITS,
@@ -39,4 +45,6 @@ __all__ = [
     "locate",
     "rasterize",
     "setup_simplices",
+    "simplex_moments",
+    "vertex_grad",
 ]

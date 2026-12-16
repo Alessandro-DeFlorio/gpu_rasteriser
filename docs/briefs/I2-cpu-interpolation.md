@@ -1,11 +1,12 @@
 # Phase 2 handoff — Native CPU interpolation and gradients
 
-**Status (2026-12-16).** Phases 2A and [2B](I2B-cpu-interpolation-backward.md) are
-complete on `differentiable-interpolation`. Next is Phase 2C, CPU geometry gradients
-with `simplex_moments` and `vertex_grad`. Keep full-chain integration in 2D.
-[ADR 0015](../decisions/0015-cpu-interpolation.md) records the agreed CPU contract,
-including the provisional zero-gradient shortcut. The [roadmap](../ROADMAP.md#in-progress)
-tracks progress across phases.
+**Status (2026-12-16).** Phases 2A, [2B](I2B-cpu-interpolation-backward.md) and
+[2C](I2C-cpu-geometry-backward.md) are complete and reviewed on
+`differentiable-interpolation`. All five CPU operations are available in C++ and
+Python. Phase 2D covers the runnable examples and installed C++ consumer.
+[ADR 0015](../decisions/0015-cpu-interpolation.md) records the agreed CPU contract for
+all five ops, including the provisional zero-gradient shortcut. The
+[roadmap](../ROADMAP.md#in-progress) tracks progress across phases.
 
 The independent [NumPy pilot](../../examples/python/differentiable_interpolation.py)
 in `94c4916` supplies the reference. Keep CUDA kernels, autograd, fused costs, curvature,
@@ -98,13 +99,13 @@ tensors requiring grad in plain ops.
 2. **2B. Interpolation backward (complete).** Op 8 scatters `π_i grad_field` to vertices.
    Op 9 computes `(F_m − F_0) · grad_field` for m = 1…D without reading weights. The calls
    are independent so frozen values cost no scatter. See the [review](../knowledge/build.md#phase-2b-review).
-3. **2C. Geometry backward.** Op 10 sums `π_i grad_bary` by owner and local vertex using the
+3. **2C. Geometry backward (complete).** Op 10 sums `π_i grad_bary` by owner and local vertex using the
    supplied raster. Op 11 applies `−A⁻ᵀ` once per simplex using rows
    `normals[1:] * bary_scale`, then scatters to global vertices. Skip invalid records before
    reading their geometry. Never snap or determine ownership again. See the
-   [gradient derivation](../knowledge/samseg-math.md#differentiable-interpolation).
-4. **2D. Integration.** Export each operation through nanobind, typed top-level wrappers and
-   regenerated stubs in the same increment as its C++ entry point. Extend the installed C++
+   [gradient derivation](../knowledge/samseg-math.md#differentiable-interpolation) and
+   [independent review](../knowledge/build.md#phase-2c-review).
+4. **2D. Integration.** Extend the installed C++
    consumer and switch the runnable examples to the native chain. Retain the NumPy helpers
    as independent test references. Update the architecture, usage notes and roadmap.
 

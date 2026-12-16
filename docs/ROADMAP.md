@@ -176,17 +176,32 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   against both installed libraries. See the [synthetic and atlas results](knowledge/snapping-and-interpolation-error.md#native-cpu-interpolation-gradients-phase-2b)
   for error, variability, timing and scratch storage.
 
+- 2026-12-16 [Phase 2C](briefs/I2C-cpu-geometry-backward.md) completed and
+  [reviewed](knowledge/build.md#phase-2c-review) on `differentiable-interpolation`.
+  Native CPU `simplex_moments`
+  and `vertex_grad` complete ops 7–11 in C++ and Python. The unchanged pilot costs
+  passed continuous and lattice-step checks, and SAMSEG agreed with the direct
+  §2.1 formula including the 8,192-sample adult atlas. All 239 interpolation tests
+  passed with one and four OpenMP threads and in the isolated serial build.
+  `scripts/check.sh -rs` passed with 487 tests and two multi-GPU skips. Both
+  [installed C++ probes and the nvcc check](knowledge/build.md#phase-2c-geometry-checks)
+  passed. See the [measurements](knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
+  for numerical errors, parallel variation, timings and scratch bytes. The
+  [sparse geometry experiment](research/briefs/R5-interpolation-efficiency.md#c-selective-and-shared-backward-passes)
+  remains open for R5.
+
 ## In progress
-- Phase 2 on `differentiable-interpolation`. Continue with
-  [2C, geometry gradients](briefs/I2-cpu-interpolation.md#implementation-sequence),
-  using [ADR 0015](decisions/0015-cpu-interpolation.md) and the
-  [derivation](knowledge/samseg-math.md#differentiable-interpolation).
-  The [MVP](interpolation-mvp.md) is an interpolator for a user's optimisation loop.
+- [Phase 2D, integration](briefs/I2-cpu-interpolation.md#implementation-sequence)
+  on `differentiable-interpolation`. Switch the runnable examples to the native chain with both pilot
+  costs, retain the NumPy reference for tests and extend the installed C++ consumer.
+  Verify the integration against [ADR 0015](decisions/0015-cpu-interpolation.md)
+  and the [derivation](knowledge/samseg-math.md#differentiable-interpolation).
+  Update the usage notes for the [MVP](interpolation-mvp.md).
+  Optionally run an early CPU optimisation pilot in `scratch/` (`SquaredError`,
+  `SamsegDataTerm`, plus a short Python/Torch Ashburner §3 prior + `count_skipped` fold
+  rejection) to surface line-search and boundary-mask friction ahead of Phase 3.
 
 ## Next
-- todo — Phase 2C. CPU `simplex_moments` and `vertex_grad` with bindings and tests.
-- todo — Phase 2D. Integrate both pilot costs, switch examples, extend the installed
-  C++ consumer, verify the full chain and document errors, timings and temporary memory.
 - todo — Phase 3. Add optional Torch autograd on CPU. Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
   Adam, affine pullbacks and constrained transforms defined in Python. Evaluate the need
@@ -208,8 +223,7 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 - todo — CI (lint, mypy, compile-only CUDA build in a CUDA container); prebuilt wheels
   (cibuildwheel) before first release.
 - todo — Decide on a rendered example gallery (sphinx-gallery over `examples/python/`, ADR 0011)
-  before the first release. Once native ops 7–11 exist, switch the examples to them and keep
-  the NumPy reference for tests.
+  before the first release.
 
 ## Deferred
 - todo — Fix the shared 1D overflow in [`setup_simplex`](../csrc/include/tetvox/raster.hpp)
@@ -220,6 +234,10 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   Review the `plane_at_origin` subtraction as part of the fix.
 
 ## Experiments (benchmarks that settle open choices)
+- [R6 — External differentiable rasteriser and FEM practices](research/briefs/R6-external-differentiable-mesh-libs.md).
+  Preliminary scout (2026-12-16) recorded across `gsplat`, `NVIDIA/warp`, `kaolin` and PyTorch
+  ATen; full researcher pass open ahead of Phase 3 (Torch autograd), Phase 4 (CUDA backward) and
+  gradient test additions.
 - [R5 — Interpolation efficiency](research/briefs/R5-interpolation-efficiency.md). Compare
   mask placement, reuse and validation, selective and combined gradients, and generic,
   reduced and fused cost evaluation. Possible speedups remain open pending measurements.
@@ -250,7 +268,7 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   1. Every user computes the grid shape covering a mesh by hand (`_common.template_shape`:
      `floor(max) + 1` per axis).
   2. `rasterize` returns π₁..π_D only; users rebuild π₀ = 1 − Σ for display or interpolation.
-  3. Native `interpolate` is available on CPU. Migrate examples in Phase 2D.
+  3. Native ops 7–11 are available on CPU. Migrate examples in Phase 2D.
   (Item 4, the snapping error in the user documentation, is done: 2026-12-14.)
 - Deferred to the prototype (owner, 2026-11-24). Each is built provisionally as noted and must be
   confirmed or changed:

@@ -209,6 +209,124 @@ when the sample count is zero. Float64 accumulates directly into the
 output. Op 9 needs no heap buffer in either dtype and has D local double sums per
 active worker. These figures exclude caller storage, allocator and runtime overhead.
 
+### Native CPU geometry gradients (Phase 2C)
+
+**[verified 2026-12-16]** The [geometry tests](../../tests/test_interpolation_geometry_cpu.py)
+compare the two reductions with the unchanged NumPy pilot. For op 10 count the
+owned samples $k_s$ per simplex and sum $|\pi_j \bar g_m|$ for each output component.
+For op 11 count all incident corners $k_v$ from valid simplices, including repeated
+indices. For component $d$ sum $|m_{s,j,m}| |(A_s^{-1})_{md}|$ over those corners
+and $m$. Taking absolute values before the dot product preserves the scale of
+cancelling terms. Apply the Phase 2B interval above with $\gamma_{k_s+1}$ for
+moments and $\gamma_{D k_v+2}$ for positions, allowing for
+normal scaling, multiplication and summation. The interval endpoints round once
+to the public dtype. Separate exact tests cover rounding and nonfinite masking.
+
+In float64, both unchanged costs passed continuous finite differences for positions
+and values in 1D–3D and one-lattice-step position differences through the native
+forward path with unchanged owners (absolute tolerance 2e-8). The direct Van Leemput
+§2.1 position formula agreed within 1e-12 on synthetic meshes including face ties
+and 8,192 samples of the 44-class adult atlas.
+
+**Workloads.** Disk and Adult use the Phase 2B inputs above. Cancellation has four
+cases, each using 4,096 random terms paired with their negatives, seed 20261215,
+scale 2¹², and length-three segments for geometry. The synthetic cases supply
+weights and owners directly.
+
+- **Samples** puts 8,192 samples in one segment. **Corners** puts one sample in
+  each of 8,192 segments sharing vertex zero, with distinct other vertices.
+  The three values at vertex zero are all zero and the other vertices carry ones.
+  This keeps op 9 active and isolates the two types of high fan-in.
+- **Scatter** and **Channels** repeat the Phase 2B fixtures. Scatter's constant
+  values make all barycentric gradients zero, exercising the shortcuts. Channels
+  reduces 8,192 channels of one sample.
+
+**Maximum absolute error / spread.** Compare op 10 using native op 9 gradients
+widened to double, retaining the supplied weights for π₀. Give op 11 fixed moments
+from the op 10 pilot cast to the public dtype, then widen for the op 11 reference.
+For the full backward pass, propagate the same field gradient through ops 8–11
+and compare both final outputs with an uninterrupted double pilot using widened
+values and upstream data, the original weights and the same setup. This includes
+the effects of native intermediate rounding. All references are unrounded at
+the comparison point.
+
+For each dtype, layout and thread count, check 20 calls separately from timing.
+Spread is the largest elementwise range within a configuration. Report maxima
+across both layouts and thread counts. All one-thread spreads were zero.
+
+| Workload | Dtype | Op 10 | Op 11 | Chain positions | Chain values |
+|---|---|---:|---:|---:|---:|
+| Disk | float32 | 2.49e-7 / 0 | 1.19e-7 / 0 | 1.40e-7 / 0 | 1.26e-6 / 0 |
+| Disk | float64 | 2.66e-15 / 0 | 4.44e-16 / 4.44e-16 | 4.44e-16 / 4.44e-16 | 2.13e-14 / 1.42e-14 |
+| Adult | float32 | 5.86e-8 / 0 | 2.80e-8 / 0 | 6.95e-8 / 0 | 4.00e-7 / 0 |
+| Adult | float64 | 6.94e-18 / 6.94e-18 | 1.11e-16 / 1.73e-18 | 1.25e-16 / 3.47e-18 | 7.11e-15 / 8.44e-15 |
+| Samples | float32 | 6.95e-10 / 7.42e-10 | 3.36e-18 / 0 | 1.50e-10 / 2.03e-10 | 1.12e-9 / 5.34e-10 |
+| Samples | float64 | 6.11e-10 / 7.32e-10 | 0 / 0 | 1.49e-10 / 2.55e-10 | 6.28e-10 / 4.58e-10 |
+| Corners | float32 | 4.52e-4 / 0 | 1.04e-4 / 2.26e-10 | 3.08e-4 / 2.11e-10 | 1.22e-4 / 2.62e-10 |
+| Corners | float64 | 0 / 0 | 4.28e-10 / 2.98e-10 | 3.30e-10 / 2.20e-10 | 5.53e-10 / 4.15e-10 |
+| Scatter | float32 | 0 / 0 | 0 / 0 | 0 / 0 | 9.60e-10 / 2.91e-10 |
+| Scatter | float64 | 0 / 0 | 0 / 0 | 0 / 0 | 6.42e-10 / 5.17e-10 |
+| Channels | float32 | 3.74e-18 / 0 | 1.87e-18 / 0 | 2.79e-12 / 0 | 1.22e-4 / 0 |
+| Channels | float64 | 0 / 0 | 0 / 0 | 2.77e-11 / 0 | 0 / 0 |
+
+**CPU timing.** Median / p95 in microseconds per Python call or complete backward
+pass. The chain runs 8, 9, 10 and 11 in order, writing both gradients and reusing
+disjoint outputs for every stage. Use the same Phase 2B timing method and machine
+above, working tree on `c82fae8` with GCC 13.3, Python 3.12.16 and NumPy 2.5.5.
+Five warm-ups precede 50 calls timed with `time.perf_counter_ns()` per configuration.
+Separate processes used `OMP_DYNAMIC=FALSE`, `OMP_NUM_THREADS=1` or `4`,
+`OMP_PROC_BIND=close`, `OMP_PLACES='{0},{1},{2},{3}'` and `OPENBLAS_NUM_THREADS=1`.
+Verified worker placement on CPU 0 or CPUs 0–3. Include validation, zeroing,
+scratch allocation and conversion. Exclude setup, rasterisation, forward and
+cost evaluation, layout conversion and oracle work. Axis applies to the upstream
+field. Ops 10 and 11 themselves always take trailing D components.
+
+| Workload | Dtype | Axis | Op 10, 1 thread | Op 10, 4 threads | Op 11, 1 thread | Op 11, 4 threads | Chain, 1 thread | Chain, 4 threads |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Disk | float32 | −1 | 123.6 / 131.9 | 110.1 / 138.9 | 6.5 / 7.1 | 28.1 / 30.4 | 267.6 / 274.4 | 245.6 / 355.6 |
+| Disk | float32 | 0 | 120.3 / 131.2 | 53.7 / 59.8 | 6.4 / 6.7 | 25.3 / 33.6 | 270.1 / 281.7 | 174.2 / 227.5 |
+| Disk | float64 | −1 | 120.4 / 131.4 | 55.5 / 66.0 | 6.4 / 6.6 | 14.9 / 27.7 | 263.0 / 267.9 | 170.6 / 207.3 |
+| Disk | float64 | 0 | 120.2 / 125.6 | 43.3 / 45.7 | 6.5 / 6.7 | 15.4 / 27.4 | 265.8 / 273.9 | 160.0 / 196.0 |
+| Adult | float32 | −1 | 4363.9 / 4804.8 | 3854.8 / 4666.4 | 4226.3 / 5473.0 | 1255.4 / 1855.2 | 22913.1 / 25281.8 | 13450.1 / 15465.5 |
+| Adult | float32 | 0 | 4371.2 / 4847.1 | 4122.6 / 4852.3 | 4156.4 / 4610.6 | 1328.4 / 1894.4 | 24060.4 / 26650.3 | 13109.8 / 15389.8 |
+| Adult | float64 | −1 | 2086.8 / 2417.4 | 2430.9 / 3150.7 | 5253.1 / 5965.2 | 1556.9 / 2418.6 | 21175.6 / 23707.9 | 10874.4 / 13134.1 |
+| Adult | float64 | 0 | 2399.8 / 2658.8 | 2298.6 / 2978.8 | 5364.6 / 5821.5 | 1494.4 / 2309.4 | 21982.0 / 24264.3 | 10776.4 / 11702.1 |
+| Samples | float32 | −1 | 88.7 / 96.1 | 837.6 / 933.0 | 2.3 / 2.5 | 17.1 / 19.5 | 370.3 / 394.9 | 2466.6 / 2517.0 |
+| Samples | float32 | 0 | 87.3 / 93.7 | 761.7 / 791.8 | 2.2 / 2.4 | 18.4 / 27.0 | 370.5 / 386.4 | 2922.6 / 3007.6 |
+| Samples | float64 | −1 | 90.0 / 95.3 | 898.9 / 953.9 | 2.4 / 2.6 | 12.9 / 14.2 | 362.8 / 373.9 | 2916.9 / 3050.2 |
+| Samples | float64 | 0 | 88.6 / 97.4 | 746.6 / 927.3 | 2.4 / 2.5 | 12.5 / 13.1 | 362.5 / 390.5 | 2714.3 / 2978.9 |
+| Corners | float32 | −1 | 90.7 / 92.9 | 48.9 / 53.2 | 90.5 / 94.2 | 514.3 / 549.6 | 477.0 / 482.6 | 1686.4 / 1725.1 |
+| Corners | float32 | 0 | 90.5 / 93.4 | 47.7 / 51.2 | 90.5 / 95.7 | 560.7 / 573.1 | 482.6 / 489.2 | 1968.3 / 2020.9 |
+| Corners | float64 | −1 | 87.3 / 92.3 | 42.7 / 64.7 | 88.4 / 92.0 | 516.5 / 574.0 | 465.7 / 482.7 | 2034.6 / 2078.9 |
+| Corners | float64 | 0 | 87.5 / 96.6 | 43.4 / 59.4 | 88.3 / 91.2 | 523.5 / 585.7 | 467.1 / 485.9 | 1844.5 / 1883.7 |
+| Scatter | float32 | −1 | 11.9 / 12.1 | 21.3 / 50.7 | 2.3 / 2.4 | 22.7 / 31.8 | 293.1 / 302.4 | 2212.6 / 2379.4 |
+| Scatter | float32 | 0 | 11.8 / 12.0 | 21.1 / 48.0 | 2.4 / 2.5 | 19.2 / 46.0 | 296.4 / 316.7 | 2214.2 / 2393.3 |
+| Scatter | float64 | −1 | 11.8 / 12.4 | 15.1 / 15.8 | 2.5 / 2.6 | 12.7 / 13.0 | 286.8 / 299.6 | 2014.8 / 2059.6 |
+| Scatter | float64 | 0 | 12.4 / 13.1 | 15.9 / 24.3 | 2.5 / 2.6 | 13.3 / 14.5 | 290.4 / 301.0 | 2008.0 / 2125.7 |
+| Channels | float32 | −1 | 2.4 / 2.6 | 23.7 / 41.5 | 2.2 / 2.4 | 22.2 / 45.6 | 96.2 / 101.0 | 163.9 / 240.5 |
+| Channels | float32 | 0 | 2.5 / 2.6 | 18.7 / 44.7 | 2.2 / 2.4 | 20.2 / 46.3 | 96.2 / 100.2 | 170.9 / 251.9 |
+| Channels | float64 | −1 | 2.6 / 2.8 | 13.2 / 14.6 | 2.3 / 2.6 | 12.9 / 14.0 | 93.2 / 96.4 | 142.1 / 186.7 |
+| Channels | float64 | 0 | 2.7 / 2.8 | 13.4 / 15.1 | 2.4 / 2.5 | 12.9 / 14.4 | 93.5 / 98.1 | 144.6 / 167.2 |
+
+Four threads reduced the median full backward time for Disk and Adult in both
+layouts and dtypes. On Samples and Corners, four threads took longer, especially
+in the scatter that updates a shared destination. Timings describe this run only.
+
+**Double scratch bytes.** For float32, calculate 8 S (D + 1) D bytes for op 10,
+8 N D for op 11 and 8 N C for op 8. The calls are sequential, so peak scratch
+is the largest individual buffer. Op 9, float64 and reductions with zero inputs
+need no heap scratch. Exclude caller storage, runtime and allocator overhead.
+The [installed C++ probes](build.md#phase-2c-geometry-checks) checked the allocation counts.
+
+| Workload | Op 10 | Op 11 | Op 8 | Chain peak |
+|---|---:|---:|---:|---:|
+| Disk | 6,144 | 1,296 | 1,296 | 6,144 |
+| Adult | 32,543,328 | 1,310,352 | 19,218,496 | 32,543,328 |
+| Samples | 16 | 16 | 48 | 48 |
+| Corners | 131,072 | 65,544 | 196,632 | 196,632 |
+| Scatter | 16 | 16 | 48 | 48 |
+| Channels | 16 | 16 | 131,072 | 131,072 |
+
 ## 5. Gradients and optimisation
 - `v ↦ L(snap(v))` is piecewise constant, with steps where a vertex coordinate crosses a lattice
   half-step. `examples/python/snapping_error.py` (b) shows the staircase of one pixel's value

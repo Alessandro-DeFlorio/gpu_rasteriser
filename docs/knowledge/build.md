@@ -84,6 +84,76 @@ Verified on the dev machine (2026-11-23):
 
 ## CPU interpolation checks
 
+### Phase 2C review
+
+The independent review on 2026-12-16 approved the CPU geometry gradients with
+no blocking findings. It repeated `scripts/check.sh -rs` (487 passed, two
+multi-GPU skips), both OpenMP runs (239 passed each), the six nvcc device
+compilations and the 24 public definitions across both installed archives.
+It also confirmed the protected files matched `94c4916`, the temporary probes
+were gone and the [adult atlas scratch sizes](snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
+matched the buffer shapes. The [implementation checks](#phase-2c-geometry-checks)
+include the separate serial build and Debug consumer probes.
+
+The review confirmed the inverse orientation and sign, validation before
+shortcuts or writes, and the OpenMP barrier between atomic updates and conversion
+to float32. It checked the seven setup fields, output reuse and allocation,
+nonfinite masking and the independent full-chain tests. The mixed signed and
+`std::size_t` offset expressions are safe on the tested 64-bit build because
+the public calls check byte sizes first. The reviewed implementation stands.
+
+The [R5 experiment](../research/briefs/R5-interpolation-efficiency.md#c-selective-and-shared-backward-passes)
+will compare the current inverse calculation with skipping all-zero simplices
+on sparse and dense inputs. The [Phase 2C handoff](../briefs/I2C-cpu-geometry-backward.md)
+and [R6 scout brief](../research/briefs/R6-external-differentiable-mesh-libs.md)
+accompany the roadmap so both references resolve in the same revision.
+
+### Phase 2C geometry checks
+
+Verified 2026-12-16 on `differentiable-interpolation` at `c82fae8` plus the Phase 2C
+working changes. The protected pilot and examples matched `94c4916` before and
+after the work. The baseline passed all 163 interpolation tests. The
+[76 new geometry tests](../../tests/test_interpolation_geometry_cpu.py) brought
+the total to 239 passes with `OMP_DYNAMIC=FALSE` and `OMP_NUM_THREADS=1` and `4`.
+The [isolated serial procedure](#phase-2a-baseline) below also passed all 239.
+The `python -S` process loaded the temporary module, which reported CUDA disabled
+and zero devices. `ldd` showed no OpenMP or CUDA dependency.
+
+The default CUDA-enabled build generated the committed stub. `scripts/check.sh -rs`
+passed stub comparison, lint, formatting, strict typing, both installed C++ examples,
+both K3 batch sizes, all Python examples and 487 Python tests. Two tests require
+a second GPU. CMake repeated the conda `libgomp.so.1` search-path warning for the
+benchmark. All 30 cases agreed with the CPU for both batch sizes.
+
+**Shared procedures and symbols.** The temporary kernel included
+`tetvox/interpolation.hpp` and instantiated all four procedures, including
+`tetvox::simplex_inverse` and `tetvox::corner_position_grad`, for float and double
+in 1D–3D. `"$CUDACXX" -arch=native -std=c++20` compiled all six with nvcc 13.5.
+Inspect the public definitions in each installed `libtetvox.a` with
+`nm -C --defined-only`. Each archive had six instantiations per new op,
+12 per archive and 24 definitions across the two packages.
+
+**Temporary Debug consumers.** Used separate CMake builds against
+`build/cpp/install` and `build/cpp-cpu-only/install` with assertions enabled.
+All six pairs passed both operations, shared procedures, output overwrite,
+empty outputs, invalid counts and connectivity, mismatched simplex counts,
+skipped owners with zero gradients, and skipped records poisoned with
+`INT64_MAX` normals and NaN scales and moments. Failed calls preserved sentinels.
+
+- For op 11 use N = floor(PTRDIFF_MAX / sizeof(double) / D) and an invalid vertex
+  on a skipped row. The index error confirms the size check passed without a huge
+  allocation. N + 1 fails the size check first even with S = 0 and float32 output.
+- For op 10 the INT32_MAX limit on S binds before the double byte limit on this
+  64-bit platform. At INT32_MAX an out-of-range owner stopped the call before
+  writes. One more simplex failed the count check even with zero samples.
+  The first sample count beyond either the owner or real-array byte limit also
+  failed before the owner scan.
+- Counted `operator new` requests matching 8 S (D + 1) D bytes for S = 3 and
+  8 N D bytes for N = 101. Each nonempty float32 reduction issued one such
+  request, float64 issued none, and zero samples or zero simplices respectively
+  gave zero requests and fully zeroed outputs. The probes were temporary.
+  See the [accuracy, timing and storage results](snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c).
+
 ### Phase 2B review
 
 The independent audit on 2026-12-16 approved the two VJPs with four optional

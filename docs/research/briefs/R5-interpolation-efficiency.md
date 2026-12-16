@@ -1,7 +1,7 @@
 # Brief R5 — Where can differentiable interpolation avoid work?
 
-Status (2026-12-16) — Proposed experiments. Section E includes preliminary Phase 2A
-review observations. Track results in `docs/research/R5-interpolation-efficiency.md` using the
+Status (2026-12-16) — Proposed experiments. Sections C and E include Phase 2C and
+Phase 2A review observations respectively. Track results in `docs/research/R5-interpolation-efficiency.md` using the
 [research template](../_template.md). Keep the [CPU baseline](../../decisions/0015-cpu-interpolation.md)
 until comparisons justify changes.
 
@@ -91,6 +91,13 @@ requires writing fresh results.
 
 - Compare computing both derivatives with requesting only vertex values (op 8) or only
   positions (ops 9–11). Measure the cost of checking for zero gradients at different sparsities.
+- The [Phase 2C implementation](../../../csrc/src/interpolation_cpu.cpp) forms the inverse
+  for every valid simplex before checking its corner rows. In the [Adult sample](../../knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c),
+  at most 8,192 of 338,993 tetrahedra own a sample, so at least 97.5% have zero moments.
+  Compare the baseline with deferring the inverse until the first nonzero corner.
+  Measure op 11 and the full backward pass on sparse samples and dense rasters,
+  including the cost of checking moments. Keep connectivity validation, skip invalid
+  records before reading moments, and treat a NaN component as active.
 - For two losses on the same field with fixed scalar coefficients, compare two backward
   passes with one using `u = λ₁ u₁ + λ₂ u₂`. Include the cost of combining field gradients.
   Check both vertex gradients against the weighted sum of separate results. Keep separate

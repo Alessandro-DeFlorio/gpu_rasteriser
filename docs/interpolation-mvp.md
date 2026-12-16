@@ -1,10 +1,11 @@
 # Differentiable interpolation as the MVP
 
-The [roadmap](ROADMAP.md#next) tracks delivery. Phases 2A and 2B provide native CPU
-interpolation and gradients for vertex values and stored weights. The
+The [roadmap](ROADMAP.md#in-progress) tracks delivery. Phases 2A–2C provide native CPU
+interpolation and gradients for vertex values, stored weights and vertex positions.
+See the [CPU example](../README.md#interpolate-on-cpu) for the full chain. The
 [NumPy pilot](../examples/python/differentiable_interpolation.py) remains the reference
-for the full forward and backward passes. [Phase 2C](briefs/I2-cpu-interpolation.md#implementation-sequence)
-will propagate weight gradients to vertex positions.
+for the full forward and backward passes. [Phase 2D](briefs/I2-cpu-interpolation.md#implementation-sequence)
+will migrate the runnable examples and extend the installed C++ consumer.
 The Torch examples below are **design sketches**.
 
 ## What should be easy?

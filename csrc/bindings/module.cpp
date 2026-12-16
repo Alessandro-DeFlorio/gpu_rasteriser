@@ -396,6 +396,9 @@ void with_samples(const Ids& ids, const Simplices& simplices, int64_t num_vertic
 template <class T>
 void bind_interpolation(nb::module_& m) {
   using Dev = nb::device::cpu;
+  using I64 = const int64_t;
+  using R = const T;
+  using U8 = const uint8_t;
   using Ids = Grid<const int32_t, Dev>;
   using Simplices = Array<const int32_t, 2, Dev>;
   using Input = Grid<const T, Dev>;
@@ -468,6 +471,56 @@ void bind_interpolation(nb::module_& m) {
       nb::arg("values").noconvert(), nb::arg("grad_field").noconvert(), nb::arg("channel_axis"),
       nb::arg("grad_bary").noconvert(), nb::arg("stream"),
       nb::call_guard<nb::gil_scoped_release>());
+
+  def_op(
+      m, "simplex_moments",
+      [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
+         BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
+         Status<U8, Dev> status, Ids simplex_id, Input bary, Input grad_bary,
+         Array<T, 3, Dev> moments, std::uintptr_t /*stream*/) {
+        with_dim(box_lo.shape(1), [&]<std::size_t D>() {
+          const auto setup =
+              make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
+          const int64_t samples = sample_count<D>(simplex_id);
+          require_sample_shape(simplex_id, bary, D, Layout::last,
+                               "bary must have shape (*simplex_id.shape, D)");
+          require_sample_shape(simplex_id, grad_bary, D, Layout::last,
+                               "grad_bary must have shape (*simplex_id.shape, D)");
+          require(moments.shape(0) == status.shape(0) && moments.shape(1) == D + 1 &&
+                      moments.shape(2) == D,
+                  "moments must have shape (num_simplices, D + 1, D)");
+          tetvox::cpu::simplex_moments(setup, simplex_id.data(), bary.data(), grad_bary.data(),
+                                       samples, moments.data());
+        });
+      },
+      std::tuple<>{},
+      std::make_tuple(nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
+                      nb::arg("grad_bary").noconvert(), nb::arg("moments").noconvert()));
+
+  def_op(
+      m, "vertex_grad",
+      [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
+         BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
+         Status<U8, Dev> status, Simplices simplices, Array<R, 3, Dev> moments,
+         int64_t num_vertices, Array<T, 2, Dev> grad_positions, std::uintptr_t /*stream*/) {
+        with_dim(box_lo.shape(1), [&]<std::size_t D>() {
+          const auto setup =
+              make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
+          require(simplices.shape(1) == D + 1, "simplices must have D + 1 columns");
+          require(moments.shape(0) == status.shape(0) && moments.shape(1) == D + 1 &&
+                      moments.shape(2) == D,
+                  "moments must have shape (num_simplices, D + 1, D)");
+          require(static_cast<int64_t>(grad_positions.shape(0)) == num_vertices &&
+                      grad_positions.shape(1) == D,
+                  "grad_positions must have shape (num_vertices, D)");
+          const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices,
+                                                         static_cast<int64_t>(simplices.shape(0))};
+          tetvox::cpu::vertex_grad(setup, connectivity, moments.data(), grad_positions.data());
+        });
+      },
+      std::tuple<>{},
+      std::make_tuple(nb::arg("simplices").noconvert(), nb::arg("moments").noconvert(),
+                      nb::arg("num_vertices"), nb::arg("grad_positions").noconvert()));
 }
 
 template <class Backend>

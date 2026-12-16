@@ -3,9 +3,9 @@
 The prototype provides a C++ package and an optional Python module, each with a CPU-only or
 CUDA build. It includes the atlas loader, shared per-element procedures and CPU and CUDA backends
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
-persistent simplex batches (ADR 0012, 0013). Native interpolation and its independent
-value and barycentric gradients (ops 7–9) run on CPU in both builds. A NumPy reference
-covers ops 7–11. Native ops 10–12, CUDA interpolation and the deformation prior are planned.
+persistent simplex batches (ADR 0012, 0013). Both builds provide native interpolation
+and gradients of values and positions (ops 7–11) on CPU. The NumPy pilot remains the
+independent reference. The fused op 12, CUDA interpolation and the deformation prior are planned.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
@@ -16,9 +16,9 @@ boundary between the library and user-defined parametrisations, and the
    framework-agnostic: raw device pointers, a caller-provided `cudaStream_t`, caller-allocated
    outputs. Public input validation happens here, once.
    - `csrc/include/tetvox/`: header-only `__host__ __device__` procedures (ADR 0009, 0010: `snap`,
-     `setup_simplex`, `plane_values`, `owns`, `barycentric`, `row_span`; later moment
-     accumulation) and the fused-path templates (`accumulate<Cost>`), usable from kernels, from the
-     CPU backend, and from users' own `.cu` files. Each procedure is written once for every D.
+     `setup_simplex`, `plane_values`, `owns`, `barycentric`, `row_span` and the interpolation
+     procedures below), usable from kernels, the CPU backend and users' own `.cu` files.
+     Each procedure is written once for every D.
      `types.hpp` holds the view structs (`MeshView<T, D>`, `ConnectivityView<D>`,
      `SimplexSetupView<T, D>`), `ChannelLayout`,
      `GridShape<D>`, `SimplexStatus`, the concepts `Real` and `SupportedDim`, `default_snap_bits`
@@ -38,16 +38,25 @@ boundary between the library and user-defined parametrisations, and the
      `interpolation_cpu.cpp`. It shares the connectivity pre-pass in `cpu_common.hpp` with
      CPU setup. Before writing, it checks counts, layout, array byte sizes against
      `PTRDIFF_MAX`, all connectivity indices and every owner, even for zero channels.
-     After validation it loops over samples with OpenMP. The vertex and field
+     After validation it loops over samples for ops 7–10 and simplices for op 11
+     with OpenMP when available. The vertex and field
      strides are independent. In `tetvox/interpolation.hpp`, `reconstruct_barycentrics`
      rebuilds the full weights from the stored ones and `interpolate_channel` computes
      a weighted sum in local vertex order. Both procedures are callable on host and device.
-     `interpolate_vjp_values` scatters weighted field gradients by relaxed atomic addition
-     into a zeroed double output or one checked double buffer for float32. With
-     zero samples it validates as usual and zeros the output directly.
+     `interpolate_vjp_values` scatters weighted field gradients to vertices.
      `interpolate_vjp_bary` takes no weights and computes D dot products per sample,
      widening vertex values before subtraction. Both operations skip unowned samples
      and entirely zero upstream vectors before gathering data.
+   - `simplex_moments` rejects owners naming skipped records even for zero gradients,
+     then sums weighted barycentric gradients by simplex and corner. Unowned samples
+     and entirely zero upstream vectors bypass weight reads. `vertex_grad` checks
+     matching simplex counts and all connectivity, then skips non-ok records before
+     reading geometry or moments. The shared host/device procedures `simplex_inverse`
+     and `corner_position_grad` construct the double inverse once per valid simplex
+     and apply `-m @ inverse` to each nonzero corner row. Ops 8, 10 and 11 share one
+     CPU scatter loop with relaxed atomic additions to double outputs or an output-sized
+     double buffer for float32. Zero inputs bypass scratch after validation and zero
+     the output directly. See the [measurements](knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c).
    - The two raster backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
      (kernels, `cudaStream_t`), use the same header and give bit-identical results on inputs
      supported by both. CUDA ownership has an extra precondition (below).
@@ -88,9 +97,10 @@ boundary between the library and user-defined parametrisations, and the
    that device current if it is not already, and afterwards restores the previous device only if
    it switched and that device has an active primary context, so that no context is created on a
    GPU the process never used. The state is read through the runtime's driver entry points;
-   `_core` does not link the driver library. Ops 7–9 have CPU overloads only. They infer D from
-   the width of `simplices`, check matching sample axes of rank 1 through D, then pass the
-   sample count to C++. A zero extent anywhere makes the count zero before any
+   `_core` does not link the driver library. Ops 7–11 have CPU overloads only. Ops 7–9 infer D from
+   the width of `simplices`. Ops 10–11 infer D from the seven setup arrays and op 11
+   checks the connectivity width. Ops 7–10 check matching sample axes of rank 1
+   through D and pass a flat sample count to C++. A zero extent makes the count zero before any
    multiplication. Sliced and gathered samples need no original grid coordinates.
 3. **Python package** (`src/tetvox/`). Thin: one wrapper per C++ op with the same name, taking
    arrays (not `SimplexMesh`), with `out=` and, without it, allocation for numpy arrays and torch
@@ -105,12 +115,13 @@ boundary between the library and user-defined parametrisations, and the
    tetvox never imports it. The package also provides the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
    (`samseg.py`, holding a `SimplexMesh` plus samseg model data). An optional torch autograd
-   wrapper is planned. The `interpolation.py` wrappers allocate the field like `values`
-   and both gradients like `grad_field`, or return the supplied `out`. Op 8 requires
-   `num_vertices` even with caller storage. Both field layouts are C-contiguous.
+   wrapper is planned. The `interpolation.py` wrappers allocate the field like `values`,
+   ops 8–9 like `grad_field`, op 10 like `grad_bary` and op 11 like `moments`, or
+   return the supplied `out`. Ops 8 and 11 require `num_vertices` even with caller
+   storage. Both field layouts are C-contiguous.
    Before allocating, the wrappers reject invalid channel axes and CUDA inputs
-   (including DLPack device metadata). The binding still enforces the CPU and layout
-   restrictions for direct calls and caller-provided outputs.
+   (including DLPack device metadata and all seven setup fields). The binding enforces
+   the CPU and layout restrictions for direct calls and caller-provided outputs.
 
 ## Data flow (ADR 0005, R2, ADR 0010)
 - Inputs are in **voxel index space**. Voxel centres are the integer points of
@@ -155,6 +166,8 @@ field and active mask, and returns a scalar and a field gradient. The same NumPy
 then produces both mesh gradients. These helpers live with the examples, outside the installed
 package. The [reference tests](../tests/test_interpolation.py) compare them with independent
 linear solves, finite differences and the [SAMSEG derivation](knowledge/samseg-math.md#differentiable-interpolation).
+The [native geometry tests](../tests/test_interpolation_geometry_cpu.py) run both
+unchanged costs through the CPU operations and repeat the independent checks.
 
 ## CUDA ownership and invalid trials
 

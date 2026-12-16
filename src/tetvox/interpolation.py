@@ -1,10 +1,11 @@
 """CPU interpolation and its independent gradients on a supplied raster (ADR 0015).
 
-Both gradients hold ownership fixed. An unowned sample or an entirely zero upstream
+The gradients hold ownership fixed. An unowned sample or an entirely zero upstream
 vector contributes zero even with nonfinite data. Otherwise every channel participates
 in ordinary floating-point arithmetic, including individually zero components.
 """
 
+import sys
 from typing import Any
 
 import numpy as np
@@ -12,7 +13,15 @@ import numpy.typing as npt
 
 from tetvox import _core
 from tetvox._typing import F
-from tetvox.raster import _empty, _reject_grad, _stream, _torch_cuda_of, _torch_of
+from tetvox.raster import (
+    SimplexSetup,
+    _arrays,
+    _empty,
+    _reject_grad,
+    _stream,
+    _torch_cuda_of,
+    _torch_of,
+)
 
 _DLPACK_CUDA = 2  # DLDeviceType.kDLCUDA. Pinned host memory has a distinct device type.
 
@@ -30,6 +39,10 @@ def _check_allocation(op: str, channel_axis: int, *inputs: npt.NDArray[Any]) -> 
     """Reject invalid layouts and CUDA inputs before allocating a potentially large output."""
     if channel_axis not in (-1, 0):
         raise ValueError("channel_axis must be -1 or 0")
+    _require_cpu(op, *inputs)
+
+
+def _require_cpu(op: str, *inputs: npt.NDArray[Any]) -> None:
     if any(_is_cuda(a) for a in inputs):
         raise TypeError(f"{op} requires CPU arrays")
 
@@ -192,4 +205,122 @@ def interpolate_vjp_bary(
     _core.interpolate_vjp_bary(
         simplex_id, simplices, values, grad_field, channel_axis, out, _stream(grad_field, stream)
     )
+    return out
+
+
+def _geometry_shape(setup: SimplexSetup[F]) -> tuple[int, int, int]:
+    """Check the setup metadata used to size a new geometry output."""
+    if len(setup.box_lo.shape) != 2 or len(setup.status.shape) != 1:
+        raise TypeError("setup.box_lo must be a matrix and setup.status a vector")
+    dim = setup.box_lo.shape[1]
+    if dim not in (1, 2, 3):
+        raise ValueError("the simplex dimension D must be 1, 2 or 3")
+    count = setup.status.shape[0]
+    if count > np.iinfo(np.int32).max:
+        raise ValueError("num_simplices must lie in [0, 2^31 - 1]")
+    shape = (count, dim + 1, dim)
+    expected = (shape, (count, dim + 1), (count, dim + 1), (count,), (count, dim), (count, dim))
+    arrays: tuple[npt.NDArray[Any], ...] = _arrays(setup)
+    for array, axes in zip(arrays[:-1], expected, strict=True):
+        if len(array.shape) != len(axes):
+            raise TypeError("invalid SimplexSetup array rank")
+        if array.shape != axes:
+            raise ValueError("the SimplexSetup arrays disagree on the number of simplices or D")
+    return shape
+
+
+def simplex_moments(
+    setup: SimplexSetup[F],
+    simplex_id: npt.NDArray[np.int32],
+    bary: npt.NDArray[F],
+    grad_bary: npt.NDArray[F],
+    *,
+    out: npt.NDArray[F] | None = None,
+    stream: int | None = None,
+) -> npt.NDArray[F]:
+    """Sum weighted barycentric gradients into (S, D + 1, D) corner moments.
+
+    Args:
+        setup: S simplex records from the same forward pass as the samples.
+        simplex_id: (*G,) int32 owners or -1, with G of rank 1 through D.
+        bary: (*G, D) stored weights, float32 or float64 like setup.
+        grad_bary: (*G, D) upstream gradients in the same dtype.
+        out: writable, disjoint (S, D + 1, D) output. All arrays must be C-contiguous.
+        stream: ignored on CPU.
+
+    Returns:
+        The overwritten out or a new array like grad_bary (NumPy or detached CPU torch).
+        Other CPU DLPack arrays can pass out. Empty and skipped simplex rows are zero.
+
+    Rejects owners naming skipped records even for zero gradients. Unowned samples and
+    entirely zero gradients contribute nothing. Reconstructs pi_0 in storage precision
+    and sums in double. Parallel summation can affect the last bits.
+    """
+    arrays = _arrays(setup)
+    _reject_grad("setup", *arrays)
+    _reject_grad("simplex_id", simplex_id)
+    _reject_grad("bary", bary)
+    _reject_grad("grad_bary", grad_bary)
+    if out is None:
+        _require_cpu("simplex_moments", *arrays, simplex_id, bary, grad_bary)
+        shape = _geometry_shape(setup)
+        dim = shape[-1]
+        if not 1 <= len(simplex_id.shape) <= dim:
+            raise ValueError("simplex_id must have rank 1 through D")
+        if bary.shape != (*simplex_id.shape, dim) or grad_bary.shape != bary.shape:
+            raise ValueError("bary and grad_bary must have shape (*simplex_id.shape, D)")
+        out = _empty(grad_bary, shape)
+    else:
+        _reject_grad("out", out)
+    _core.simplex_moments(*arrays, simplex_id, bary, grad_bary, out, _stream(grad_bary, stream))
+    return out
+
+
+def vertex_grad(
+    setup: SimplexSetup[F],
+    simplices: npt.NDArray[np.int32],
+    moments: npt.NDArray[F],
+    *,
+    num_vertices: int,
+    out: npt.NDArray[F] | None = None,
+    stream: int | None = None,
+) -> npt.NDArray[F]:
+    """Apply the snapped inverse transpose and scatter to vertex positions.
+
+    Args:
+        setup: S simplex records from the same forward pass as the moments.
+        simplices: (S, D + 1) int32 vertex indices, including valid indices for skipped rows.
+        moments: (S, D + 1, D) corner moments, float32 or float64 like setup.
+        num_vertices: N including unused vertices. Required even with out.
+        out: writable, disjoint (N, D) output. All arrays must be C-contiguous.
+        stream: ignored on CPU.
+
+    Returns:
+        The overwritten out or a new array like moments (NumPy or detached CPU torch).
+        Other CPU DLPack arrays can pass out. Unused vertex rows are zero.
+
+    Each active corner contributes -A^-T m. Skipped simplices and entirely zero corner
+    rows contribute nothing. Products and sums use double precision. Parallel summation
+    can affect the last bits.
+    """
+    arrays = _arrays(setup)
+    _reject_grad("setup", *arrays)
+    _reject_grad("simplices", simplices)
+    _reject_grad("moments", moments)
+    if out is None:
+        _require_cpu("vertex_grad", *arrays, simplices, moments)
+        shape = _geometry_shape(setup)
+        dim = shape[-1]
+        if num_vertices < 0:
+            raise ValueError("num_vertices is negative")
+        if num_vertices > sys.maxsize // np.dtype(np.float64).itemsize // dim:
+            raise ValueError("array size overflow")
+        if len(simplices.shape) != 2 or len(moments.shape) != 3:
+            raise TypeError("simplices must be a matrix and moments must have rank 3")
+        if simplices.shape != shape[:2] or moments.shape != shape:
+            raise ValueError("simplices and moments must agree with setup on num_simplices and D")
+        out = _empty(moments, (num_vertices, dim))
+    else:
+        _reject_grad("out", out)
+    _core.vertex_grad(*arrays, simplices, moments, num_vertices, out, _stream(moments, stream))
     return out
