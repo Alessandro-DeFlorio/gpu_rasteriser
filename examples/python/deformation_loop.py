@@ -122,7 +122,10 @@ def label_image(
 ) -> npt.NDArray[np.float64]:
     """RGB image (rows, cols, 3) of the most probable class on a slice of `ids` (rows, cols) and
     `pis` (rows, cols, 3), white where no tet owns the voxel."""
-    priors = _common.interpolate(start_atlas.mesh.values, simplices, ids, pis)
+    # The final axis-2 slice is strided, while the saved start slice is already contiguous.
+    priors = tetvox.interpolate(
+        np.ascontiguousarray(ids), np.ascontiguousarray(pis), simplices, start_atlas.mesh.values
+    )
     image = class_colours[priors.argmax(axis=-1)]
     image[ids < 0] = 1.0
     return image

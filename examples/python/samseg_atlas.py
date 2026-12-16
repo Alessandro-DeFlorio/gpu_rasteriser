@@ -71,7 +71,10 @@ fig, axes = plt.subplots(3, 3, figsize=(13, 13), layout="constrained")
 for column, (index, normal, (vertical, horizontal)) in enumerate(slices):
     ids = simplex_id[index]
     owned = ids >= 0
-    priors = _common.interpolate(mesh.values, mesh.simplices, ids, bary[index])  # (rows, cols, K)
+    # Slices across axis 1 or 2 are strided. The native ops require C-contiguous inputs.
+    priors = tetvox.interpolate(
+        np.ascontiguousarray(ids), np.ascontiguousarray(bary[index]), mesh.simplices, mesh.values
+    )  # (rows, cols, K)
     labels = class_colours[priors.argmax(axis=-1)]
     labels[~owned] = 1.0
     axes[0, column].imshow(_common.id_colours(ids))

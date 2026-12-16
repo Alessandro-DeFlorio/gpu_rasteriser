@@ -4,12 +4,12 @@ The prototype provides a C++ package and an optional Python module, each with a 
 CUDA build. It includes the atlas loader, shared per-element procedures and CPU and CUDA backends
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
 persistent simplex batches (ADR 0012, 0013). Both builds provide native interpolation
-and gradients of values and positions (ops 7–11) on CPU. The NumPy pilot remains the
-independent reference. The fused op 12, CUDA interpolation and the deformation prior are planned.
+and gradients of values and positions (ops 7–11) on CPU. The tests keep an independent
+NumPy reference. The fused op 12, CUDA interpolation and the deformation prior are planned.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
-[Phase 2 plan](briefs/I2-cpu-interpolation.md#implementation-sequence) for the next steps.
+[roadmap](ROADMAP.md#next) for the next steps.
 
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
@@ -79,12 +79,14 @@ boundary between the library and user-defined parametrisations, and the
    - `benchmarks/k3_launchers.cu` builds with `TETVOX_BUILD_BENCHMARKS=ON` (default OFF, requires
      CUDA and zlib). Its `check` mode compares both K3 batch sizes with CPU `rasterize` bit for
      bit. Its `time` mode measures the public CUDA ops on synthetic and local meshes.
-   - `examples/cpp/` consumes the installed package and checks Kuhn cubes in 1D, 2D and 3D.
-     CUDA builds compare all six ops against CPU results byte for byte. `scripts/check.sh` runs
-     the example in both builds and the benchmark check in the CUDA build.
+   - The [C++ example](../examples/cpp/main.cpp) consumes the installed package in both
+     builds. On 1D–3D Kuhn cubes it checks exactly-once ownership and CPU ops 7–11 using
+     a two-channel affine field (`float`, channels last). CUDA builds also compare all six
+     raster ops against CPU results byte for byte. `scripts/check.sh` runs the example in
+     both builds and the benchmark check in the CUDA build.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
-     cell scripts, run headless by `scripts/check.sh`; helpers in `_common.py`, not part of the
-     API.
+     cell scripts, run headless by `scripts/check.sh`. Mesh and display helpers live in
+     `_common.py` and the two example costs in `_costs.py`.
 2. **Bindings** (`csrc/bindings/module.cpp`), built only with `TETVOX_BUILD_PYTHON` (ON under
    scikit-build, OFF in a plain CMake build). Links cudart statically (ADR 0001). A
    nanobind module `tetvox._core` taking DLPack arrays (`nb::ndarray`), so numpy, torch, cupy and
@@ -160,14 +162,16 @@ positions, simplices ──► setup_simplices ──► SimplexSetup (per simpl
 
 ### Executable reference for ops 7–11
 
-The [pilot](../examples/python/differentiable_interpolation.py) runs the generic path on a
-small CPU mesh. It shares a single raster and field between two costs. Each cost consumes the
-field and active mask, and returns a scalar and a field gradient. The same NumPy backward pass
-then produces both mesh gradients. These helpers live with the examples, outside the installed
-package. The [reference tests](../tests/test_interpolation.py) compare them with independent
+The [disk example](../examples/python/differentiable_interpolation.py) runs the native CPU
+path. It shares one raster and field between two costs. Each cost consumes the field and
+active mask and returns a scalar and a field gradient. Op 8 produces the vertex value
+gradient independently of ops 9–11, which produce the position gradient. The atlas and
+deformation examples make strided slices of IDs and weights contiguous before calling op 7.
+
+The [NumPy reference](../tests/interpolation_reference.py) implements ops 7–11 independently
+of the native interpolation code. The [reference tests](../tests/test_interpolation.py) and
+[native geometry tests](../tests/test_interpolation_geometry_cpu.py) check both paths against
 linear solves, finite differences and the [SAMSEG derivation](knowledge/samseg-math.md#differentiable-interpolation).
-The [native geometry tests](../tests/test_interpolation_geometry_cpu.py) run both
-unchanged costs through the CPU operations and repeat the independent checks.
 
 ## CUDA ownership and invalid trials
 

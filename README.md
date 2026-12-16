@@ -8,9 +8,10 @@ vertex values.
 
 Native CPU and CUDA operations cover rasterisation. The CPU also supports interpolation
 and gradients for vertex values, stored weights and vertex positions in 1D, 2D and 3D. The
-[differentiable interpolation example](examples/python/differentiable_interpolation.py) uses a
-float64 NumPy reference to compute gradients of both positions and values for two different
-costs. See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
+[differentiable interpolation example](examples/python/differentiable_interpolation.py) uses
+the native CPU operations in float64 to interpolate one field and compute position and value
+gradients for both SAMSEG and half-squared error. See the
+[derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
 and [roadmap](docs/ROADMAP.md).
 
 ## Install

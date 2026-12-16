@@ -3,13 +3,14 @@
 **Status (2026-12-16).** Phases 2A, [2B](I2B-cpu-interpolation-backward.md) and
 [2C](I2C-cpu-geometry-backward.md) are complete and reviewed on
 `differentiable-interpolation`. All five CPU operations are available in C++ and
-Python. Phase 2D covers the runnable examples and installed C++ consumer.
+Python. [Phase 2D](I2D-cpu-integration.md) is complete. It covers the runnable
+examples, installed C++ consumer and [CPU optimisation pilot](../knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot).
 [ADR 0015](../decisions/0015-cpu-interpolation.md) records the agreed CPU contract for
 all five ops, including the provisional zero-gradient shortcut. The
 [roadmap](../ROADMAP.md#in-progress) tracks progress across phases.
 
-The independent [NumPy pilot](../../examples/python/differentiable_interpolation.py)
-in `94c4916` supplies the reference. Keep CUDA kernels, autograd, fused costs, curvature,
+The independent [NumPy reference](../../tests/interpolation_reference.py) comes from
+the pilot in `94c4916`. Keep CUDA kernels, autograd, fused costs, curvature,
 the deformation prior and the 1D setup overflow fix separate.
 
 **Why this order.** The product goal is differentiable interpolation in a user's own
@@ -28,7 +29,7 @@ for editable installation and CPU-only builds.
 
 | Start from | Reuse |
 |---|---|
-| [Forward reference](../../examples/python/_common.py) and [backward reference](../../examples/python/_interpolation.py) | Full weights, scatter rules, moments and independent position/value derivatives |
+| [Forward and backward reference](../../tests/interpolation_reference.py) | Full weights, scatter rules, moments and independent position/value derivatives |
 | [Costs](../../examples/python/_costs.py) and [tests](../../tests/test_interpolation.py) | Shared field interface, continuous solve, lattice-step checks and SAMSEG comparison |
 | [Public types](../../csrc/include/tetvox/types.hpp) and [CPU backend](../../csrc/src/cpu.cpp) | Dimension and scalar constraints, setup views, validation before writes, OpenMP and explicit instantiation |
 | [Bindings](../../csrc/bindings/module.cpp) and [Python wrappers](../../src/tetvox/raster.py) | Dimension dispatch, array checks, allocation, stream conventions and gradient guards |
@@ -105,9 +106,9 @@ tensors requiring grad in plain ops.
    reading their geometry. Never snap or determine ownership again. See the
    [gradient derivation](../knowledge/samseg-math.md#differentiable-interpolation) and
    [independent review](../knowledge/build.md#phase-2c-review).
-4. **2D. Integration.** Extend the installed C++
-   consumer and switch the runnable examples to the native chain. Retain the NumPy helpers
-   as independent test references. Update the architecture, usage notes and roadmap.
+4. **2D. Integration (complete).** The [installed C++ consumer](../../examples/cpp/main.cpp)
+   checks all five operations in both builds. The [Python examples](../../examples/python/README.md)
+   use the native CPU path and the NumPy helpers live with the tests.
 
 Use OpenMP over samples for ops 7–10 and simplices for op 11. For the first parallel scatter
 implementation use relaxed atomic additions to zeroed double accumulators, writing directly

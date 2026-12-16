@@ -5,6 +5,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import _common
+import interpolation_reference as ref
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -22,7 +23,7 @@ Inputs = tuple[Indices, Array, Indices, Array]
 
 def check_field(ids: Indices, bary: Array, simplices: Indices, values: Array, axis: int) -> None:
     """Keep weight reconstruction in the input dtype and widen the oracle's value arithmetic."""
-    expected = _common.interpolate(values.astype(np.float64), simplices, ids, bary)
+    expected = ref.interpolate(values.astype(np.float64), simplices, ids, bary)
     if axis == 0:
         expected = np.moveaxis(expected, -1, 0)
     field = tetvox.interpolate(ids, bary, simplices, values, channel_axis=axis)

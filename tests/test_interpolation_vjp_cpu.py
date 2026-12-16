@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import patch
 
 import _common
-import _interpolation as ref
+import interpolation_reference as ref
 import numpy as np
 import pytest
 from conftest import kuhn_grid
@@ -51,7 +51,7 @@ def check_vjps(
     owned = ids >= 0
     vertices = simplices[ids[owned]]
     counts = np.bincount(vertices.ravel(), minlength=n)[:, None]
-    weights = _common.full_bary(bary[owned])
+    weights = ref.full_bary(bary[owned])
     value_scale = np.zeros_like(expected_values)
     np.add.at(value_scale, vertices, np.abs(weights[:, :, None] * u[owned][:, None, :]))
     bary_scale = np.zeros_like(expected_bary)

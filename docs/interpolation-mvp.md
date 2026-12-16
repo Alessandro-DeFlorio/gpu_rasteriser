@@ -1,11 +1,12 @@
 # Differentiable interpolation as the MVP
 
-The [roadmap](ROADMAP.md#in-progress) tracks delivery. Phases 2A–2C provide native CPU
-interpolation and gradients for vertex values, stored weights and vertex positions.
-See the [CPU example](../README.md#interpolate-on-cpu) for the full chain. The
-[NumPy pilot](../examples/python/differentiable_interpolation.py) remains the reference
-for the full forward and backward passes. [Phase 2D](briefs/I2-cpu-interpolation.md#implementation-sequence)
-will migrate the runnable examples and extend the installed C++ consumer.
+The [roadmap](ROADMAP.md#next) tracks delivery. Phases 2A–2D are complete.
+The [Python examples](../examples/python/README.md) use native CPU interpolation,
+including the [full gradient chain](../README.md#interpolate-on-cpu) for vertex values,
+stored weights and positions. The [installed C++ consumer](../examples/cpp/main.cpp)
+checks ops 7–11 in both builds. The [independent NumPy reference](../tests/interpolation_reference.py)
+lives with the tests. See the [CPU optimisation pilot](knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot)
+for registration results and full-volume timings.
 The Torch examples below are **design sketches**.
 
 ## What should be easy?
@@ -40,7 +41,7 @@ field = tetvox.interpolate(ids, bary, simplices, values)  # CPU
 
 In the proposed Torch path, a user fitting values on a fixed mesh should rasterise
 **once**. Here `roi` is a boolean image mask, `target` has the field shape and the active
-set is nonempty. The example uses a mean loss. The reference pilot uses a sum.
+set is nonempty. The example uses a mean loss. The CPU disk example uses a sum.
 
 ```python
 import torch

@@ -8,7 +8,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import _common
-import _interpolation as ref
+import interpolation_reference as ref
 import numpy as np
 import pytest
 from _costs import FieldCost, SamsegDataTerm, SquaredError
@@ -39,7 +39,7 @@ def check_moments(setup: Setup, ids: Indices, bary: Array, grad: Array) -> None:
     owners = ids[owned]
     counts = np.bincount(owners, minlength=len(expected))[:, None, None]
     scale = np.zeros_like(expected)
-    terms = _common.full_bary(bary[owned])[:, :, None] * upstream[owned][:, None, :]
+    terms = ref.full_bary(bary[owned])[:, :, None] * upstream[owned][:, None, :]
     np.add.at(scale, owners, np.abs(terms))
     for out in (None, np.full(expected.shape, np.nan, grad.dtype)):
         result = tetvox.simplex_moments(setup, ids, bary, grad, out=out, stream=0)
@@ -480,7 +480,7 @@ def test_native_finite_differences(dim: int, cost_type: Callable[[ref.Real], Fie
         weights = np.linalg.solve(edges, (x - v[:, 0])[..., None])[..., 0]
         assert np.all(weights > 0) and np.all(weights.sum(axis=1) < 1)
         trial = np.zeros_like(field)
-        trial[mask] = np.einsum("vj,vjc->vc", _common.full_bary(weights), values[vertices])
+        trial[mask] = np.einsum("vj,vjc->vc", ref.full_bary(weights), values[vertices])
         return cost.value_and_grad(trial, mask)[0]
 
     assert loss == pytest.approx(continuous(snapped, mesh.values), abs=FORMULA_ATOL)
@@ -515,7 +515,7 @@ def check_native_samseg(
     dv, df = native_backward(mesh, setup, ids, bary, grad)
 
     vertices = mesh.simplices[ids[owned]]
-    pi = _common.full_bary(bary[owned])
+    pi = ref.full_bary(bary[owned])
     ell = np.einsum("vjc,vc->vj", mesh.values[vertices], likelihoods[owned])
     mixture = (pi * ell).sum(axis=1)
     np.testing.assert_allclose(

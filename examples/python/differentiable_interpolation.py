@@ -1,4 +1,4 @@
-"""Compare two objectives on a shared interpolated field and its float64 NumPy backward pass.
+"""Compare two objectives on a shared field using native float64 CPU interpolation and gradients.
 
 Run as cells or with `python examples/python/differentiable_interpolation.py`. The two classes
 are foreground and background. A displaced disk provides a synthetic observation for both costs.
@@ -6,7 +6,6 @@ are foreground and background. A displaced disk provides a synthetic observation
 
 # %%
 import _common
-import _interpolation
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
@@ -42,7 +41,7 @@ mesh = tetvox.SimplexMesh(positions, simplices, disk(positions, CENTRE))
 setup = tetvox.setup_simplices(positions, simplices)
 assert tetvox.count_skipped(setup) == (0, 0)
 simplex_id, bary = tetvox.rasterize(setup, SHAPE)
-field = _common.interpolate(mesh.values, simplices, simplex_id, bary)
+field = tetvox.interpolate(simplex_id, bary, simplices, mesh.values)
 active = simplex_id >= 0  # intersect with an image mask here if needed
 
 # %% The same two channels serve as fixed class likelihoods or as a regression target.
@@ -57,7 +56,14 @@ for name, cost in costs.items():
     loss, grad_field = cost.value_and_grad(field, active)
     if grad_field is None:
         raise ValueError(f"{name} rejected the synthetic field (cost {loss})")
-    grad_positions, grad_values = _interpolation.backward(mesh, setup, simplex_id, bary, grad_field)
+    # The value gradient uses the weights directly. For positions, differentiate with
+    # respect to the stored weights, then reduce by simplex and apply the snapped geometry.
+    grad_values = tetvox.interpolate_vjp_values(
+        simplex_id, bary, simplices, grad_field, num_vertices=len(positions)
+    )
+    grad_bary = tetvox.interpolate_vjp_bary(simplex_id, simplices, mesh.values, grad_field)
+    moments = tetvox.simplex_moments(setup, simplex_id, bary, grad_bary)
+    grad_positions = tetvox.vertex_grad(setup, simplices, moments, num_vertices=len(positions))
     gradients[name] = grad_positions
     print(
         f"{name}  loss {loss:.3f}  ||grad_positions|| {np.linalg.norm(grad_positions):.3f}"

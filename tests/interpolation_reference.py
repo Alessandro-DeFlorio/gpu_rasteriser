@@ -1,18 +1,57 @@
-"""Float64 NumPy reference for the backward pass of _common.interpolate (ADR 0009 ops 8-11).
+"""Independent NumPy reference for interpolation and its float64 backward pass (ADR 0009 ops 7-11).
 
 Use the setup and raster from the same forward pass. The derivatives hold ownership fixed and
 treat snapping as the identity at the snapped geometry (ADR 0006). A grid can also be a slice
-or a sample of the original raster. This module is for small examples and tests.
+or a sample of the original raster.
 """
 
-import _common
+from typing import TypeVar
+
 import numpy as np
 import numpy.typing as npt
 
 import tetvox
 
+F = TypeVar("F", np.float32, np.float64)
+B = TypeVar("B", np.float32, np.float64)
 Real = npt.NDArray[np.float64]
 Indices = npt.NDArray[np.int32]
+
+
+def full_bary(bary: npt.NDArray[F]) -> npt.NDArray[F]:
+    """Reconstruct pi_0 from the stored pi_1..pi_D, returning weights (..., D + 1)."""
+    return np.concatenate((1 - bary.sum(axis=-1, keepdims=True), bary), axis=-1)
+
+
+def interpolate(
+    values: npt.NDArray[F],
+    simplices: npt.NDArray[np.int32],
+    simplex_id: npt.NDArray[np.int32],
+    bary: npt.NDArray[B],
+) -> npt.NDArray[F]:
+    """Per-vertex values at each voxel centre: sum_j pi_j * values[vertex j of the owner].
+
+    Reconstruct pi_0 in the stored weight dtype. Passing float64 values with float32
+    weights widens the products and sums without changing that reconstruction.
+
+    Args:
+        values: (N, C) per-vertex values.
+        simplices: (T, D + 1) the mesh's simplices.
+        simplex_id: (*grid) owner of each voxel, -1 where unowned, as `tetvox.rasterize` returns.
+        bary: (*grid, D) pi_1..pi_D, as `tetvox.rasterize` returns (pi_0 = 1 - their sum).
+
+    Returns:
+        (*grid, C) in the dtype of `values`, 0 where unowned.
+    """
+    owned = simplex_id >= 0
+    vertices = simplices[simplex_id[owned]]  # (num_owned, D + 1)
+    pi = full_bary(bary[owned])
+    field = pi[:, :1] * values[vertices[:, 0]]
+    for j in range(1, vertices.shape[-1]):
+        field += pi[:, j, None] * values[vertices[:, j]]
+    out = np.zeros((*simplex_id.shape, values.shape[1]), dtype=values.dtype)
+    out[owned] = field
+    return out
 
 
 def interpolate_vjp_values(
@@ -21,7 +60,7 @@ def interpolate_vjp_values(
     """Apply W.T to grad_field (*grid, C), including zero rows for unused vertices in (N, C)."""
     owned = simplex_id >= 0
     vertices = simplices[simplex_id[owned]]
-    pi = _common.full_bary(bary[owned])
+    pi = full_bary(bary[owned])
     grad_values = np.zeros((num_vertices, grad_field.shape[-1]))
     np.add.at(grad_values, vertices, pi[:, :, None] * grad_field[owned][:, None, :])
     return grad_values
@@ -45,7 +84,7 @@ def simplex_moments(
 ) -> Real:
     """Sum pi_i * grad_bary over each simplex's samples into moments (T, D + 1, D)."""
     owned = simplex_id >= 0
-    pi = _common.full_bary(bary[owned])
+    pi = full_bary(bary[owned])
     moments = np.zeros(setup.normals.shape)
     np.add.at(moments, simplex_id[owned], pi[:, :, None] * grad_bary[owned][:, None, :])
     return moments

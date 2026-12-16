@@ -91,7 +91,7 @@ for j, ax in enumerate(axes):
 # geometry). Snapping moves a vertex by up to 2**-15 pixel at the default snap_bits = 14, so the
 # error is up to about |grad f| * 3e-5, largest around the vertices that snapping moved most: the
 # bumps in the error map. Pass snap_bits=24 to setup_simplices and it falls to DTYPE's rounding.
-interpolated = _common.interpolate(values, simplices, simplex_id, bary)[..., 0]
+interpolated = tetvox.interpolate(simplex_id, bary, simplices, values)[..., 0]
 exact = linear_field(np.stack([rows, cols], axis=-1).astype(np.float64))
 error = np.where(owned, np.abs(interpolated - exact), 0.0)
 print(f"max |interpolated - exact| over owned pixels: {error.max():.2e}")

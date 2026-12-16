@@ -91,20 +91,22 @@ vertices, `np.linalg.solve` on the edge matrix). **[verified]**
   `pi_0 = 1 - bary.sum(axis=-1)` was negative at 1,656 of 6,998,400 owned samples in float32
   (minimum −1.19e−7) and 1,374 in float64 (minimum −2.22e−16). Among these, 276 and 356
   samples respectively had at least one negative interpolated prior. **[verified 2026-12-15]**
-  Rasterise the half-open grid (180, 216, 180) on the CPU and run `_common.interpolate` on
+  Rasterise the half-open grid (180, 216, 180) on the CPU and run the
+  [NumPy reference](../../tests/interpolation_reference.py) function `interpolate` on
   the samples with negative π₀ using all 44 classes. The
   [SAMSEG pilot](samseg-math.md#swapping-costs) checks the active mixture before taking its log.
 - The interpolation `Σ π_i g_i` adds the rounding of `g` itself in T. The quickstart field reaches
-  about 10, so its float32 floor is 7.6e-7 (about one ulp at 8–16), reached from k ≈ 19.
+  about 10. The original NumPy sum reached a float32 floor of 7.6e-7 (about one ulp at 8–16)
+  from k ≈ 19. See the [native comparison](#phase-2d-integration-and-cpu-optimisation-pilot).
   **[verified]**
 - So float64 only buys accuracy when `‖∇g‖₁ 2^-(k+1)` is below float32's floor: k ≳ 18 for
-  unit-size gradients. At the default k = 14 both dtypes give the same error (1.44e-5 against
-  1.39e-5 on the quickstart mesh). **[verified]**
+  unit-size gradients. At the default k = 14 both dtypes give similar errors (1.44e-5 against
+  1.39e-5 on the quickstart mesh with the NumPy sum). **[verified]**
 
 ### Native CPU forward interpolation (Phase 2A)
 
 **[verified 2026-12-15]** On the adult atlas at k = 14, the native field matched the
-[NumPy helper](../../examples/python/_common.py) exactly when supplied with float64
+[NumPy helper](../../tests/interpolation_reference.py) exactly when supplied with float64
 values and the original stored weights, then cast to the input dtype. This comparison
 keeps π₀ reconstruction in the input dtype while widening products and additions per
 [ADR 0015](../decisions/0015-cpu-interpolation.md). Only the independent helper receives
@@ -130,8 +132,8 @@ pass the original mesh values to the helper instead of widening them.
 ### Native CPU interpolation gradients (Phase 2B)
 
 **[verified 2026-12-16]** The [VJP tests](../../tests/test_interpolation_vjp_cpu.py)
-compare each CPU call independently with the [NumPy pilot](../../examples/python/_interpolation.py)
-from `94c4916`. Move the upstream channel axis to the end and widen the upstream
+compare each CPU call independently with the [NumPy reference](../../tests/interpolation_reference.py)
+from the pilot in `94c4916`. Move the upstream channel axis to the end and widen the upstream
 vector to double for both references. Leave the stored weights in their input dtype
 for op 8 and widen vertex values before subtraction for op 9. The native calls use a
 single real dtype. Test the provisional zero-vector shortcut separately because the
@@ -330,9 +332,10 @@ The [installed C++ probes](build.md#phase-2c-geometry-checks) checked the alloca
 ## 5. Gradients and optimisation
 - `v ↦ L(snap(v))` is piecewise constant, with steps where a vertex coordinate crosses a lattice
   half-step. `examples/python/snapping_error.py` (b) shows the staircase of one pixel's value
-  while a vertex slides. Its true gradient is zero almost everywhere. The NumPy pilot returns
-  the straight-through gradient of the continuous interpolant at the snapped mesh, using the
-  chosen owner's slope at ties. **[verified]** (`tests/test_interpolation.py`, R1 §2.4)
+  while a vertex slides. Its true gradient is zero almost everywhere. The native CPU path
+  and NumPy reference return the straight-through gradient of the continuous interpolant at
+  the snapped mesh, using the chosen owner's slope at ties. **[verified]**
+  (`tests/test_interpolation.py`, `tests/test_interpolation_geometry_cpu.py`, R1 §2.4)
 - To first order, the cost at the snapped mesh differs from the cost at the unsnapped one by
   `Σ_i ∂L/∂v_i · (q_i/S − v_i)`, at most `Σ_i ‖∂L/∂v_i‖₁ · 2^-(k+1)`. That is the cost
   "noise" a line search sees. An Armijo test is reliable while the predicted decrease
@@ -344,6 +347,70 @@ The [installed C++ probes](build.md#phase-2c-geometry-checks) checked the alloca
   move by about `|δ| / h`, h being the smallest altitude: with the adult atlas's smallest
   altitude, 0.179 voxel (R1 §2.4), that is at most about 3e-5 / 0.179 ≈ 1.7e-4 relative at
   k = 14. **[inferred]**
+
+### Phase 2D integration and CPU optimisation pilot
+
+**[verified 2026-12-16]** The [disk example](../../examples/python/differentiable_interpolation.py)
+now runs CPU ops 7–11. Against `6dfd436` both float64 losses matched exactly and the largest
+gradient norm difference was 2.84e-14. In [snapping_error.py](../../examples/python/snapping_error.py)
+the maximum float32 error changed from 1.44e-5 to 1.41e-5 at k = 14 and from 7.63e-7 to
+5.72e-7 at k = 21–24. The CPU widens products and sums to double after reconstructing π₀
+in float32 ([ADR 0015](../decisions/0015-cpu-interpolation.md)). The float64 curve at k = 14–24
+was unchanged.
+
+**Disk registration.** Run `python scratch/phase2d_optim_pilot.py` (local only) in
+`tetvox-dev`. Use the example's float64 mesh and costs, seed 0, all 4,096 pixels, fixed
+values and zero gradient on boundary vertices. Take 100 steps at rate 0.1 with GD or
+NumPy Adam (β₁ = 0.9, β₂ = 0.999, ε = 1e-8). For each proposed update, halve it until
+`count_skipped` reports zero, then rasterise. Retries reuse the Adam direction.
+Compare data alone with adding (κ/2) Σ ‖uᵢ − uⱼ‖² over unique edges for displacements u.
+Both runs gave the same losses at the recorded steps to six decimal places. Times are from
+the second run and include retries and diagnostics. A stationary step left all snapped
+coordinates unchanged.
+
+| Cost | Method | κ | Data loss at steps 0 / 25 / 100 | Final total | Rejected trials | Stationary steps | Mean ms/step |
+|---|---|---:|---|---:|---:|---:|---:|
+| SquaredError | GD | 0 | 247.215 / 59.261 / 58.292 | 58.292 | 2,942 | 67 | 7.97 |
+| SquaredError | Adam | 0 | 247.215 / 111.759 / 77.251 | 77.251 | 2,348 | 54 | 6.32 |
+| SamsegDataTerm | GD | 0 | 1073.226 / 725.931 / 725.931 | 725.931 | 3,644 | 80 | 9.46 |
+| SamsegDataTerm | Adam | 0 | 1073.226 / 838.375 / 838.340 | 838.340 | 3,018 | 70 | 8.58 |
+| SquaredError | GD | 0.5 | 247.215 / 143.088 / 112.686 | 168.528 | 0 | 0 | 2.39 |
+| SquaredError | Adam | 0.5 | 247.215 / 140.589 / 110.793 | 168.486 | 0 | 0 | 2.41 |
+| SamsegDataTerm | GD | 0.5 | 1073.226 / 774.591 / 733.823 | 852.003 | 0 | 0 | 2.67 |
+| SamsegDataTerm | Adam | 0.5 | 1073.226 / 844.339 / 730.106 | 851.953 | 0 | 0 | 2.76 |
+
+Every rejected trial had one inverted triangle and zero outside the window. Data-only fits
+first backtracked at steps 12–35 and eventually needed up to 47 halvings. All fits changed
+owners while retaining coverage. The spring kept all trials valid here, but the regularised
+Adam squared-error objective rose on four steps. Phase 3 should distinguish validity, loss
+decrease and progress on the snapped lattice.
+
+**Adult atlas.** Full 181 × 217 × 181 grid, 6,998,400 owned samples, 44 channels last,
+float32, Core Ultra 5 235H, 14 CPUs, `OMP_NUM_THREADS` unset. Reuse disjoint `out=` buffers.
+Fit a uniform target (1/44) on owned samples with half-squared error, summing the scalar
+in float64. Use GD at 1e-5. Cache the raster for value fitting. For positions, freeze
+the boundary and check every setup before rasterising. No tetrahedra were skipped.
+Each run used one warm-up and ten timed updates with `perf_counter_ns`. Median / p95 in ms
+below, with uncontrolled clock speed. Whole steps were timed directly.
+
+| Operation | Fixed, run 1 | Fixed, run 2 | Moving, run 1 | Moving, run 2 |
+|---|---:|---:|---:|---:|
+| `setup_simplices` | — | — | 4.16 / 7.18 | 8.54 / 15.18 |
+| `count_skipped` | — | — | 0.30 / 0.62 | 0.47 / 0.60 |
+| `rasterize` | — | — | 21.66 / 34.90 | 24.52 / 44.57 |
+| `interpolate` | 76.07 / 83.81 | 76.51 / 85.02 | 56.99 / 67.96 | 52.59 / 87.47 |
+| SquaredError and gradient | 376.97 / 609.48 | 584.75 / 628.15 | 334.32 / 471.38 | 458.34 / 590.79 |
+| `interpolate_vjp_values` | 1302.53 / 1524.24 | 1475.82 / 1560.99 | — | — |
+| `interpolate_vjp_bary` | — | — | 54.84 / 107.73 | 98.54 / 123.58 |
+| `simplex_moments` | — | — | 45.15 / 98.20 | 90.81 / 104.74 |
+| `vertex_grad` | — | — | 6.13 / 10.05 | 8.70 / 20.83 |
+| GD update | 2.27 / 3.62 | 3.46 / 4.24 | 0.27 / 0.41 | 0.39 / 0.45 |
+| Whole step | 1764.53 / 2197.76 | 2160.44 / 2261.47 | 525.46 / 751.22 | 756.85 / 956.14 |
+
+Each dense field took 1.165 GiB. Caller buffers totalled 2.52 GiB fixed and 2.61 GiB
+moving. Process peak RSS reached 2.59 GiB after fixed fitting and 2.68 GiB after moving
+in both runs. The value scatter dominated fixed fitting and the NumPy cost dominated
+moving fitting. These timings include validation and native scratch allocation.
 
 ## 6. Choosing k
 - A larger k shrinks the error (halved per bit) but also the window of the exact test: a simplex

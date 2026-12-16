@@ -42,7 +42,7 @@ def interpolated(
     """The interpolated field (*shape) in float64 and the mask of owned pixels."""
     setup = tetvox.setup_simplices(positions, simplices, snap_bits=snap_bits)
     simplex_id, bary = tetvox.rasterize(setup, shape)
-    field = _common.interpolate(values, simplices, simplex_id, bary)[..., 0]
+    field = tetvox.interpolate(simplex_id, bary, simplices, values)[..., 0]
     return field.astype(np.float64), simplex_id >= 0
 
 

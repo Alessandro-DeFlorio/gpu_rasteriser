@@ -1,4 +1,4 @@
-"""Helpers shared by the examples: synthetic meshes, grid shapes, interpolation and colouring.
+"""Helpers shared by the examples: synthetic meshes, grid shapes and colouring.
 
 Not part of the tetvox API. The examples import this module as `_common`, which works both when an
 example runs as a script (its folder is on `sys.path`) and when it runs cell by cell in VS Code (the
@@ -68,42 +68,6 @@ def template_shape(*positions: npt.NDArray[F]) -> tuple[int, ...]:
     ((N, D) each). For a samseg atlas, whose corners are integers, this is its template grid."""
     top = np.max([p.max(axis=0) for p in positions], axis=0)
     return tuple(int(v) + 1 for v in np.floor(top))
-
-
-def full_bary(bary: npt.NDArray[F]) -> npt.NDArray[F]:
-    """Reconstruct pi_0 from the stored pi_1..pi_D, returning weights (..., D + 1)."""
-    return np.concatenate((1 - bary.sum(axis=-1, keepdims=True), bary), axis=-1)
-
-
-def interpolate(
-    values: npt.NDArray[F],
-    simplices: npt.NDArray[np.int32],
-    simplex_id: npt.NDArray[np.int32],
-    bary: npt.NDArray[F],
-) -> npt.NDArray[F]:
-    """Per-vertex values at each voxel centre: sum_j pi_j * values[vertex j of the owner].
-
-    Stands in for tetvox's `interpolate` (ADR 0009 op 7) until it is built. Works on any part of a
-    grid, e.g. one slice of `simplex_id` and `bary`.
-
-    Args:
-        values: (N, C) per-vertex values.
-        simplices: (T, D + 1) the mesh's simplices.
-        simplex_id: (*grid) owner of each voxel, -1 where unowned, as `tetvox.rasterize` returns.
-        bary: (*grid, D) pi_1..pi_D, as `tetvox.rasterize` returns (pi_0 = 1 - their sum).
-
-    Returns:
-        (*grid, C) in the dtype of `values`, 0 where unowned.
-    """
-    owned = simplex_id >= 0
-    vertices = simplices[simplex_id[owned]]  # (num_owned, D + 1)
-    pi = full_bary(bary[owned])
-    field = pi[:, :1] * values[vertices[:, 0]]
-    for j in range(1, vertices.shape[-1]):
-        field += pi[:, j, None] * values[vertices[:, j]]
-    out = np.zeros((*simplex_id.shape, values.shape[1]), dtype=values.dtype)
-    out[owned] = field
-    return out
 
 
 def id_colours(simplex_id: npt.NDArray[np.int32], seed: int = 0) -> npt.NDArray[np.float64]:

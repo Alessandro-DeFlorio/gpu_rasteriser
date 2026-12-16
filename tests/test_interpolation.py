@@ -3,8 +3,7 @@
 from collections.abc import Callable
 from pathlib import Path
 
-import _common
-import _interpolation as ref
+import interpolation_reference as ref
 import numpy as np
 import pytest
 from _costs import FieldCost, SamsegDataTerm, SquaredError
@@ -53,7 +52,7 @@ def test_gradients(dim: int, cost_type: Callable[[ref.Real], FieldCost]) -> None
     setup = tetvox.setup_simplices(mesh.positions, mesh.simplices)
     assert tetvox.count_skipped(setup) == (0, 0)
     ids, bary = tetvox.rasterize(setup, shape)
-    field = _common.interpolate(mesh.values, mesh.simplices, ids, bary)
+    field = ref.interpolate(mesh.values, mesh.simplices, ids, bary)
     assert not field[ids < 0].any()
     rng = np.random.default_rng(SEED)
     cost = cost_type(rng.uniform(0.25, 1.25, field.shape))
@@ -95,7 +94,7 @@ def test_gradients(dim: int, cost_type: Callable[[ref.Real], FieldCost]) -> None
         trial = tetvox.setup_simplices(positions, mesh.simplices)
         owners, weights = tetvox.rasterize(trial, shape)
         np.testing.assert_array_equal(owners, ids)
-        f = _common.interpolate(mesh.values, mesh.simplices, owners, weights)
+        f = ref.interpolate(mesh.values, mesh.simplices, owners, weights)
         return cost.value_and_grad(f, mask)[0]
 
     slope = (raster_loss(snapped + delta) - raster_loss(snapped - delta)) / (2 * h)
@@ -106,7 +105,7 @@ def check_samseg_formula(
     mesh: Mesh, setup: tetvox.SimplexSetup[np.float64], ids: ref.Indices, bary: ref.Real
 ) -> None:
     """Compare the field route (eq. 5) against vertex likelihoods (eq. 6 and §2.1)."""
-    field = _common.interpolate(mesh.values, mesh.simplices, ids, bary)
+    field = ref.interpolate(mesh.values, mesh.simplices, ids, bary)
     likelihoods = np.random.default_rng(SEED).uniform(0.25, 1.25, field.shape)
     owned = ids >= 0
     loss, grad_field = SamsegDataTerm(likelihoods).value_and_grad(field, owned)
@@ -114,7 +113,7 @@ def check_samseg_formula(
     grad_positions, _ = ref.backward(mesh, setup, ids, bary, grad_field)
 
     vertices = mesh.simplices[ids[owned]]
-    pi = _common.full_bary(bary[owned])
+    pi = ref.full_bary(bary[owned])
     ell = np.einsum("vjc,vc->vj", mesh.values[vertices], likelihoods[owned])
     mixture = (pi * ell).sum(axis=1)
     np.testing.assert_allclose(
@@ -160,7 +159,7 @@ def test_shared_face_uses_selected_slope() -> None:
     mesh = tetvox.SimplexMesh(2 * positions, simplices, values)
     setup = tetvox.setup_simplices(mesh.positions, simplices)
     ids, bary = tetvox.rasterize(setup, (3, 3))
-    field = _common.interpolate(values, simplices, ids, bary)
+    field = ref.interpolate(values, simplices, ids, bary)
     assert field[1, 1, 0] == 0
     upstream = np.zeros_like(field)
     upstream[1, 1] = 1

@@ -190,22 +190,28 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   [sparse geometry experiment](research/briefs/R5-interpolation-efficiency.md#c-selective-and-shared-backward-passes)
   remains open for R5.
 
+- 2026-12-16 [Phase 2D](briefs/I2D-cpu-integration.md) completes CPU integration on
+  `differentiable-interpolation`. Five [Python examples](../examples/python/README.md)
+  use native interpolation, with both disk costs exercising ops 7–11. The
+  [NumPy reference](../tests/interpolation_reference.py) lives with the tests. The
+  [installed C++ consumer](../examples/cpp/main.cpp) passed the 1D–3D analytic checks
+  in both builds. `scripts/check.sh -rs` passed the CUDA comparisons, headless examples
+  and 487 tests with two multi-GPU skips. The [CPU pilot](knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot)
+  compared GD and Adam on the disk and measured step times and memory for the full
+  44-channel adult atlas.
+
 ## In progress
-- [Phase 2D, integration](briefs/I2-cpu-interpolation.md#implementation-sequence)
-  on `differentiable-interpolation`. Switch the runnable examples to the native chain with both pilot
-  costs, retain the NumPy reference for tests and extend the installed C++ consumer.
-  Verify the integration against [ADR 0015](decisions/0015-cpu-interpolation.md)
-  and the [derivation](knowledge/samseg-math.md#differentiable-interpolation).
-  Update the usage notes for the [MVP](interpolation-mvp.md).
-  Optionally run an early CPU optimisation pilot in `scratch/` (`SquaredError`,
-  `SamsegDataTerm`, plus a short Python/Torch Ashburner §3 prior + `count_skipped` fold
-  rejection) to surface line-search and boundary-mask friction ahead of Phase 3.
+Phase 2 is ready for owner review before merging.
 
 ## Next
 - todo — Phase 3. Add optional Torch autograd on CPU. Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
   Adam, affine pullbacks and constrained transforms defined in Python. Evaluate the need
-  for a convenience sampling call before finalising the Torch interface.
+  for a convenience sampling call before finalising the Torch interface. Keep setup
+  diagnostics accessible before rasterisation and test fixed boundary masks. In the
+  disk pilot, halving invalid updates left 54–80 of 100 accepted steps unchanged on the
+  snapped lattice without regularisation. Test how callers detect stalled trials and
+  retry without advancing Adam state. The edge penalty prevented folds in this pilot.
 - todo — Phase 4. Add CUDA equivalents. Combine atomics per (warp, simplex) first, then measure
   per-block reduction (ADR 0010 D3). Include the zero-gradient early exit (R4).
   Repeat the optimisation checks on GPU. [`tetvox::interpolate_channel`](../csrc/include/tetvox/interpolation.hpp)
@@ -267,9 +273,7 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   API:
   1. Every user computes the grid shape covering a mesh by hand (`_common.template_shape`:
      `floor(max) + 1` per axis).
-  2. `rasterize` returns π₁..π_D only; users rebuild π₀ = 1 − Σ for display or interpolation.
-  3. Native ops 7–11 are available on CPU. Migrate examples in Phase 2D.
-  (Item 4, the snapping error in the user documentation, is done: 2026-12-14.)
+  2. `rasterize` returns π₁..π_D only. Users still rebuild π₀ = 1 − Σ for display.
 - Deferred to the prototype (owner, 2026-11-24). Each is built provisionally as noted and must be
   confirmed or changed:
   1. `TETVOX_ENABLE_CUDA=ON` without a CUDA compiler: provisionally CMake's own configure error

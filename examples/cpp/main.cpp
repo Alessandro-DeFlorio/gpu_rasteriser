@@ -1,8 +1,9 @@
 // Minimal consumer of the installed tetvox C++ package (ADR 0004): reports the build, then
-// rasterises a Kuhn cube in 1D, 2D and 3D. Check exactly-once ownership on the CPU and compare
-// all six CUDA ops with the CPU in a CUDA build.
+// rasterises a Kuhn cube in 1D, 2D and 3D. Check ownership, interpolation and gradients on
+// the CPU and compare all six CUDA raster operations with the CPU in a CUDA build.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -91,6 +92,126 @@ std::vector<int32_t> kuhn_simplices() {
   return simplices;
 }
 
+// An affine field with dyadic coefficients is exact at the integer corners and voxel centres.
+// Only the interpolated weights and reductions incur float rounding over side^D owned voxels.
+template <std::size_t D>
+bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
+                         const tetvox::ConnectivityView<D>& connectivity,
+                         const std::vector<float>& positions,
+                         const std::vector<int32_t>& simplex_id, const std::vector<float>& bary) {
+  constexpr float kTol = 1e-5f;
+  constexpr int64_t channels = 2;
+  constexpr auto layout = tetvox::ChannelLayout::last;
+  constexpr float slope[channels][3] = {{0.25f, -0.5f, 0.125f}, {-0.125f, 0.25f, 0.5f}};
+  constexpr float bias[channels] = {1.0f, -0.25f};
+  constexpr float upstream[channels] = {1.0f, -0.5f};
+  constexpr float sentinel = 100.0f;  // Unowned samples must contribute nothing.
+  const auto affine = [&](const float* p, int64_t c) {
+    float value = bias[c];
+    for (std::size_t d = 0; d < D; ++d) {
+      value += slope[c][d] * p[d];
+    }
+    return value;
+  };
+  const auto voxels = static_cast<int64_t>(simplex_id.size());
+  const auto num_vertices = connectivity.num_vertices;
+  std::vector<float> values(num_vertices * channels), field(voxels * channels, sentinel);
+  for (int64_t v = 0; v < num_vertices; ++v) {
+    for (int64_t c = 0; c < channels; ++c) {
+      values[v * channels + c] = affine(positions.data() + v * D, c);
+    }
+  }
+  tetvox::cpu::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(), voxels,
+                           channels, layout, field.data());
+
+  std::vector<float> grad_field(field.size(), sentinel), grad_values(values.size());
+  std::vector<float> grad_bary(bary.size(), sentinel), moments(setup.num_simplices * (D + 1) * D),
+      grad_positions(positions.size());
+  for (int64_t i = 0; i < voxels; ++i) {
+    if (simplex_id[i] >= 0) {
+      std::copy_n(upstream, channels, grad_field.data() + i * channels);
+    }
+  }
+  tetvox::cpu::interpolate_vjp_values(simplex_id.data(), bary.data(), connectivity,
+                                      grad_field.data(), voxels, channels, layout,
+                                      grad_values.data());
+  tetvox::cpu::interpolate_vjp_bary(simplex_id.data(), connectivity, values.data(),
+                                    grad_field.data(), voxels, channels, layout, grad_bary.data());
+  tetvox::cpu::simplex_moments(setup, simplex_id.data(), bary.data(), grad_bary.data(), voxels,
+                               moments.data());
+  tetvox::cpu::vertex_grad(setup, connectivity, moments.data(), grad_positions.data());
+
+  bool forward_ok = true, bary_ok = true;
+  std::array<double, channels> field_sum{}, vertex_sum{};
+  double field_dot = 0, vertex_dot = 0;
+  for (int64_t i = 0; i < voxels; ++i) {
+    const auto owner = simplex_id[i];
+    if (owner < 0) {
+      for (int64_t c = 0; c < channels; ++c) {
+        forward_ok &= field[i * channels + c] == 0.0f;
+      }
+      for (std::size_t m = 0; m < D; ++m) {
+        bary_ok &= grad_bary[i * D + m] == 0.0f;
+      }
+      continue;
+    }
+    std::array<float, D> x{};
+    int64_t rest = i;
+    for (std::size_t d = D; d > 0; --d) {
+      x[d - 1] = static_cast<float>(rest % (side + 1));
+      rest /= side + 1;
+    }
+    const auto* vertices = connectivity.simplices + owner * (D + 1);
+    std::array<float, D> expected_bary{};
+    for (int64_t c = 0; c < channels; ++c) {
+      const auto j = i * channels + c;
+      forward_ok &= std::abs(field[j] - affine(x.data(), c)) <= kTol;
+      field_sum[c] += grad_field[j];
+      field_dot += static_cast<double>(grad_field[j]) * field[j];
+      for (std::size_t m = 0; m < D; ++m) {
+        const float delta =
+            values[vertices[m + 1] * channels + c] - values[vertices[0] * channels + c];
+        expected_bary[m] += delta * grad_field[j];
+      }
+    }
+    for (std::size_t m = 0; m < D; ++m) {
+      bary_ok &= std::abs(grad_bary[i * D + m] - expected_bary[m]) <= kTol;
+    }
+  }
+
+  // Partition of unity per channel and the adjoint identity for the whole field.
+  for (int64_t v = 0; v < num_vertices; ++v) {
+    for (int64_t c = 0; c < channels; ++c) {
+      const auto j = v * channels + c;
+      vertex_sum[c] += grad_values[j];
+      vertex_dot += static_cast<double>(grad_values[j]) * values[j];
+    }
+  }
+  bool values_ok = std::abs(vertex_dot - field_dot) <= kTol;
+  for (int64_t c = 0; c < channels; ++c) {
+    values_ok &= std::abs(vertex_sum[c] - field_sum[c]) <= kTol;
+  }
+
+  // Translating every vertex by t changes each owned value by -slope[c] . t.
+  const auto finite = [](float x) { return std::isfinite(x); };
+  bool geometry_ok = std::all_of(moments.begin(), moments.end(), finite) &&
+                     std::all_of(grad_positions.begin(), grad_positions.end(), finite);
+  for (std::size_t d = 0; d < D; ++d) {
+    double actual = 0, expected = 0;
+    for (int64_t v = 0; v < num_vertices; ++v) {
+      actual += grad_positions[v * D + d];
+    }
+    for (int64_t c = 0; c < channels; ++c) {
+      expected -= field_sum[c] * slope[c][d];
+    }
+    geometry_ok &= std::abs(actual - expected) <= kTol;
+  }
+  std::printf("tetvox: %zuD CPU interpolation %s, gradients: values %s, bary %s, positions %s\n", D,
+              forward_ok ? "ok" : "FAIL", values_ok ? "ok" : "FAIL", bary_ok ? "ok" : "FAIL",
+              geometry_ok ? "ok" : "FAIL");
+  return forward_ok && values_ok && bary_ok && geometry_ok;
+}
+
 template <std::size_t D>
 bool rasterize_kuhn_cube() {
   const int64_t num_vertices = int64_t{1} << D;
@@ -175,7 +296,9 @@ bool rasterize_kuhn_cube() {
   std::printf("tetvox: %zuD Kuhn cube, %lld inverted, %lld outside window, %lld voxel errors\n", D,
               static_cast<long long>(skipped.inverted),
               static_cast<long long>(skipped.outside_window), static_cast<long long>(errors));
-  return skipped.inverted == 0 && skipped.outside_window == 0 && errors == 0;
+  const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices, num};
+  return skipped.inverted == 0 && skipped.outside_window == 0 && errors == 0 &&
+         check_interpolation(setup, connectivity, positions, simplex_id, bary);
 }
 
 }  // namespace

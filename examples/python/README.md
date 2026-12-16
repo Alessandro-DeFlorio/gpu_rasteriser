@@ -34,15 +34,20 @@ the same mesh. The blue disk is the interpolated foreground prior. The dashed li
 observation. Each arrow points along the negative position gradient before applying any
 deformation prior or boundary conditions. The script also prints the vertex value gradient norm.
 
-The pilot uses the native CPU rasteriser and private NumPy helpers in this directory.
-[`_common.py`](_common.py) supplies the forward interpolation along with the mesh and display
-helpers. [`_interpolation.py`](_interpolation.py) implements the float64 backward pass.
+The example runs all five native CPU operations in float64. Both costs share the raster and
+the field from `tetvox.interpolate`. For each cost, `tetvox.interpolate_vjp_values` gives the
+vertex value gradient. The position gradient comes from `tetvox.interpolate_vjp_bary`,
+`tetvox.simplex_moments` and `tetvox.vertex_grad`, using that same raster and setup.
+The [independent NumPy reference](../../tests/interpolation_reference.py) lives with the tests.
+
 To try a different cost, add an object implementing `value_and_grad(field, mask)` to the example's
 `costs` dictionary. [`_costs.py`](_costs.py) gives two examples. See the
 [derivation and mask convention](../../docs/knowledge/samseg-math.md#differentiable-interpolation).
 
 ## Conventions
 
+- Native interpolation expects C-contiguous arrays. The atlas and deformation examples use
+  `np.ascontiguousarray` on sliced owners and weights, copying only strided slices.
 - Generated figures are not committed; commit one only for a specific need (e.g. the main README).
 - Throwaway experiments go in `scratch/` at the repository root, which is gitignored. Move an
   experiment here once it is worth keeping.
