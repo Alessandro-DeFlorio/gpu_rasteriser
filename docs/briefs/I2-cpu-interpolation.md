@@ -7,15 +7,17 @@ Python. [Phase 2D](I2D-cpu-integration.md) is complete. It covers the runnable
 examples, installed C++ consumer and [CPU optimisation pilot](../knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot).
 [ADR 0015](../decisions/0015-cpu-interpolation.md) records the agreed CPU contract for
 all five ops, including the provisional zero-gradient shortcut. The
-[roadmap](../ROADMAP.md#in-progress) tracks progress across phases.
+[roadmap](../ROADMAP.md#next) gives the current order, superseding phase numbers in
+the earlier handoffs.
 
 The independent [NumPy reference](../../tests/interpolation_reference.py) comes from
 the pilot in `94c4916`. Keep CUDA kernels, autograd, fused costs, curvature,
 the deformation prior and the 1D setup overflow fix separate.
 
-**Why this order.** The product goal is differentiable interpolation in a user's own
-optimisation loop. Phase 3 will exercise Torch autograd on CPU, including non-leaf vertex
-positions from a Python parametrisation. Phase 4 ports the native operations to CUDA.
+**Why this order.** The CPU pilot exercised both optimisation paths with explicit gradients.
+Phase 3 will port ops 7–11 to CUDA and measure full steps against this baseline.
+Phase 4 will use those results to design optional Torch autograd for CPU and CUDA,
+including non-leaf vertex positions from a Python parametrisation.
 Phase 5 checks performance hypotheses from [R5](../research/briefs/R5-interpolation-efficiency.md).
 Phase 6 covers specialised and fused cost evaluation. Keep Phase 2 independent of Torch
 autograd and of any particular objective.
@@ -61,7 +63,7 @@ vertex count and `C` the channel count, the Python calls agreed in ADR 0015 are
 
 All five accept `out=None` and `stream=None`. Use the existing allocation and no-copy rules
 for NumPy, detached CPU torch tensors and other CPU DLPack arrays. CPU ignores the stream.
-Reject CUDA arrays for these five ops until Phase 4. Preserve the existing rejection of
+Reject CUDA arrays for each op until its Phase 3 implementation ships. Preserve the rejection of
 tensors requiring grad in plain ops.
 
 ### Decisions and rationale

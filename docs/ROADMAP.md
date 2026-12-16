@@ -201,10 +201,28 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   44-channel adult atlas.
 
 ## In progress
-Phase 2 is ready for owner review before merging.
+Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`.
+On 2026-12-16 the owner moved CUDA interpolation ahead of Torch autograd. The CPU
+pilot already exercised explicit gradients with GD and Adam. Measuring the same paths
+on CUDA will inform what the Torch wrapper needs to save and reuse.
 
 ## Next
-- todo — Phase 3. Add optional Torch autograd on CPU. Exercise the
+- todo — Phase 3. Add native CUDA interpolation and gradients in C++ and Python.
+  Start with [R6](research/briefs/R6-external-differentiable-mesh-libs.md) to compare
+  kernel designs, reduction accuracy and memory costs. Keep the CPU double accumulation
+  baseline ([ADR 0015](decisions/0015-cpu-interpolation.md)) and check each CUDA op
+  against CPU and the independent NumPy reference.
+  - **3A.** Forward interpolation (op 7). Support both channel layouts. Assess whether
+    [`interpolate_channel`](../csrc/include/tetvox/interpolation.hpp) needs a selectable
+    accumulator type for CUDA.
+  - **3B.** Independent gradients for vertex values and stored weights (ops 8–9).
+  - **3C.** Simplex moments and vertex position gradients (ops 10–11). For scatters,
+    combine per warp and simplex first, then measure block reductions (ADR 0010 D3).
+    Check the zero-gradient shortcut on sparse and dense inputs.
+  - **3D.** Integrate and verify the full chain. Repeat the disk and adult atlas pilots
+    using detached GPU arrays and explicit gradients. Compare fixed and moving meshes,
+    per-op and full-step timings, numerical errors and peak memory.
+- todo — Phase 4. Add optional Torch autograd over CPU and CUDA. Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
   Adam, affine pullbacks and constrained transforms defined in Python. Evaluate the need
   for a convenience sampling call before finalising the Torch interface. Keep setup
@@ -212,12 +230,6 @@ Phase 2 is ready for owner review before merging.
   disk pilot, halving invalid updates left 54–80 of 100 accepted steps unchanged on the
   snapped lattice without regularisation. Test how callers detect stalled trials and
   retry without advancing Adam state. The edge penalty prevented folds in this pilot.
-- todo — Phase 4. Add CUDA equivalents. Combine atomics per (warp, simplex) first, then measure
-  per-block reduction (ADR 0010 D3). Include the zero-gradient early exit (R4).
-  Repeat the optimisation checks on GPU. [`tetvox::interpolate_channel`](../csrc/include/tetvox/interpolation.hpp)
-  currently accumulates in `double`. When choosing CUDA precision, consider a defaulted
-  accumulator template parameter (`Real Acc = double`) if FP32 accumulation is preferable
-  on consumer GPUs. Keep the CPU baseline in double precision (ADR 0015).
 - todo — Phase 5. Profile complete evaluations on CPU and CUDA using R5 below. Include
   explicit reuse, masks, derivative selection and both vertex and field layout choices.
 - todo — Phase 6. Evaluate specialised costs producing reduced gradients directly and
@@ -240,10 +252,10 @@ Phase 2 is ready for owner review before merging.
   Review the `plane_at_origin` subtraction as part of the fix.
 
 ## Experiments (benchmarks that settle open choices)
-- [R6 — External differentiable rasteriser and FEM practices](research/briefs/R6-external-differentiable-mesh-libs.md).
-  Preliminary scout (2026-12-16) recorded across `gsplat`, `NVIDIA/warp`, `kaolin` and PyTorch
-  ATen; full researcher pass open ahead of Phase 3 (Torch autograd), Phase 4 (CUDA backward) and
-  gradient test additions.
+- [R6 — CUDA interpolation and gradient reductions](research/briefs/R6-external-differentiable-mesh-libs.md).
+  The preliminary scout covers `gsplat`, `NVIDIA/warp`, `kaolin` and PyTorch ATen.
+  The full investigation is pending. Limit Torch research to constraints on Phase 3,
+  including device streams, storage lifetime and selective gradients.
 - [R5 — Interpolation efficiency](research/briefs/R5-interpolation-efficiency.md). Compare
   mask placement, reuse and validation, selective and combined gradients, and generic,
   reduced and fused cost evaluation. Possible speedups remain open pending measurements.

@@ -382,8 +382,8 @@ coordinates unchanged.
 Every rejected trial had one inverted triangle and zero outside the window. Data-only fits
 first backtracked at steps 12–35 and eventually needed up to 47 halvings. All fits changed
 owners while retaining coverage. The spring kept all trials valid here, but the regularised
-Adam squared-error objective rose on four steps. Phase 3 should distinguish validity, loss
-decrease and progress on the snapped lattice.
+Adam squared-error objective rose on four steps. Track validity, loss decrease and progress
+on the snapped lattice separately in the Phase 3D GPU pilot and the Phase 4 Torch tests.
 
 **Adult atlas.** Full 181 × 217 × 181 grid, 6,998,400 owned samples, 44 channels last,
 float32, Core Ultra 5 235H, 14 CPUs, `OMP_NUM_THREADS` unset. Reuse disjoint `out=` buffers.

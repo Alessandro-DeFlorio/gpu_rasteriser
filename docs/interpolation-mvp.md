@@ -7,7 +7,11 @@ stored weights and positions. The [installed C++ consumer](../examples/cpp/main.
 checks ops 7–11 in both builds. The [independent NumPy reference](../tests/interpolation_reference.py)
 lives with the tests. See the [CPU optimisation pilot](knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot)
 for registration results and full-volume timings.
-The Torch examples below are **design sketches**.
+
+Phase 3 brings the explicit operations to CUDA. Test fixed and moving meshes with
+detached device arrays and explicit gradients, keeping the cost and updates on the GPU.
+Measure the memory needed for each path before deciding what the optional Phase 4
+Torch wrapper should save for backward. The Torch examples below are **design sketches**.
 
 ## What should be easy?
 
@@ -45,7 +49,7 @@ set is nonempty. The example uses a mean loss. The CPU disk example uses a sum.
 
 ```python
 import torch
-import tetvox.torch as tv  # proposed Phase 3 interface
+import tetvox.torch as tv  # proposed Phase 4 interface
 
 ids, bary = tv.rasterize(fixed_positions, simplices, shape)
 active = roi & (ids >= 0)
@@ -137,7 +141,9 @@ any need to reach into private APIs. Compare vertex storage `(N,C)` versus `(C,N
 independently of voxel channel order. See [R5](research/briefs/R5-interpolation-efficiency.md)
 for the measurement plan.
 
-The MVP succeeds when both direct and constrained fits work with the same interpolation
-API and ordinary optimiser code, with independently verified gradients. Use the CPU
-experiments to discover API friction before porting ops 7–11 to CUDA. Recheck correctness
-and performance on CUDA before choosing optimisations.
+In Phase 3D, repeat the CPU pilot on CUDA and compare the requested gradients, loss
+trajectories, per-op timings and peak memory. Separate rasterisation, interpolation,
+the caller's cost, backward and the optimiser update. In Phase 4, run all six experiments
+through Torch on CPU and CUDA. The MVP succeeds when both direct and constrained fits
+work with the same interpolation API and ordinary optimiser code, with independently
+verified gradients.

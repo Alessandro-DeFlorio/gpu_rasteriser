@@ -5,7 +5,9 @@ CUDA build. It includes the atlas loader, shared per-element procedures and CPU 
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
 persistent simplex batches (ADR 0012, 0013). Both builds provide native interpolation
 and gradients of values and positions (ops 7–11) on CPU. The tests keep an independent
-NumPy reference. The fused op 12, CUDA interpolation and the deformation prior are planned.
+NumPy reference. Phase 3 will add CUDA implementations of ops 7–11 behind the existing
+explicit interface. Phase 4 will add optional Torch autograd over both backends. The fused
+op 12 and the deformation prior remain separate work.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
@@ -116,8 +118,8 @@ boundary between the library and user-defined parametrisations, and the
    that requires grad raises `TypeError` (the ops record no graph). torch stays optional and
    tetvox never imports it. The package also provides the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
-   (`samseg.py`, holding a `SimplexMesh` plus samseg model data). An optional torch autograd
-   wrapper is planned. The `interpolation.py` wrappers allocate the field like `values`,
+   (`samseg.py`, holding a `SimplexMesh` plus samseg model data).
+   The `interpolation.py` wrappers allocate the field like `values`,
    ops 8–9 like `grad_field`, op 10 like `grad_bary` and op 11 like `moments`, or
    return the supplied `out`. Ops 8 and 11 require `num_vertices` even with caller
    storage. Both field layouts are C-contiguous.
