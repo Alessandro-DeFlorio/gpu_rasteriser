@@ -84,6 +84,52 @@ Verified on the dev machine (2026-11-23):
 
 ## CPU interpolation checks
 
+### Phase 2B review
+
+The independent audit on 2026-12-16 approved the two VJPs with four optional
+observations. The pre-review gate passed 409 Python tests including 161 interpolation
+tests. The audit also checked the unchanged NumPy pilot, adult atlas errors, CPU
+and CUDA package exports, and serial execution. Its extra probes covered repeated
+vertex indices, concurrent NaN contributions, empty outputs, pinned CPU torch
+inputs, NumPy integer counts and invalid counts and connectivity ranks.
+
+All four observations were addressed.
+
+- Include `<concepts>` directly where `std::same_as` is used.
+- Convert both `values.shape(0)` arguments to `int64_t` explicitly at the binding boundary.
+- Check that op 9 rejects non-matrix connectivity before automatic output allocation.
+- For zero samples, validate first and zero the value gradient directly. A float32
+  regression test covers unused rows and an invalid vertex with a prefilled output.
+  The signed size limit still applies even when the double buffer is unnecessary.
+
+**Post-review verification.** `scripts/check.sh -rs` passed both installed consumers, CUDA
+checks, examples and 411 Python tests. Two tests require a second GPU. CMake warned
+that the conda environment could shadow the system `libgomp.so.1` for `k3_launchers`.
+Both benchmark batch sizes passed the CPU comparison. The 163
+interpolation tests passed in the editable build with `OMP_DYNAMIC=FALSE` and
+`OMP_NUM_THREADS=1` and `4`, and in the isolated serial build described below. The
+serial module path was checked and `ldd` showed no CUDA or OpenMP dependency.
+See the [VJP measurements](snapping-and-interpolation-error.md#native-cpu-interpolation-gradients-phase-2b).
+
+Temporary Debug consumers against both installed packages checked the two new CPU
+entry points in every D and dtype, both layouts, output overwrite, zero samples and
+channels, invalid counts, layout, indices and signed byte limits. For op 8 the
+vertex limit is always `PTRDIFF_MAX / sizeof(double)`, including float32. At this
+limit use one channel, one sample with owner 0 and zero simplices. Expect an owner
+error before any allocation or write. One more vertex must fail the size check
+first. Repeat with the public dtype limit for op 9. For both operations the field
+and weight limits use the public dtype as in Phase 2A. All rejected calls left
+sentinels unchanged. The permanent installed consumer still covers rasterisation.
+
+After the review, `nm -C --defined-only` showed all 12 VJP instantiations in each
+installed archive. Temporary Debug consumers counted `operator new` requests of
+exactly `8 × 101 × 7` bytes for N = 101 and C = 7. Both layouts and every D gave
+zero such requests with zero samples, one with one float32 sample and zero with
+one float64 sample. With zero samples and one channel, the first vertex count
+above the double limit still failed before writes. The probes were removed.
+
+### Phase 2A baseline
+
 Verified on 2026-12-16 for Phase 2A. `scripts/check.sh -rs` built both C++ packages,
 checked the CUDA launchers, ran the examples and passed 331 Python tests. Two tests
 needed a second GPU. The installed C++ example currently exercises rasterisation.

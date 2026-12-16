@@ -2,7 +2,7 @@
 (segments, triangles, tetrahedra)."""
 
 from tetvox._core import cuda_enabled, device_count
-from tetvox.interpolation import interpolate
+from tetvox.interpolation import interpolate, interpolate_vjp_bary, interpolate_vjp_values
 from tetvox.mesh import SimplexMesh
 from tetvox.raster import (
     DEFAULT_SNAP_BITS,
@@ -33,6 +33,8 @@ __all__ = [
     "cuda_enabled",
     "device_count",
     "interpolate",
+    "interpolate_vjp_bary",
+    "interpolate_vjp_values",
     "load_atlas_npz",
     "locate",
     "rasterize",

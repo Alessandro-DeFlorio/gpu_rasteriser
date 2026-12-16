@@ -58,4 +58,22 @@ void interpolate(const int32_t* simplex_id, const T* bary, const ConnectivityVie
                  const T* values, int64_t num_samples, int64_t num_channels, ChannelLayout layout,
                  T* field);
 
+// Both VJPs take grad_field in the layout of field above, with the same validation and disjoint
+// storage requirements. Unowned samples and exactly zero upstream vectors contribute nothing.
+// Scatter pi_j * grad_field to grad_values (num_vertices, num_channels), overwriting unused rows
+// with zeros. Parallel additions can vary in their last bits. For nonempty samples float uses
+// a double scratch array of the output shape. Double accumulates directly into grad_values.
+template <Real T, std::size_t D>
+void interpolate_vjp_values(const int32_t* simplex_id, const T* bary,
+                            const ConnectivityView<D>& connectivity, const T* grad_field,
+                            int64_t num_samples, int64_t num_channels, ChannelLayout layout,
+                            T* grad_values);
+
+// Write grad_bary (num_samples, D) from differences between vertex values (num_vertices,
+// num_channels) dotted with grad_field. No weights are needed. Zero channels give all zeros.
+template <Real T, std::size_t D>
+void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& connectivity,
+                          const T* values, const T* grad_field, int64_t num_samples,
+                          int64_t num_channels, ChannelLayout layout, T* grad_bary);
+
 }  // namespace tetvox::cpu

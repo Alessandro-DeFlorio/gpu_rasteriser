@@ -378,35 +378,96 @@ void require_sample_shape(const Ids& ids, const A& array, std::size_t components
   }
 }
 
+using Layout = tetvox::ChannelLayout;
+
+template <class Ids, class Simplices, class F>
+void with_samples(const Ids& ids, const Simplices& simplices, int64_t num_vertices,
+                  int channel_axis, F&& f) {
+  require(channel_axis == -1 || channel_axis == 0, "channel_axis must be -1 or 0");
+  const auto layout = channel_axis == 0 ? Layout::first : Layout::last;
+  const auto width = simplices.shape(1);
+  with_dim(width == 0 ? 0 : width - 1, [&]<std::size_t D>() {
+    const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices,
+                                                   static_cast<int64_t>(simplices.shape(0))};
+    f(connectivity, sample_count<D>(ids), layout);
+  });
+}
+
 template <class T>
 void bind_interpolation(nb::module_& m) {
   using Dev = nb::device::cpu;
-  using Layout = tetvox::ChannelLayout;
+  using Ids = Grid<const int32_t, Dev>;
+  using Simplices = Array<const int32_t, 2, Dev>;
+  using Input = Grid<const T, Dev>;
+  using Values = Array<const T, 2, Dev>;
   m.def(
       "interpolate",
-      [](Grid<const int32_t, Dev> simplex_id, Grid<const T, Dev> bary,
-         Array<const int32_t, 2, Dev> simplices, Array<const T, 2, Dev> values, int channel_axis,
+      [](Ids simplex_id, Input bary, Simplices simplices, Values values, int channel_axis,
          Grid<T, Dev> field, std::uintptr_t /*stream*/) {
-        require(channel_axis == -1 || channel_axis == 0, "channel_axis must be -1 or 0");
-        const auto layout = channel_axis == 0 ? Layout::first : Layout::last;
-        const auto width = simplices.shape(1);
-        with_dim(width == 0 ? 0 : width - 1, [&]<std::size_t D>() {
-          const int64_t samples = sample_count<D>(simplex_id);
-          require_sample_shape(simplex_id, bary, D, Layout::last,
-                               "bary must have shape (*simplex_id.shape, D)");
-          require_sample_shape(simplex_id, field, values.shape(1), layout,
-                               "field shape disagrees with simplex_id, values or channel_axis");
-          const tetvox::ConnectivityView<D> connectivity{simplices.data(),
-                                                         static_cast<int64_t>(values.shape(0)),
-                                                         static_cast<int64_t>(simplices.shape(0))};
-          tetvox::cpu::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(),
-                                   samples, static_cast<int64_t>(values.shape(1)), layout,
-                                   field.data());
-        });
+        with_samples(
+            simplex_id, simplices, static_cast<int64_t>(values.shape(0)), channel_axis,
+            [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity, int64_t samples,
+                               Layout layout) {
+              require_sample_shape(simplex_id, bary, D, Layout::last,
+                                   "bary must have shape (*simplex_id.shape, D)");
+              require_sample_shape(simplex_id, field, values.shape(1), layout,
+                                   "field shape disagrees with simplex_id, values or channel_axis");
+              tetvox::cpu::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(),
+                                       samples, static_cast<int64_t>(values.shape(1)), layout,
+                                       field.data());
+            });
       },
       nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
       nb::arg("simplices").noconvert(), nb::arg("values").noconvert(), nb::arg("channel_axis"),
       nb::arg("field").noconvert(), nb::arg("stream"), nb::call_guard<nb::gil_scoped_release>());
+
+  m.def(
+      "interpolate_vjp_values",
+      [](Ids simplex_id, Input bary, Simplices simplices, Input grad_field, int64_t num_vertices,
+         int channel_axis, Array<T, 2, Dev> grad_values, std::uintptr_t /*stream*/) {
+        require(num_vertices == static_cast<int64_t>(grad_values.shape(0)),
+                "grad_values must have num_vertices rows");
+        with_samples(
+            simplex_id, simplices, num_vertices, channel_axis,
+            [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity, int64_t samples,
+                               Layout layout) {
+              require_sample_shape(simplex_id, bary, D, Layout::last,
+                                   "bary must have shape (*simplex_id.shape, D)");
+              require_sample_shape(
+                  simplex_id, grad_field, grad_values.shape(1), layout,
+                  "grad_field shape disagrees with simplex_id, grad_values or channel_axis");
+              tetvox::cpu::interpolate_vjp_values(
+                  simplex_id.data(), bary.data(), connectivity, grad_field.data(), samples,
+                  static_cast<int64_t>(grad_values.shape(1)), layout, grad_values.data());
+            });
+      },
+      nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
+      nb::arg("simplices").noconvert(), nb::arg("grad_field").noconvert(), nb::arg("num_vertices"),
+      nb::arg("channel_axis"), nb::arg("grad_values").noconvert(), nb::arg("stream"),
+      nb::call_guard<nb::gil_scoped_release>());
+
+  m.def(
+      "interpolate_vjp_bary",
+      [](Ids simplex_id, Simplices simplices, Values values, Input grad_field, int channel_axis,
+         Grid<T, Dev> grad_bary, std::uintptr_t /*stream*/) {
+        with_samples(simplex_id, simplices, static_cast<int64_t>(values.shape(0)), channel_axis,
+                     [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity,
+                                        int64_t samples, Layout layout) {
+                       require_sample_shape(
+                           simplex_id, grad_field, values.shape(1), layout,
+                           "grad_field shape disagrees with simplex_id, values or channel_axis");
+                       require_sample_shape(simplex_id, grad_bary, D, Layout::last,
+                                            "grad_bary must have shape (*simplex_id.shape, D)");
+                       tetvox::cpu::interpolate_vjp_bary(simplex_id.data(), connectivity,
+                                                         values.data(), grad_field.data(), samples,
+                                                         static_cast<int64_t>(values.shape(1)),
+                                                         layout, grad_bary.data());
+                     });
+      },
+      nb::arg("simplex_id").noconvert(), nb::arg("simplices").noconvert(),
+      nb::arg("values").noconvert(), nb::arg("grad_field").noconvert(), nb::arg("channel_axis"),
+      nb::arg("grad_bary").noconvert(), nb::arg("stream"),
+      nb::call_guard<nb::gil_scoped_release>());
 }
 
 template <class Backend>

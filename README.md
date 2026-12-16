@@ -6,8 +6,8 @@ centre in the domain has one owning simplex and a set of barycentric coordinates
 piecewise-linear interpolator whose output is differentiable with respect to vertex positions and
 vertex values.
 
-Native CPU and CUDA operations cover rasterisation. The CPU also supports forward
-interpolation in 1D, 2D and 3D. The
+Native CPU and CUDA operations cover rasterisation. The CPU also supports interpolation
+and gradients for vertex values and stored weights in 1D, 2D and 3D. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses a
 float64 NumPy reference to compute gradients of both positions and values for two different
 costs. See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
@@ -102,6 +102,22 @@ Unowned samples give zero. Use `simplex_id >= 0` to distinguish them from owned
 samples whose interpolated value is zero. The CPU reconstructs the first weight in
 the input dtype without clamping and computes each weighted sum in double precision.
 See the [rounding measurements](docs/knowledge/snapping-and-interpolation-error.md#4-rounding-of-the-dtype).
+
+Given a loss gradient `grad_field` in the same layout and dtype as `field`, request
+either derivative independently. Use the same values that produced the field.
+
+```python
+grad_values = tetvox.interpolate_vjp_values(
+    simplex_id, bary, simplices, grad_field, num_vertices=len(updated_values)
+)  # (N, C)
+grad_bary = tetvox.interpolate_vjp_bary(
+    simplex_id, simplices, updated_values, grad_field
+)  # (*G, D)
+```
+
+Both calls allocate like `grad_field` or overwrite `out=`. Pass `num_vertices` even
+when reusing a value gradient. Unowned samples and entirely zero upstream vectors
+contribute zero. Parallel addition order can affect the last bits of `grad_values`.
 
 ## CUDA ownership
 

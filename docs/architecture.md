@@ -3,13 +3,13 @@
 The prototype provides a C++ package and an optional Python module, each with a CPU-only or
 CUDA build. It includes the atlas loader, shared per-element procedures and CPU and CUDA backends
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
-persistent simplex batches (ADR 0012, 0013). Native forward interpolation (op 7) runs on
-CPU in both builds. A NumPy reference covers interpolation and gradients (ops 7–11).
-Native ops 8–12, CUDA interpolation and the deformation prior are planned.
+persistent simplex batches (ADR 0012, 0013). Native interpolation and its independent
+value and barycentric gradients (ops 7–9) run on CPU in both builds. A NumPy reference
+covers ops 7–11. Native ops 10–12, CUDA interpolation and the deformation prior are planned.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
-[Phase 2B handoff](briefs/I2B-cpu-interpolation-backward.md) for the next implementation steps.
+[Phase 2 plan](briefs/I2-cpu-interpolation.md#implementation-sequence) for the next steps.
 
 ## Layers
 1. **C++/CUDA library** (`csrc/`), a first-class interface on its own (ADR 0004). It is
@@ -42,6 +42,12 @@ boundary between the library and user-defined parametrisations, and the
      strides are independent. In `tetvox/interpolation.hpp`, `reconstruct_barycentrics`
      rebuilds the full weights from the stored ones and `interpolate_channel` computes
      a weighted sum in local vertex order. Both procedures are callable on host and device.
+     `interpolate_vjp_values` scatters weighted field gradients by relaxed atomic addition
+     into a zeroed double output or one checked double buffer for float32. With
+     zero samples it validates as usual and zeros the output directly.
+     `interpolate_vjp_bary` takes no weights and computes D dot products per sample,
+     widening vertex values before subtraction. Both operations skip unowned samples
+     and entirely zero upstream vectors before gathering data.
    - The two raster backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
      (kernels, `cudaStream_t`), use the same header and give bit-identical results on inputs
      supported by both. CUDA ownership has an extra precondition (below).
@@ -82,7 +88,7 @@ boundary between the library and user-defined parametrisations, and the
    that device current if it is not already, and afterwards restores the previous device only if
    it switched and that device has an active primary context, so that no context is created on a
    GPU the process never used. The state is read through the runtime's driver entry points;
-   `_core` does not link the driver library. Op 7 has CPU overloads only. They infer D from
+   `_core` does not link the driver library. Ops 7–9 have CPU overloads only. They infer D from
    the width of `simplices`, check matching sample axes of rank 1 through D, then pass the
    sample count to C++. A zero extent anywhere makes the count zero before any
    multiplication. Sliced and gathered samples need no original grid coordinates.
@@ -99,9 +105,10 @@ boundary between the library and user-defined parametrisations, and the
    tetvox never imports it. The package also provides the generic container
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
    (`samseg.py`, holding a `SimplexMesh` plus samseg model data). An optional torch autograd
-   wrapper is planned. The `interpolation.py` wrapper allocates the field like `values`
-   or returns the supplied `out`. Both channel layouts are C-contiguous. Before allocating,
-   the wrapper rejects invalid channel axes and CUDA inputs across all four arguments
+   wrapper is planned. The `interpolation.py` wrappers allocate the field like `values`
+   and both gradients like `grad_field`, or return the supplied `out`. Op 8 requires
+   `num_vertices` even with caller storage. Both field layouts are C-contiguous.
+   Before allocating, the wrappers reject invalid channel axes and CUDA inputs
    (including DLPack device metadata). The binding still enforces the CPU and layout
    restrictions for direct calls and caller-provided outputs.
 

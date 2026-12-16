@@ -36,14 +36,25 @@ keyword-only `out=None` and `stream=None`. CPU calls ignore the stream.
   Neither the number of samples nor their rank establishes their original grid positions.
 - Follow the no-copy, output reuse and detached tensor contracts of ADRs 0008–0012.
   Only CPU arrays are supported for these operations during Phase 2.
-  Compatible mixed CPU inputs are allowed. Op 7 allocates like `values` for NumPy
-  and torch. Explicit `out=` selects the destination, including for other DLPack arrays.
+  Compatible mixed CPU inputs are allowed. Op 7 allocates like `values`. Ops 8 and 9
+  allocate like `grad_field`, their common real input, for NumPy and torch. Explicit
+  `out=` selects the destination, including for other DLPack arrays.
 
 In C++ op 7 is `tetvox::cpu::interpolate(simplex_id, bary, connectivity, values,
 num_samples, num_channels, layout, field)`. Use `ConnectivityView<D>{simplices,
 num_vertices, num_simplices}` without a dummy positions array and `ChannelLayout::last`
 or `ChannelLayout::first`. The shared procedures `reconstruct_barycentrics` and
 `interpolate_channel` operate on a sample and one channel, independently of storage layout.
+
+**Phase 2B decisions (2026-12-16).** Keep the C++ array arguments in Python order, as in
+op 7. Both calls in `tetvox::cpu` take the vertex count from `ConnectivityView<D>`.
+
+```cpp
+interpolate_vjp_values(simplex_id, bary, connectivity, grad_field,
+                       num_samples, num_channels, layout, grad_values);
+interpolate_vjp_bary(simplex_id, connectivity, values, grad_field,
+                     num_samples, num_channels, layout, grad_bary);
+```
 
 ## Arithmetic and validity
 
@@ -76,5 +87,12 @@ inverse transpose using normals and scale from the same setup.
 Use OpenMP over samples for ops 7–10 and simplices for op 11, with serial execution
 when OpenMP is unavailable. For scatters use relaxed atomic additions to zeroed double
 storage, directly in double outputs or in one output-sized double buffer for float32.
+With zero samples, op 8 still validates the double buffer size, connectivity and
+counts, then writes zeros directly to the output without allocating that buffer.
 Parallel sums can vary in their last bits. Measure errors, storage and timings before
 choosing future optimisations. No speedup is assumed.
+
+For CPU VJP comparisons, scale the tolerance by each reduction's length and sum of
+absolute contributions, then account for the final cast to the public dtype. Keep
+exact checks for the zero-vector rule and deliberately constructed rounding cases.
+See the [bounds and measurements](../knowledge/snapping-and-interpolation-error.md#native-cpu-interpolation-gradients-phase-2b).

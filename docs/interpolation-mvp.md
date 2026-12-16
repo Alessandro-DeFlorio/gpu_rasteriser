@@ -1,9 +1,10 @@
 # Differentiable interpolation as the MVP
 
-The [roadmap](ROADMAP.md#next) tracks delivery. Phase 2A provides native CPU forward
-interpolation alongside CPU and CUDA rasterisation. The
+The [roadmap](ROADMAP.md#next) tracks delivery. Phases 2A and 2B provide native CPU
+interpolation and gradients for vertex values and stored weights. The
 [NumPy pilot](../examples/python/differentiable_interpolation.py) remains the reference
-for the full forward and backward passes. Next is [Phase 2B](briefs/I2B-cpu-interpolation-backward.md).
+for the full forward and backward passes. [Phase 2C](briefs/I2-cpu-interpolation.md#implementation-sequence)
+will propagate weight gradients to vertex positions.
 The Torch examples below are **design sketches**.
 
 ## What should be easy?
@@ -27,8 +28,8 @@ a separate Torch interface. Specialised costs can come later where measurements 
 ## Two ways to use the same operations
 
 The explicit path exposes intermediate results so callers can reuse the raster, inspect
-ownership, share a field between costs or supply their own gradients. The forward call is
-available on CPU as of [Phase 2A](decisions/0015-cpu-interpolation.md).
+ownership, share a field between costs or supply their own gradients. See the
+[CPU contract](decisions/0015-cpu-interpolation.md) for the independent calls.
 
 ```python
 setup = tetvox.setup_simplices(positions, simplices)

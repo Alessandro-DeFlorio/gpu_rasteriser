@@ -162,16 +162,28 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   See the [validation notes](knowledge/build.md#cpu-interpolation-checks) and
   [layout measurements from review](research/briefs/R5-interpolation-efficiency.md#e-vertex-and-field-layout).
 
+- 2026-12-16 [Phase 2B](briefs/I2B-cpu-interpolation-backward.md) on
+  `differentiable-interpolation` completed and reviewed. The independent CPU
+  `interpolate_vjp_values` and `interpolate_vjp_bary` are available in C++ and Python.
+  [ADR 0015](decisions/0015-cpu-interpolation.md) records argument order, allocation
+  from `grad_field` and the reduction comparison rule. The NumPy pilot is unchanged.
+  All four [audit observations](knowledge/build.md#phase-2b-review) were addressed,
+  including direct zeroing without scratch for empty samples.
+  The [80 VJP cases](../tests/test_interpolation_vjp_cpu.py) bring the interpolation
+  suite to 163 passes with one and four OpenMP threads and without OpenMP.
+  `scripts/check.sh -rs` passed both C++ builds and 411 Python tests with two multi-GPU
+  skips. Temporary [C++ probes](knowledge/build.md#phase-2b-review) passed
+  against both installed libraries. See the [synthetic and atlas results](knowledge/snapping-and-interpolation-error.md#native-cpu-interpolation-gradients-phase-2b)
+  for error, variability, timing and scratch storage.
+
 ## In progress
-- Phase 2 on `differentiable-interpolation`. The owner approved Phase 2A on 2026-12-16.
-  Start the next session with the [Phase 2B handoff](briefs/I2B-cpu-interpolation-backward.md).
-  Follow [ADR 0015](decisions/0015-cpu-interpolation.md) for the agreed contract and the
-  [Phase 2 plan](briefs/I2-cpu-interpolation.md) for the full sequence.
+- Phase 2 on `differentiable-interpolation`. Continue with
+  [2C, geometry gradients](briefs/I2-cpu-interpolation.md#implementation-sequence),
+  using [ADR 0015](decisions/0015-cpu-interpolation.md) and the
+  [derivation](knowledge/samseg-math.md#differentiable-interpolation).
   The [MVP](interpolation-mvp.md) is an interpolator for a user's optimisation loop.
 
 ## Next
-- todo — Phase 2B. Independent CPU `interpolate_vjp_values` and
-  `interpolate_vjp_bary` with bindings, tests and regenerated stubs.
 - todo — Phase 2C. CPU `simplex_moments` and `vertex_grad` with bindings and tests.
 - todo — Phase 2D. Integrate both pilot costs, switch examples, extend the installed
   C++ consumer, verify the full chain and document errors, timings and temporary memory.

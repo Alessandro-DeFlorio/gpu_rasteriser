@@ -127,6 +127,88 @@ Run `python -m pytest -q tests/test_interpolation_cpu.py -k adult_atlas` with
 `OMP_DYNAMIC=FALSE` and `OMP_NUM_THREADS=1` or `4`. For the same-dtype comparison
 pass the original mesh values to the helper instead of widening them.
 
+### Native CPU interpolation gradients (Phase 2B)
+
+**[verified 2026-12-16]** The [VJP tests](../../tests/test_interpolation_vjp_cpu.py)
+compare each CPU call independently with the [NumPy pilot](../../examples/python/_interpolation.py)
+from `94c4916`. Move the upstream channel axis to the end and widen the upstream
+vector to double for both references. Leave the stored weights in their input dtype
+for op 8 and widen vertex values before subtraction for op 9. The native calls use a
+single real dtype. Test the provisional zero-vector shortcut separately because the
+pilot evaluates every owned sample even if its upstream vector is zero.
+
+**Comparison rule.** For finite test data, let k count the incident contributions to
+a vertex component (op 8) or the channels in a dot product (op 9). Let A be the sum of
+their absolute magnitudes. Use double unit roundoff u = 2⁻⁵³ and γₙ = nu/(1 − nu).
+Accept the interval around the unrounded pilot result with radius 2γₖ₊₁ A, casting both
+endpoints once to the output dtype. Each side allows k − 1 additions, one product and
+one difference along a term's path. This tests cancellation without dividing by the
+possibly tiny result. Separate exact cases catch premature rounding of weights,
+products and differences. The bound is a test criterion for these fixtures.
+
+**Workloads.** Use the default 14 snap bits, both field layouts and each input dtype.
+All selected samples were owned and had a nonzero upstream vector.
+
+- Disk uses the [example](../../examples/python/differentiable_interpolation.py) mesh
+  (64 × 64, 81 vertices, 128 triangles, two channels, jitter seed 0). Cast positions
+  and vertex values to the test dtype before setup and interpolation. Give the
+  double-precision squared-error cost the native field widened to double and the
+  example's shifted target. Cast its gradient back to the test dtype.
+- Adult uses the 8,192 samples from the forward check above, with 54,598 vertices,
+  338,993 tetrahedra and 44 channels. After drawing the indices, use the same generator
+  for independent uniform upstream components in [−1, 1), as in `test_adult_atlas`.
+- Cancellation uses the two cases in `test_cancellation_and_high_fan_in`. Pair
+  4,096 random terms with their negatives, scaling upstream by 2¹². Scatter to two
+  vertices for op 8 or reduce 8,192 channels of one sample for op 9.
+
+**Maximum absolute differences.** For each layout and thread count, check 20 calls
+separately from timing. The errors below compare to the unrounded double pilot.
+Spread is the largest elementwise max minus min within a fixed configuration. The
+table takes the maximum over both layouts and the one- and four-thread runs.
+
+| Workload | Dtype | Op 8 error | Op 9 error | Op 8 spread |
+|---|---|---:|---:|---:|
+| Disk | float32 | 1.26e-6 | 2.96e-8 | 0 |
+| Disk | float64 | 2.13e-14 | 0 | 7.11e-15 |
+| Adult | float32 | 4.00e-7 | 5.96e-8 | 0 |
+| Adult | float64 | 5.33e-15 | 2.22e-16 | 6.66e-15 |
+| Cancellation | float32 | 9.34e-10 | 1.27e-11 | 4.80e-10 |
+| Cancellation | float64 | 8.02e-10 | 1.26e-10 | 5.18e-10 |
+
+Both disk and adult float32 results matched the rounded pilot exactly. Op 8 matched
+the rounded pilot with one thread on all cases. With four threads its atomic updates
+can arrive in different orders. Op 9 showed zero variation across repetitions,
+layouts and thread counts. Its summation order can differ from NumPy's `einsum`.
+
+**CPU timing.** Median / p95 in microseconds per Python call, with five warm-ups
+and 50 timed calls using `time.perf_counter_ns()`. Reuse a disjoint `out=` and include
+validation, zeroing and any scratch allocation and conversion. Exclude setup,
+rasterisation, cost evaluation, layout conversion and oracle work. This was the
+Phase 2B working tree on `acbc41f`, editable Release build, GCC 13.3, Python 3.12,
+NumPy 2.5.5, Core Ultra 5 235H. Run separate processes with `OMP_DYNAMIC=FALSE`,
+`OMP_NUM_THREADS=1` or `4`, `OMP_PROC_BIND=close`, `OMP_PLACES='{0},{1},{2},{3}'`
+and `OPENBLAS_NUM_THREADS=1`. Thread affinity was CPU 0 or CPUs 0–3 respectively.
+Clock speed was uncontrolled. These timings describe this run only.
+
+| Workload | Dtype | Axis | Op 8, 1 thread | Op 8, 4 threads | Op 9, 1 thread | Op 9, 4 threads |
+|---|---|---:|---:|---:|---:|---:|
+| Disk | float32 | −1 | 129.7 / 140.0 | 168.6 / 211.3 | 12.1 / 12.5 | 38.4 / 49.3 |
+| Disk | float32 | 0 | 132.6 / 137.3 | 165.2 / 209.9 | 13.0 / 13.8 | 26.3 / 28.8 |
+| Disk | float64 | −1 | 259.5 / 297.8 | 83.2 / 93.2 | 24.2 / 24.8 | 20.5 / 30.4 |
+| Disk | float64 | 0 | 261.3 / 269.4 | 81.5 / 92.5 | 26.0 / 27.3 | 20.4 / 23.0 |
+| Adult | float32 | −1 | 21784 / 24066 | 4544 / 5250 | 2524 / 2966 | 563 / 961 |
+| Adult | float32 | 0 | 21144 / 22449 | 4311 / 5352 | 2706 / 3047 | 604 / 881 |
+| Adult | float64 | −1 | 10555 / 11688 | 3807 / 4451 | 2834 / 3246 | 694 / 973 |
+| Adult | float64 | 0 | 19769 / 21659 | 3835 / 4319 | 2066 / 3406 | 761 / 1042 |
+
+**Storage.** For nonempty samples, op 8's float32 buffer occupies 8NC bytes, calculated from its shape.
+That is 1,296 bytes on the disk, 19,218,496 on the adult mesh even for the sampled
+raster, and 48 for the cancellation scatter. All measurements above predate the
+[empty-sample shortcut](build.md#phase-2b-review), which uses zero scratch bytes
+when the sample count is zero. Float64 accumulates directly into the
+output. Op 9 needs no heap buffer in either dtype and has D local double sums per
+active worker. These figures exclude caller storage, allocator and runtime overhead.
+
 ## 5. Gradients and optimisation
 - `v ↦ L(snap(v))` is piecewise constant, with steps where a vertex coordinate crosses a lattice
   half-step. `examples/python/snapping_error.py` (b) shows the staircase of one pixel's value

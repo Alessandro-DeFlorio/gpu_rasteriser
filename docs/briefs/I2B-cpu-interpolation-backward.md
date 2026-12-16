@@ -1,8 +1,11 @@
 # Phase 2B handoff — CPU interpolation gradients
 
-**Ready for the next session (2026-12-17).** Stay on `differentiable-interpolation`.
-Phase 2A is complete. Its last gate passed 331 tests with two multi-GPU skips.
-The [roadmap](../ROADMAP.md#in-progress) tracks later work.
+**Completed and reviewed on 2026-12-16.** This brief preserves the original
+instructions and Phase 2A baseline. The three choices below are resolved in
+[ADR 0015](../decisions/0015-cpu-interpolation.md). See the
+[audit and final checks](../knowledge/build.md#phase-2b-review) and
+[gradient measurements](../knowledge/snapping-and-interpolation-error.md#native-cpu-interpolation-gradients-phase-2b).
+The [Phase 2 plan](I2-cpu-interpolation.md#implementation-sequence) continues with 2C.
 
 ## Launch instructions
 
@@ -46,7 +49,7 @@ An **entirely zero** upstream vector provisionally skips arithmetic even when ot
 operands are nonfinite. With a partially zero vector apply ordinary arithmetic.
 Overwrite reused storage, including zero rows for unused vertices.
 
-## Choices to bring to the owner
+## Original choices for review
 
 ADR 0015 fixes the Python signatures and CPU arithmetic. The following recommendations
 are proposals. Check for newer decisions before asking.

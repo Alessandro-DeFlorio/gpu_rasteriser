@@ -1,7 +1,8 @@
 # Phase 2 handoff — Native CPU interpolation and gradients
 
-**Status (2026-12-16).** Phase 2A is complete on `differentiable-interpolation`.
-Start the next session with the [Phase 2B handoff](I2B-cpu-interpolation-backward.md).
+**Status (2026-12-16).** Phases 2A and [2B](I2B-cpu-interpolation-backward.md) are
+complete on `differentiable-interpolation`. Next is Phase 2C, CPU geometry gradients
+with `simplex_moments` and `vertex_grad`. Keep full-chain integration in 2D.
 [ADR 0015](../decisions/0015-cpu-interpolation.md) records the agreed CPU contract,
 including the provisional zero-gradient shortcut. The [roadmap](../ROADMAP.md#in-progress)
 tracks progress across phases.
@@ -94,9 +95,9 @@ tensors requiring grad in plain ops.
    and [shared procedures](../../csrc/include/tetvox/interpolation.hpp) support both layouts
    for float and double in 1D–3D. See the [tests](../../tests/test_interpolation_cpu.py)
    and [atlas measurements](../knowledge/snapping-and-interpolation-error.md#native-cpu-forward-interpolation-phase-2a).
-2. **2B. Interpolation backward.** Implement op 8 by scattering `π_i grad_field` to vertices.
-   Implement op 9 independently using `(F_m − F_0) · grad_field` for m = 1…D. It reads no
-   weights. Keep the two operations independently callable so frozen values cost no scatter.
+2. **2B. Interpolation backward (complete).** Op 8 scatters `π_i grad_field` to vertices.
+   Op 9 computes `(F_m − F_0) · grad_field` for m = 1…D without reading weights. The calls
+   are independent so frozen values cost no scatter. See the [review](../knowledge/build.md#phase-2b-review).
 3. **2C. Geometry backward.** Op 10 sums `π_i grad_bary` by owner and local vertex using the
    supplied raster. Op 11 applies `−A⁻ᵀ` once per simplex using rows
    `normals[1:] * bary_scale`, then scatters to global vertices. Skip invalid records before
