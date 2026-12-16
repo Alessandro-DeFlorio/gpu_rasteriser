@@ -3,6 +3,32 @@
 Every agent session reads this file first and updates it last. Status: `todo` / `doing` / `done` /
 `blocked(<why>)`.
 
+## Resume here (2026-12-16)
+
+Branch `differentiable-interpolation`. The current priority is **speed for a complete
+cost and position gradient**, while keeping a general route for other objectives.
+Measure from updated positions to the final gradient, including validation and setup.
+
+- **Available now.** CPU op 12 landed in `86b7ef5`. For fixed alphas and a moving
+  mesh use [the fused call](../README.md#fit-positions-with-the-fused-cpu-samseg-cost).
+  It beat the previous CPU prototype in float64 on the real seven-class snapshot.
+  The win came from avoiding channel fields and per-voxel moment atomics. Keep the
+  generic ops for field reuse, Python losses and gradients of vertex values.
+- **Read before changing numerics.** [ADR 0016](decisions/0016-cpu-accumulation.md)
+  records the explicit evidence floor, rejection rules and C++ cost interface.
+  The [measurements](knowledge/samseg-data-term-benchmark.md#native-cpu-operation)
+  separate arithmetic precision from input rounding. The real float32 input had 67
+  zero active mixtures without a floor. A speed comparison cannot settle the objective.
+- **Next session.** Review [R6 decisions D1–D5](research/R6-external-differentiable-mesh-libs.md#decision-list)
+  with the owner before Phase 3A. These cover precision, FMA, validation, aliasing and
+  accuracy checks. Then start CUDA forward interpolation in both layouts. The
+  [reduced GPU experiment](knowledge/samseg-data-term-benchmark.md#gpu-timings)
+  consumes an existing raster. Whether to bring that SAMSEG route forward and whether
+  to fuse CUDA rasterisation remain open. No CUDA op 12 or Torch autograd has shipped.
+- **Verify.** [Build and test notes](knowledge/build.md#fused-cpu-costs) work without
+  private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
+  list local dependencies and the files each run replaces.
+
 ## Done
 - 2026-11-23 Repo bootstrap: build chain (scikit-build-core + CMake + CUDA + nanobind), conda dev
   env, check script, docs skeleton, ADRs 0001–0003, researcher agent and skills.
@@ -200,11 +226,45 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
   compared GD and Adam on the disk and measured step times and memory for the full
   44-channel adult atlas.
 
+- 2026-12-16 [SAMSEG data term benchmark](knowledge/samseg-data-term-benchmark.md) against the
+  two prototype rasterisers (`meshing_cu`, `meshing_cxx`) on a real 7-class samseg snapshot
+  (246×170×176, 3.69 M masked voxels, the adult mesh). The owner's bar: one evaluation (cost and
+  position gradient) at least as fast as the prototypes. Experiment code in
+  [`benchmarks/samseg_data_term/`](../benchmarks/samseg_data_term/); no library code changed.
+  - GPU, median per evaluation: CUDA prototype 11.4–12.9 ms. tetvox raster + *reduced* cost
+    kernel (R5 §D) 8.4 ms in float32, 8.7 ms with float32 arithmetic and double atomics, 12.1 ms
+    in all-double. tetvox raster + generic chain (ops 7, cost, 9–11) 13.2 ms in float32 and
+    21.4 ms in double. With 44 classes (synthetic likelihoods): prototype 23.8, reduced
+    20.6–28.9, generic 70–89 ms.
+  - CPU, 14 threads: CPU prototype 103–106 ms. tetvox with the NumPy cost 586–658 ms, of which
+    the cost is three quarters; with a C++/OpenMP cost 137–144 ms (float64), 103–121 ms (float32).
+    A [CPU follow-up](knowledge/samseg-data-term-benchmark.md#cpu-follow-up) measured 88 ms
+    in float64 by combining the channel computations on the existing raster and 39 ms by
+    accumulating moments during rasterisation. Both are local experiments.
+  - Accuracy: the experiment kernels match the CPU ops on identical inputs (generic double
+    bit-identical). Against a float64 referee tetvox's gradient is within 3e-4 in the
+    well-conditioned cases and the prototype's is 1.7 % and 9.5 % off. On the full real data the
+    gradient is dominated by voxels with an almost-zero mixture and no implementation matches
+    the referee. The CUDA prototype leaves 20 interior voxels of this mesh unowned.
+
+- 2026-12-16 [CPU op 12](decisions/0016-cpu-accumulation.md) implemented ahead of Phase 6.
+  The public C++ cost template and Python `accumulate_samseg` reuse setup and `vertex_grad`.
+  [Full FP64 evaluations](knowledge/samseg-data-term-benchmark.md#native-cpu-operation)
+  took 39–41 ms for seven classes and 83–116 ms for 44 synthetic classes. Generic operations
+  remain available for reuse and value gradients. The [full checks](knowledge/build.md#fused-cpu-costs)
+  passed 518 tests with two multi-GPU skips. A separate serial CPU build passed the
+  installed C++ consumer and 50 focused Python tests.
+
 ## In progress
 Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`.
 On 2026-12-16 the owner moved CUDA interpolation ahead of Torch autograd. The CPU
 pilot already exercised explicit gradients with GD and Adam. Measuring the same paths
 on CUDA will inform what the Torch wrapper needs to save and reuse.
+
+The [R6 report](research/R6-external-differentiable-mesh-libs.md) arrived on 2026-12-16 as a
+draft. The owner has not yet reviewed it or answered its decisions D1–D8, and D1–D5 are needed
+before Phase 3A. The [SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) of the same
+day bears on D1 (precision) and on the order of Phases 3 and 6; see the open questions.
 
 ## Next
 - todo — Phase 3. Add native CUDA interpolation and gradients in C++ and Python.
@@ -232,9 +292,9 @@ on CUDA will inform what the Torch wrapper needs to save and reuse.
   retry without advancing Adam state. The edge penalty prevented folds in this pilot.
 - todo — Phase 5. Profile complete evaluations on CPU and CUDA using R5 below. Include
   explicit reuse, masks, derivative selection and both vertex and field layout choices.
-- todo — Phase 6. Evaluate specialised costs producing reduced gradients directly and
-  `accumulate<Cost>` on `setup` + shape with the curvature policy parameter (only `None`
-  implemented, R2 addendum A4). Compare with the generic route.
+- todo — Phase 6. Compare specialised costs on a stored raster with internal rasterisation
+  on CUDA. CPU gradient-only `accumulate<Cost>` is available. Evaluate reuse across
+  several objectives and revisit a curvature policy when needed (R2 addendum A4).
 - todo — Deformation prior as a separate per-tet op (3D only until analysed, ADR 0010), including
   the fold check (R2 addendum A2). Decide whether it reads the snapped geometry of `SimplexSetup`
   (ADR 0009).
@@ -253,18 +313,24 @@ on CUDA will inform what the Torch wrapper needs to save and reuse.
 
 ## Experiments (benchmarks that settle open choices)
 - [R6 — CUDA interpolation and gradient reductions](research/briefs/R6-external-differentiable-mesh-libs.md).
-  The preliminary scout covers `gsplat`, `NVIDIA/warp`, `kaolin` and PyTorch ATen.
-  The full investigation is pending. Limit Torch research to constraints on Phase 3,
-  including device streams, storage lifetime and selective gradients.
+  The [draft report](research/R6-external-differentiable-mesh-libs.md) of 2026-12-16 awaits
+  owner review. Its microbenchmark harness was not kept, so Phase 3D must rebuild the
+  measurements it relies on.
 - [R5 — Interpolation efficiency](research/briefs/R5-interpolation-efficiency.md). Compare
   mask placement, reuse and validation, selective and combined gradients, and generic,
   reduced and fused cost evaluation. Possible speedups remain open pending measurements.
+  First measurement of §D for SAMSEG position gradients
+  ([benchmark](knowledge/samseg-data-term-benchmark.md)): reduced 8.4–12.1 ms against generic
+  13.2–21.4 ms at 7 classes, and 20.6–28.9 against 70–89 ms at 44.
 - Vertex storage `(N,C)` vs `(C,N)` independently of the field layout, including backward.
 - Channel layout `(X, Y, Z, K)` vs `(K, X, Y, Z)` for K ∈ {8, 16, 44} (R2 addendum A6).
 - Raster buffer: 3 stored barycentrics (current choice) vs 4 vs `tet_id` only and recompute
   (`locate` + `barycentrics`, ADR 0009).
 - float32 vs two-level vs float64 per-tet moments: error against a float64 CPU reference, and time
-  (R2 addendum A5).
+  (R2 addendum A5). Measured for the SAMSEG reduced kernel on one mesh: float32 and double
+  moment atomics gave the same gradient error (set by snapping) and differ by 0.25 ms
+  ([benchmark](knowledge/samseg-data-term-benchmark.md#against-an-independent-float64-referee)).
+  R6 measured the two-level variant as slower than direct double atomics. Not yet decided.
 - Tet-parallel vs voxel-parallel accumulation.
 - (R1) Snapping precision k ∈ {8…16}: ownership and cost on the start and final meshes of
   `data/samseg_runs/`, on positions interpolated between them, and with random jitter.
@@ -274,6 +340,22 @@ on CUDA will inform what the Torch wrapper needs to save and reuse.
 - (R1) int64 division speed on GPUs other than the dev laptop.
 
 ## Open questions
+- From the [SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) (2026-12-16), for the
+  owner:
+  1. Bring the reduced CUDA SAMSEG cost (now Phase 6) forward? Only that route met the bar of being
+     at least as fast as the CUDA prototype; the generic chain of Phase 3 did not in double or
+     at 44 classes.
+  2. Precision of a reduced cost kernel: all-double (ADR 0015, R6 D1), or float32 per-voxel
+     arithmetic with double atomics, which measured as accurate here and 28 % faster.
+  3. Evidence floor: the CUDA prototype adds `FLT_EPSILON` to the mixture, the CPU prototype
+     `DBL_EPSILON`, the tetvox NumPy cost nothing. The cost moves by 3.4 % between the extremes
+     on the real snapshot, and the floor caps the gradient where the mixture is almost zero.
+     The fused CPU call takes an explicit additive floor, including zero. The choice of
+     default policy for other routes remains open.
+  4. Review the [fused CPU contract](decisions/0016-cpu-accumulation.md), including the
+     explicit evidence floor and clearing moments on rejection, before extending it to CUDA.
+  5. Mask-aware rasterisation (R5 §A): half the image is masked out and rasterising is half of
+     the reduced evaluation.
 - Revisit ADR 0015's provisional backward shortcut for an exactly zero upstream vector.
   Check both its effect on nonfinite data and its performance at different sparsities in R5.
 - `SimplexMesh.values` is required, so a mesh without data uses shape `(N, 0)`. Make it optional if

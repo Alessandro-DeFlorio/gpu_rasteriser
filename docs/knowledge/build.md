@@ -84,6 +84,41 @@ Verified on the dev machine (2026-11-23):
 
 ## CPU interpolation checks
 
+### Fused CPU costs
+
+Verified 2026-12-16 on `differentiable-interpolation` with the implementation in
+`86b7ef5`. See [ADR 0016](../decisions/0016-cpu-accumulation.md) for the interface
+and the [benchmark](samseg-data-term-benchmark.md#native-cpu-operation) for the
+separate end-to-end timings.
+
+From the repository root in an editable `tetvox-dev` install, the following checks
+exercise the new path without the real SAMSEG snapshot or either prototype.
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate tetvox-dev
+python -m pytest -q tests/test_accumulate_cpu.py tests/test_interpolation.py
+scripts/check.sh -rs
+```
+
+- [The focused tests](../../tests/test_accumulate_cpu.py) cover 1D–3D, float32 and
+  float64, both likelihood layouts, masked and unmasked evaluation, 7 and 44 classes,
+  clipping and ties, reconstruction of π₀, invalid evidence, skipped simplices, empty
+  inputs, output reuse, validation and detached CPU torch inputs. The
+  [finite differences](../../tests/test_interpolation.py) compare position derivatives
+  with a continuous model evaluated at the snapped geometry.
+- The full check passed the stub comparison, Ruff, mypy, clang-format, installed C++
+  consumers with and without CUDA, both K3 batch sizes, headless examples and 518
+  tests. Two tests require a second CUDA device and skipped. The installed consumer
+  supplies its own linear voxel cost in all three dimensions, checking the value and
+  each moment against the generic path.
+- The CPU-only package was also built in an isolated prefix with
+  `-DTETVOX_ENABLE_CUDA=OFF -DTETVOX_BUILD_PYTHON=ON -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON`.
+  The installed C++ consumer and 50 tests across the two focused files passed.
+  When repeating this check, confirm `tetvox._core.__file__` points into the isolated
+  prefix and `tetvox.cuda_enabled` is false. The editable install can otherwise shadow
+  the serial build. See the [serial test procedure](#phase-2a-baseline).
+
 ### Phase 2C review
 
 The independent review on 2026-12-16 approved the CPU geometry gradients with

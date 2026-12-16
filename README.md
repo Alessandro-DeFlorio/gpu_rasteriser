@@ -139,6 +139,33 @@ like `grad_bary` and `moments`, respectively. Pass `num_vertices` even with `out
 See the [accuracy and memory measurements](docs/knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
 for the effects of parallel reduction and float32 scratch storage.
 
+### Fit positions with the fused CPU SAMSEG cost
+
+For fixed vertex alphas and a moving mesh, evaluate the cost and its position
+derivative without allocating a raster or channel fields.
+
+```python
+import math
+
+setup = tetvox.setup_simplices(positions, simplices)
+cost, moments = tetvox.accumulate_samseg(
+    setup, simplices, alphas, likelihoods, mask=mask, evidence_floor=0.0
+)
+if math.isfinite(cost):
+    grad_positions = tetvox.vertex_grad(setup, simplices, moments, num_vertices=len(positions))
+```
+
+`alphas` has shape `(N, C)`. The likelihoods have shape `(*grid, C)` or `(C, *grid)`
+with `channel_axis=0`. The optional boolean mask has shape `grid`. Use matching CPU
+float32 or float64 arrays and a mesh with at most one owner per voxel. Reuse moments
+with `out=moments`. The required `evidence_floor` is added to each active mixture.
+Zero preserves the unfloored objective. Reject infinite costs, which indicate skipped
+simplices or invalid evidence. Such calls clear the moments.
+
+For reusable fields or gradients of the alphas, use the generic operations above.
+C++ callers can [supply a compiled voxel cost](docs/decisions/0016-cpu-accumulation.md)
+with `<tetvox/accumulate.hpp>`.
+
 ## CUDA ownership
 
 `locate` and `rasterize` require **at most one claim per voxel centre** among the simplices

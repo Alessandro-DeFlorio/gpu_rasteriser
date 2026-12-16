@@ -8,6 +8,12 @@ checks ops 7–11 in both builds. The [independent NumPy reference](../tests/int
 lives with the tests. See the [CPU optimisation pilot](knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot)
 for registration results and full-volume timings.
 
+The [fused CPU SAMSEG path](../README.md#fit-positions-with-the-fused-cpu-samseg-cost)
+is available for moving vertices with fixed alphas. It reuses the setup and position
+gradient interfaces. Keep the explicit operations for users who need sampled fields,
+multiple losses from one raster, or gradients of the values. See
+[ADR 0016](decisions/0016-cpu-accumulation.md) for the trade-offs.
+
 Phase 3 brings the explicit operations to CUDA. Test fixed and moving meshes with
 detached device arrays and explicit gradients, keeping the cost and updates on the GPU.
 Measure the memory needed for each path before deciding what the optional Phase 4

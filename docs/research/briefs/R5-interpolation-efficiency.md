@@ -16,6 +16,17 @@ the recorded endpoints. The crop and the atlas template grid use different coord
 give median float32 times of 5.279 ms for rasterisation and 5.484 ms for setup plus
 rasterisation. Neither timing includes interpolation, a cost or its backward pass.
 
+**Measured reduced route (2026-12-16).** On a real 7-class samseg snapshot, a reduced SAMSEG
+kernel on the existing CUDA raster took 8.4 ms per evaluation in float32 against 13.2 ms for
+the generic chain, and 20.8 against 70.4 ms with 44 synthetic classes. The CUDA prototype took
+11.4–12.9 and 23.8 ms. Rasterising the whole grid was 4.2 ms of each tetvox evaluation, with
+half the image masked out. See the
+[benchmark](../../knowledge/samseg-data-term-benchmark.md). On CUDA, the fused route with
+internal rasterisation and mask-aware rasterisation remain unmeasured. The
+[native CPU follow-up](../../knowledge/samseg-data-term-benchmark.md#native-cpu-operation)
+measured the fused route at 39–41 ms in float64 for the seven-class snapshot and
+83–116 ms for the 44-class synthetic workload.
+
 **Verified mathematics.** The [pilot tests](../../../tests/test_interpolation.py) check
 the generic gradient against finite differences and the SAMSEG vertex-likelihood formula.
 This establishes a correctness reference for comparing implementations.

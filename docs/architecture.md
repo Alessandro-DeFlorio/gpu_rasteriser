@@ -6,8 +6,9 @@ for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA bac
 persistent simplex batches (ADR 0012, 0013). Both builds provide native interpolation
 and gradients of values and positions (ops 7–11) on CPU. The tests keep an independent
 NumPy reference. Phase 3 will add CUDA implementations of ops 7–11 behind the existing
-explicit interface. Phase 4 will add optional Torch autograd over both backends. The fused
-op 12 and the deformation prior remain separate work.
+explicit interface. Phase 4 will add optional Torch autograd over both backends.
+The [fused CPU operation](decisions/0016-cpu-accumulation.md) supports position
+gradients. Its CUDA counterpart and the deformation prior remain separate work.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
@@ -32,7 +33,9 @@ boundary between the library and user-defined parametrisations, and the
      CUDA build enable CUDA and choose the cudart flavour themselves. `cpu.cpp` and `cuda.cu` hold
      the two backends; the private header `common.hpp` (not installed) holds what both need beyond
      the public procedures: the argument checks and their messages, the per-simplex setup body,
-     voxel and row indexing, the grid-clipped box and the `simplex_id` validity test. Two private
+     row indexing and the `simplex_id` validity test. The installed internal header
+     `tetvox/detail/traversal.hpp` shares grid clipping, voxel indexing and box traversal
+     with the public cost template. Two private
      headers are shared with the benchmark. `cuda_common.cuh` holds launch helpers and
      stream-ordered temporaries. `k3_launchers.cuh` defines the row procedure, the simplex batch
      kernel and the `Launcher` alias used by the library and benchmark.
@@ -59,6 +62,10 @@ boundary between the library and user-defined parametrisations, and the
      CPU scatter loop with relaxed atomic additions to double outputs or an output-sized
      double buffer for float32. Zero inputs bypass scratch after validation and zero
      the output directly. See the [measurements](knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c).
+   - CPU op 12 uses `tetvox/accumulate.hpp` for the custom cost and the inner voxel loop.
+     `accumulate_cpu.cpp` handles validation, parallel scheduling and the built-in SAMSEG
+     cost. Whole simplices own their moment rows. The mask is checked before computing
+     barycentrics. The result feeds the existing `vertex_grad` directly.
    - The two raster backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
      (kernels, `cudaStream_t`), use the same header and give bit-identical results on inputs
      supported by both. CUDA ownership has an extra precondition (below).
@@ -81,9 +88,14 @@ boundary between the library and user-defined parametrisations, and the
    - `benchmarks/k3_launchers.cu` builds with `TETVOX_BUILD_BENCHMARKS=ON` (default OFF, requires
      CUDA and zlib). Its `check` mode compares both K3 batch sizes with CPU `rasterize` bit for
      bit. Its `time` mode measures the public CUDA ops on synthetic and local meshes.
+   - [The SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) compares the public CPU
+     operations, experimental CPU and CUDA kernels and the prototype rasterisers on local data.
+     `benchmarks/samseg_data_term/build.sh` builds the experiment libraries under the ignored
+     `scratch/samseg_bench/`. The project checks cover source formatting. Timings run separately.
    - The [C++ example](../examples/cpp/main.cpp) consumes the installed package in both
      builds. On 1D–3D Kuhn cubes it checks exactly-once ownership and CPU ops 7–11 using
-     a two-channel affine field (`float`, channels last). CUDA builds also compare all six
+     a two-channel affine field (`float`, channels last). It instantiates op 12 with a
+     custom linear cost and compares the resulting moments. CUDA builds also compare all six
      raster ops against CPU results byte for byte. `scripts/check.sh` runs the example in
      both builds and the benchmark check in the CUDA build.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
@@ -101,9 +113,10 @@ boundary between the library and user-defined parametrisations, and the
    that device current if it is not already, and afterwards restores the previous device only if
    it switched and that device has an active primary context, so that no context is created on a
    GPU the process never used. The state is read through the runtime's driver entry points;
-   `_core` does not link the driver library. Ops 7–11 have CPU overloads only. Ops 7–9 infer D from
-   the width of `simplices`. Ops 10–11 infer D from the seven setup arrays and op 11
-   checks the connectivity width. Ops 7–10 check matching sample axes of rank 1
+   `_core` does not link the driver library. Ops 7–12 have CPU overloads only. Ops 7–9 infer D from
+   the width of `simplices`. Ops 10–12 infer D from the seven setup arrays. Ops 11 and 12
+   check the connectivity width. Op 12 takes its full D-dimensional grid from the likelihoods
+   and checks any mask against it. Ops 7–10 check matching sample axes of rank 1
    through D and pass a flat sample count to C++. A zero extent makes the count zero before any
    multiplication. Sliced and gathered samples need no original grid coordinates.
 3. **Python package** (`src/tetvox/`). Thin: one wrapper per C++ op with the same name, taking
@@ -120,7 +133,8 @@ boundary between the library and user-defined parametrisations, and the
    `SimplexMesh[F]` (`mesh.py`), the 3D-only `SamsegAtlas[F]` and `load_atlas_npz(dtype=float32)`
    (`samseg.py`, holding a `SimplexMesh` plus samseg model data).
    The `interpolation.py` wrappers allocate the field like `values`,
-   ops 8–9 like `grad_field`, op 10 like `grad_bary` and op 11 like `moments`, or
+   ops 8–9 like `grad_field`, op 10 like `grad_bary`, op 11 like `moments` and
+   the moments from `accumulate_samseg` like `alphas`, or
    return the supplied `out`. Ops 8 and 11 require `num_vertices` even with caller
    storage. Both field layouts are C-contiguous.
    Before allocating, the wrappers reject invalid channel axes and CUDA inputs
@@ -150,7 +164,7 @@ positions, simplices ──► setup_simplices ──► SimplexSetup (per simpl
                          │      interpolate_vjp_bary ─────────────► ḡ = ∂L/∂π
                          │    or a user kernel on simplex_id / π ─► ḡ
                          │                 simplex_moments ──► m (T,D+1,D) ──► vertex_grad ──► ∂L/∂v
-          fused path:    └──► accumulate<Cost, Curvature> ──► cost, m (T,D+1,D) ──► vertex_grad ──► ∂L/∂v
+          fused CPU:     setup + grid ──► accumulate<Cost> ──► cost, m (T,D+1,D) ──► vertex_grad ──► ∂L/∂v
           diagnostic:         count_claims ──► claims per voxel (exactly-once test)
 ```
 

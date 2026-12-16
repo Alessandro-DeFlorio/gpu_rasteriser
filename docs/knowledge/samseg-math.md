@@ -102,6 +102,12 @@ Op 9 then gives `ḡ_m = −(l_m − l_0) / z = −(r_m − r_0)`. The minus sig
 in op 11, recovering the positive `A⁻ᵀ Σ_x π_i r̄` in §2.1. Computing `r_j = l_j / z` directly
 also works on faces where `ω_j / π_j` would be undefined. The pilot returns `(+inf, None)`
 for a nonpositive or nonfinite active mixture. It uses no likelihood floor or weight clamp.
+The prototype rasterisers do add a floor to the mixture, and on real data the choice moves the
+cost by a few percent and bounds the gradient near faces
+([measurements](samseg-data-term-benchmark.md#the-gradient-is-ill-conditioned-where-the-mixture-is-almost-zero)).
+The [fused CPU op](../decisions/0016-cpu-accumulation.md) uses the same derivative with
+`z = evidence_floor + Σ_j π_j l_j`. The caller supplies the additive constant explicitly.
+Pass zero to match the pilot's objective.
 See the [rounding measurements](snapping-and-interpolation-error.md#4-rounding-of-the-dtype).
 
 ### What the gradient means

@@ -63,3 +63,11 @@ derived from it under MIT, with credit to both authors (ADR 0007).
   - tied to pybind11.
 - What tetvox reuses (ADR 0007): the loop structure (clipped bounding-box scan, per-tet cofactor
   setup), not the arithmetic.
+
+## Speed of its SAMSEG evaluation (2026-12-16)
+`DeformationCost_3d` with `kappa = 0` takes 103–106 ms per evaluation on the real 7-class
+snapshot (14 threads), against 137–144 ms for the generic tetvox chain with a separate
+C++ cost. The [fused CPU operation](samseg-data-term-benchmark.md#native-cpu-operation)
+took 39–41 ms in float64. The prototype returns template-space gradients and starts
+the evidence at double epsilon. See the [control with identity affine](samseg-data-term-benchmark.md#cpu-follow-up)
+before comparing gradients across implementations.
