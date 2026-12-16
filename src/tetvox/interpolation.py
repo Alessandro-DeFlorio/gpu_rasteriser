@@ -1,4 +1,4 @@
-"""CPU interpolation and its independent gradients on a supplied raster (ADR 0015).
+"""CPU interpolation, independent gradients and fused cost accumulation.
 
 The gradients hold ownership fixed. An unowned sample or an entirely zero upstream
 vector contributes zero even with nonfinite data. Otherwise every channel participates
@@ -274,6 +274,70 @@ def simplex_moments(
         _reject_grad("out", out)
     _core.simplex_moments(*arrays, simplex_id, bary, grad_bary, out, _stream(grad_bary, stream))
     return out
+
+
+def accumulate_samseg(
+    setup: SimplexSetup[F],
+    simplices: npt.NDArray[np.int32],
+    alphas: npt.NDArray[F],
+    likelihoods: npt.NDArray[F],
+    *,
+    evidence_floor: float,
+    mask: npt.NDArray[np.bool_] | None = None,
+    channel_axis: int = -1,
+    out: npt.NDArray[F] | None = None,
+    stream: int | None = None,
+) -> tuple[float, npt.NDArray[F]]:
+    """Evaluate the SAMSEG cost and position-gradient moments during CPU rasterisation.
+
+    Each owned, selected voxel contributes -log(evidence_floor + sum_j pi_j * (alpha_j @ l)).
+    Pass 0.0 for the unfloored objective. The finite nonnegative floor is added once per voxel.
+    No raster, channel fields or value gradients are produced. Requires at most one owner per
+    voxel. The setup and simplices must describe the same mesh.
+
+    Args:
+        setup: S simplex records in dimension D, from setup_simplices.
+        simplices: (S, D + 1) int32 vertex indices.
+        alphas: (N, C) vertex values. Real arrays share the setup dtype, float32 or float64.
+        likelihoods: (*grid, C) class likelihoods, or (C, *grid) for channel_axis=0.
+        evidence_floor: nonnegative scalar added to the mixture before taking the logarithm.
+        mask: optional boolean array of shape grid, selecting voxels for evaluation.
+        channel_axis: -1 or 0. All arrays must be C-contiguous and on CPU.
+        out: writable (S, D + 1, D) moments, disjoint from the inputs.
+        stream: ignored on CPU.
+
+    Returns:
+        The double cost and moments for vertex_grad. Returns out itself when given, otherwise
+        allocates like alphas (NumPy or detached CPU torch). Skipped simplices or nonpositive
+        or nonfinite active evidence yield +inf and zero moments. Reject such trials before
+        calling vertex_grad. Sums use double precision. Parallel reduction can change low bits.
+    """
+    arrays = _arrays(setup)
+    _reject_grad("setup", *arrays)
+    _reject_grad("simplices", simplices)
+    _reject_grad("alphas", alphas)
+    _reject_grad("likelihoods", likelihoods)
+    masks = () if mask is None else (mask,)
+    _reject_grad("mask", *masks)
+    if out is None:
+        _check_allocation(
+            "accumulate_samseg", channel_axis, *arrays, simplices, alphas, likelihoods, *masks
+        )
+        out = _empty(alphas, _geometry_shape(setup))
+    else:
+        _reject_grad("out", out)
+    cost = _core.accumulate_samseg(
+        *arrays,
+        simplices,
+        alphas,
+        likelihoods,
+        mask,
+        evidence_floor,
+        channel_axis,
+        out,
+        _stream(alphas, stream),
+    )
+    return cost, out
 
 
 def vertex_grad(

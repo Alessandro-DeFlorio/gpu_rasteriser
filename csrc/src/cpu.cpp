@@ -24,8 +24,7 @@
 namespace tetvox::cpu {
 namespace {
 
-// Simplices per OpenMP work item. Box sizes vary widely, so simplices are handed out dynamically.
-constexpr int simplex_chunk = 64;
+using detail::simplex_chunk;
 
 template <class V>
 void fill(V* data, int64_t n, V value) {
@@ -42,21 +41,7 @@ inline void store_relaxed(V& target, V value) {
   std::atomic_ref<V>(target).store(value, std::memory_order_relaxed);
 }
 
-// Calls visit(x, index) for every voxel centre x the (ok) simplex owns, one box row at a time.
-template <Real T, std::size_t D, class Visit>
-inline void for_each_owned(const SimplexRecord<T, D>& rec, const GridShape<D>& shape,
-                           const Visit& visit) {
-  const detail::Box<D> box = detail::clipped_box(rec, shape);
-  detail::for_each_in_box<D - 1>(box, [&](auto... lead) {
-    const int64_t row[D] = {lead..., 0};
-    const RowSpan span = row_span(rec, row, shape[D - 1]);
-    const int64_t row_start = detail::voxel_index(shape, row);
-    for (int64_t i = span.first; i <= span.last; ++i) {
-      const int64_t x[D] = {lead..., i};
-      visit(x, row_start + i);
-    }
-  });
-}
+using detail::for_each_owned;
 
 template <Real T, std::size_t D>
 inline void store_barycentrics(const SimplexRecord<T, D>& rec, const int64_t (&x)[D], T* bary) {

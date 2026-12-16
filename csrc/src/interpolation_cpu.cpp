@@ -13,14 +13,7 @@
 namespace tetvox::cpu {
 namespace {
 
-// All counts are nonnegative here. Both element offsets and byte sizes must fit in ptrdiff_t.
-template <class V>
-void check_size(int64_t rows, int64_t columns) {
-  constexpr int64_t max_elements = static_cast<int64_t>(PTRDIFF_MAX / sizeof(V));
-  if (columns != 0 && rows > max_elements / columns) {
-    throw std::invalid_argument("array size overflow");
-  }
-}
+using detail::check_size;
 
 void check_owners(const int32_t* simplex_id, int64_t num_samples, int64_t num_simplices,
                   const SimplexStatus* status = nullptr) {

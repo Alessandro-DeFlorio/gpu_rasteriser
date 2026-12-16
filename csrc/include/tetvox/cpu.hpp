@@ -96,4 +96,16 @@ template <Real T, std::size_t D>
 void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>& connectivity,
                  const T* moments, T* grad_positions);
 
+// Fused SAMSEG data term. alphas (N, C), likelihoods (*shape, C) or (C, *shape),
+// optional mask (*shape, nullptr selects all), output moments (S, D+1, D) for vertex_grad.
+// Each owned, selected voxel contributes -log(evidence_floor + sum_j pi_j * (alpha_j . l)).
+// Requires a finite nonnegative floor and at most one owner per voxel. Skipped simplices or
+// nonpositive/nonfinite active evidence yield +inf and zero moments. See tetvox/accumulate.hpp
+// for the custom-cost template.
+template <Real T, std::size_t D>
+double accumulate_samseg(const SimplexSetupView<T, D>& setup, GridShape<D> shape,
+                         const ConnectivityView<D>& connectivity, const T* alphas,
+                         const T* likelihoods, int64_t num_channels, ChannelLayout layout,
+                         const bool* mask, double evidence_floor, T* moments);
+
 }  // namespace tetvox::cpu

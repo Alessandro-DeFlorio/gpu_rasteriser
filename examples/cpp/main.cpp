@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "tetvox/accumulate.hpp"
 #include "tetvox/config.hpp"
 #include "tetvox/cpu.hpp"
 #include "tetvox/device.hpp"
@@ -97,7 +98,7 @@ std::vector<int32_t> kuhn_simplices() {
 template <std::size_t D>
 bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
                          const tetvox::ConnectivityView<D>& connectivity,
-                         const std::vector<float>& positions,
+                         tetvox::GridShape<D> shape, const std::vector<float>& positions,
                          const std::vector<int32_t>& simplex_id, const std::vector<float>& bary) {
   constexpr float kTol = 1e-5f;
   constexpr int64_t channels = 2;
@@ -192,6 +193,30 @@ bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
     values_ok &= std::abs(vertex_sum[c] - field_sum[c]) <= kTol;
   }
 
+  // The same linear objective as field_dot, supplied by the consumer without a voxel buffer.
+  const auto linear = [&](int64_t, int64_t, const int32_t* vertices,
+                          const tetvox::Barycentrics<float, D>& w) noexcept {
+    tetvox::VoxelCost<D> sample{};
+    for (int64_t c = 0; c < channels; ++c) {
+      const auto value = [&](std::size_t j) { return values[vertices[j] * channels + c]; };
+      for (std::size_t j = 0; j <= D; ++j) {
+        sample.value += static_cast<double>(w.pi[j]) * value(j) * upstream[c];
+      }
+      for (std::size_t m = 0; m < D; ++m) {
+        sample.grad_bary[m] += (value(m + 1) - value(0)) * upstream[c];
+      }
+    }
+    return sample;
+  };
+  std::vector<float> fused(moments.size());
+  const double cost =
+      tetvox::cpu::accumulate(setup, shape, connectivity, linear, nullptr, fused.data());
+  bool fused_ok = std::abs(cost - field_dot) <= kTol;
+  for (std::size_t i = 0; i < moments.size(); ++i) {
+    fused_ok &= std::abs(fused[i] - moments[i]) <= kTol;
+  }
+  std::printf("tetvox: %zuD custom CPU cost and moments %s\n", D, fused_ok ? "ok" : "FAIL");
+
   // Translating every vertex by t changes each owned value by -slope[c] . t.
   const auto finite = [](float x) { return std::isfinite(x); };
   bool geometry_ok = std::all_of(moments.begin(), moments.end(), finite) &&
@@ -209,7 +234,7 @@ bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
   std::printf("tetvox: %zuD CPU interpolation %s, gradients: values %s, bary %s, positions %s\n", D,
               forward_ok ? "ok" : "FAIL", values_ok ? "ok" : "FAIL", bary_ok ? "ok" : "FAIL",
               geometry_ok ? "ok" : "FAIL");
-  return forward_ok && values_ok && bary_ok && geometry_ok;
+  return forward_ok && values_ok && bary_ok && geometry_ok && fused_ok;
 }
 
 template <std::size_t D>
@@ -298,7 +323,7 @@ bool rasterize_kuhn_cube() {
               static_cast<long long>(skipped.outside_window), static_cast<long long>(errors));
   const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices, num};
   return skipped.inverted == 0 && skipped.outside_window == 0 && errors == 0 &&
-         check_interpolation(setup, connectivity, positions, simplex_id, bary);
+         check_interpolation(setup, connectivity, shape, positions, simplex_id, bary);
 }
 
 }  // namespace

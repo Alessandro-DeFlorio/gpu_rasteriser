@@ -3,6 +3,7 @@
 
 from tetvox._core import cuda_enabled, device_count
 from tetvox.interpolation import (
+    accumulate_samseg,
     interpolate,
     interpolate_vjp_bary,
     interpolate_vjp_values,
@@ -33,6 +34,7 @@ __all__ = [
     "SimplexSetup",
     "SimplexStatus",
     "SkippedSimplices",
+    "accumulate_samseg",
     "barycentrics",
     "count_claims",
     "count_skipped",

@@ -32,7 +32,8 @@ include(CMakePackageConfigHelpers)
 
 # Core library (ADR 0004): public headers in csrc/include, kernels in csrc/src. It leaves the choice
 # of CUDA runtime (static or shared cudart) to whatever links it.
-add_library(tetvox_core STATIC csrc/src/cpu.cpp csrc/src/interpolation_cpu.cpp)
+add_library(tetvox_core STATIC csrc/src/cpu.cpp csrc/src/interpolation_cpu.cpp
+                               csrc/src/accumulate_cpu.cpp)
 add_library(tetvox::tetvox ALIAS tetvox_core)
 # CPU backend parallelism (ADR 0007/0008). Without OpenMP the same code runs serially. A private
 # dependency of a static library is exported as link-only, so consumers need no -fopenmp.

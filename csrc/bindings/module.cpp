@@ -498,6 +498,50 @@ void bind_interpolation(nb::module_& m) {
                       nb::arg("grad_bary").noconvert(), nb::arg("moments").noconvert()));
 
   def_op(
+      m, "accumulate_samseg",
+      [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
+         BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
+         Status<U8, Dev> status, Simplices simplices, Values alphas, Input likelihoods,
+         Grid<const bool, Dev> mask, double evidence_floor, int channel_axis,
+         Array<T, 3, Dev> moments, std::uintptr_t /*stream*/) {
+        require(channel_axis == -1 || channel_axis == 0, "channel_axis must be -1 or 0");
+        const bool first = channel_axis == 0;
+        double value = 0;
+        with_dim(box_lo.shape(1), [&]<std::size_t D>() {
+          const auto setup =
+              make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
+          require(simplices.shape(1) == D + 1, "simplices must have D + 1 columns");
+          require(moments.shape(0) == status.shape(0) && moments.shape(1) == D + 1 &&
+                      moments.shape(2) == D,
+                  "moments must have shape (num_simplices, D + 1, D)");
+          require(
+              likelihoods.ndim() == D + 1 && likelihoods.shape(first ? 0 : D) == alphas.shape(1),
+              "likelihoods must have D grid axes and the same channel count as alphas");
+          tetvox::GridShape<D> shape{};
+          for (std::size_t d = 0; d < D; ++d) {
+            shape[d] = static_cast<int64_t>(likelihoods.shape(first ? d + 1 : d));
+          }
+          if (mask.is_valid()) {
+            require(grid_shape<D>(mask, grid_ndim_message) == shape,
+                    "mask shape must match the likelihood grid");
+          }
+          const tetvox::ConnectivityView<D> connectivity{simplices.data(),
+                                                         static_cast<int64_t>(alphas.shape(0)),
+                                                         static_cast<int64_t>(simplices.shape(0))};
+          value = tetvox::cpu::accumulate_samseg(
+              setup, shape, connectivity, alphas.data(), likelihoods.data(),
+              static_cast<int64_t>(alphas.shape(1)), first ? Layout::first : Layout::last,
+              mask.is_valid() ? mask.data() : nullptr, evidence_floor, moments.data());
+        });
+        return value;
+      },
+      std::tuple<>{},
+      std::make_tuple(nb::arg("simplices").noconvert(), nb::arg("alphas").noconvert(),
+                      nb::arg("likelihoods").noconvert(), nb::arg("mask").noconvert().none(),
+                      nb::arg("evidence_floor"), nb::arg("channel_axis"),
+                      nb::arg("moments").noconvert()));
+
+  def_op(
       m, "vertex_grad",
       [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
          BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,

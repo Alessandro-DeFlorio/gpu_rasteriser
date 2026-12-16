@@ -84,6 +84,15 @@ def test_gradients(dim: int, cost_type: Callable[[ref.Real], FieldCost]) -> None
     df = central_differences(lambda f: continuous(snapped, f), mesh.values)
     np.testing.assert_allclose(grad_positions, dv, rtol=0, atol=FD_ATOL)
     np.testing.assert_allclose(grad_values, df, rtol=0, atol=FD_ATOL)
+    if isinstance(cost, SamsegDataTerm):
+        fused, moments = tetvox.accumulate_samseg(
+            setup, mesh.simplices, mesh.values, cost.likelihoods, mask=mask, evidence_floor=0.0
+        )
+        gradient = tetvox.vertex_grad(
+            setup, mesh.simplices, moments, num_vertices=len(mesh.positions)
+        )
+        assert fused == pytest.approx(loss, abs=FORMULA_ATOL)
+        np.testing.assert_allclose(gradient, dv, rtol=0, atol=FD_ATOL)
 
     # Also exercise the actual rasteriser at +/- one lattice step along a vertex coordinate.
     i = np.unravel_index(np.argmax(np.abs(grad_positions)), grad_positions.shape)
