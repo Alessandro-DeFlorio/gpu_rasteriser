@@ -20,13 +20,14 @@ TETVOX_HD Barycentrics<T, D> reconstruct_barycentrics(const T* stored) {
   return weights;
 }
 
-// One channel in local vertex order. Widen before multiplying and round only the result.
-template <Real T, std::size_t D>
+// One channel in local vertex order. CPU widens before multiplying. CUDA op 7 uses
+// Accum = T for native products and sums (ADR 0017).
+template <Real T, std::size_t D, Real Accum = double>
   requires SupportedDim<D>
 TETVOX_HD T interpolate_channel(const Barycentrics<T, D>& weights, const T (&values)[D + 1]) {
-  double sum = 0;
+  Accum sum = 0;
   for (std::size_t j = 0; j <= D; ++j) {
-    sum += static_cast<double>(weights.pi[j]) * static_cast<double>(values[j]);
+    sum += static_cast<Accum>(weights.pi[j]) * static_cast<Accum>(values[j]);
   }
   return static_cast<T>(sum);
 }

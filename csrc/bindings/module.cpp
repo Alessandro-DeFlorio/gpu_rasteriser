@@ -97,6 +97,13 @@ struct Cpu {
                            int32_t* claims, std::uintptr_t) {
     tetvox::cpu::count_claims(s, shape, claims);
   }
+  template <class T, std::size_t D>
+  static void interpolate(const int32_t* ids, const T* bary,
+                          const tetvox::ConnectivityView<D>& connectivity, const T* values,
+                          int64_t samples, int64_t channels, tetvox::ChannelLayout layout, T* field,
+                          std::uintptr_t) {
+    tetvox::cpu::interpolate(ids, bary, connectivity, values, samples, channels, layout, field);
+  }
 };
 
 #if TETVOX_CUDA_ENABLED
@@ -152,6 +159,14 @@ struct Cuda {
   static void count_claims(const tetvox::SimplexSetupView<T, D>& s, tetvox::GridShape<D> shape,
                            int32_t* claims, std::uintptr_t stream) {
     tetvox::cuda::count_claims(s, shape, claims, handle(stream));
+  }
+  template <class T, std::size_t D>
+  static void interpolate(const int32_t* ids, const T* bary,
+                          const tetvox::ConnectivityView<D>& connectivity, const T* values,
+                          int64_t samples, int64_t channels, tetvox::ChannelLayout layout, T* field,
+                          std::uintptr_t stream) {
+    tetvox::cuda::interpolate(ids, bary, connectivity, values, samples, channels, layout, field,
+                              handle(stream));
   }
 };
 #endif
@@ -393,12 +408,9 @@ void with_samples(const Ids& ids, const Simplices& simplices, int64_t num_vertic
   });
 }
 
-template <class T>
-void bind_interpolation(nb::module_& m) {
-  using Dev = nb::device::cpu;
-  using I64 = const int64_t;
-  using R = const T;
-  using U8 = const uint8_t;
+template <class T, class Backend>
+void bind_interpolate(nb::module_& m) {
+  using Dev = typename Backend::Device;
   using Ids = Grid<const int32_t, Dev>;
   using Simplices = Array<const int32_t, 2, Dev>;
   using Input = Grid<const T, Dev>;
@@ -406,7 +418,8 @@ void bind_interpolation(nb::module_& m) {
   m.def(
       "interpolate",
       [](Ids simplex_id, Input bary, Simplices simplices, Values values, int channel_axis,
-         Grid<T, Dev> field, std::uintptr_t /*stream*/) {
+         Grid<T, Dev> field, std::uintptr_t stream) {
+        typename Backend::Scope scope(simplex_id, bary, simplices, values, field);
         with_samples(
             simplex_id, simplices, static_cast<int64_t>(values.shape(0)), channel_axis,
             [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity, int64_t samples,
@@ -415,14 +428,27 @@ void bind_interpolation(nb::module_& m) {
                                    "bary must have shape (*simplex_id.shape, D)");
               require_sample_shape(simplex_id, field, values.shape(1), layout,
                                    "field shape disagrees with simplex_id, values or channel_axis");
-              tetvox::cpu::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(),
-                                       samples, static_cast<int64_t>(values.shape(1)), layout,
-                                       field.data());
+              Backend::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(),
+                                   samples, static_cast<int64_t>(values.shape(1)), layout,
+                                   field.data(), stream);
             });
+        scope.restore();
       },
       nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
       nb::arg("simplices").noconvert(), nb::arg("values").noconvert(), nb::arg("channel_axis"),
       nb::arg("field").noconvert(), nb::arg("stream"), nb::call_guard<nb::gil_scoped_release>());
+}
+
+template <class T>
+void bind_cpu_gradients_and_cost(nb::module_& m) {
+  using Dev = nb::device::cpu;
+  using I64 = const int64_t;
+  using R = const T;
+  using U8 = const uint8_t;
+  using Ids = Grid<const int32_t, Dev>;
+  using Simplices = Array<const int32_t, 2, Dev>;
+  using Input = Grid<const T, Dev>;
+  using Values = Array<const T, 2, Dev>;
 
   m.def(
       "interpolate_vjp_values",
@@ -582,6 +608,8 @@ void bind_backend(nb::module_& m) {
       nb::arg("status").noconvert(), nb::arg("stream"), nb::call_guard<nb::gil_scoped_release>());
   bind_ops<float, Backend>(m);
   bind_ops<double, Backend>(m);
+  bind_interpolate<float, Backend>(m);
+  bind_interpolate<double, Backend>(m);
 }
 
 }  // namespace
@@ -594,8 +622,8 @@ NB_MODULE(_core, m) {
   m.def("device_count", &tetvox::device_count,
         "Number of visible CUDA devices (always 0 in a CPU-only build).");
   bind_backend<Cpu>(m);
-  bind_interpolation<float>(m);
-  bind_interpolation<double>(m);
+  bind_cpu_gradients_and_cost<float>(m);
+  bind_cpu_gradients_and_cost<double>(m);
 #if TETVOX_CUDA_ENABLED
   bind_backend<Cuda>(m);
 #endif

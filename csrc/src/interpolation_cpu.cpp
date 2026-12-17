@@ -7,12 +7,14 @@
 #include <vector>
 
 #include "cpu_common.hpp"
+#include "interpolation_common.hpp"
 #include "tetvox/cpu.hpp"
-#include "tetvox/interpolation.hpp"
 
 namespace tetvox::cpu {
 namespace {
 
+using detail::ChannelStrides;
+using detail::check_disjoint;
 using detail::check_size;
 
 void check_owners(const int32_t* simplex_id, int64_t num_samples, int64_t num_simplices,
@@ -31,37 +33,6 @@ void check_owners(const int32_t* simplex_id, int64_t num_samples, int64_t num_si
     }
     throw std::invalid_argument("simplex_id holds a value outside [-1, num_simplices)");
   }
-}
-
-// Treat samples and vertices as independent contiguous matrices with channels on either axis.
-struct ChannelStrides {
-  int64_t row;
-  int64_t channel;
-
-  int64_t operator()(int64_t i, int64_t c) const { return i * row + c * channel; }
-};
-
-// Vertex is the widest vertex storage used by this op, including the double scatter buffer.
-template <Real T, Real Vertex, std::size_t D>
-ChannelStrides check_interpolation(const int32_t* simplex_id,
-                                   const ConnectivityView<D>& connectivity, int64_t num_samples,
-                                   int64_t num_channels, ChannelLayout layout) {
-  detail::check_connectivity_counts(connectivity.num_vertices, connectivity.num_simplices);
-  if (num_samples < 0 || num_channels < 0) {
-    throw std::invalid_argument("num_samples and num_channels must be nonnegative");
-  }
-  if (layout != ChannelLayout::last && layout != ChannelLayout::first) {
-    throw std::invalid_argument("invalid channel layout");
-  }
-  check_size<int32_t>(connectivity.num_simplices, D + 1);
-  check_size<int32_t>(num_samples, 1);
-  check_size<T>(num_samples, D);
-  check_size<Vertex>(connectivity.num_vertices, num_channels);
-  check_size<T>(num_samples, num_channels);
-  detail::check_vertex_indices(connectivity);
-  check_owners(simplex_id, num_samples, connectivity.num_simplices);
-  return layout == ChannelLayout::last ? ChannelStrides{num_channels, 1}
-                                       : ChannelStrides{1, num_samples};
 }
 
 // An inactive sample must not read nonfinite weights or values (ADR 0015). A single nonzero
@@ -114,32 +85,16 @@ template <Real T, std::size_t D>
 void interpolate(const int32_t* simplex_id, const T* bary, const ConnectivityView<D>& connectivity,
                  const T* values, int64_t num_samples, int64_t num_channels, ChannelLayout layout,
                  T* field) {
-  const auto sample =
-      check_interpolation<T, T>(simplex_id, connectivity, num_samples, num_channels, layout);
+  const auto sample = detail::make_interpolator<double>(simplex_id, bary, connectivity, values,
+                                                        num_samples, num_channels, layout, field);
+  detail::check_vertex_indices(connectivity);
+  check_owners(simplex_id, num_samples, connectivity.num_simplices);
   if (num_channels == 0) {
     return;
   }
-
-  constexpr int64_t corners = D + 1;
-  const ChannelStrides vertex{num_channels, 1};
 #pragma omp parallel for schedule(static)
   for (int64_t i = 0; i < num_samples; ++i) {
-    const int64_t owner = simplex_id[i];
-    if (owner == -1) {
-      for (int64_t c = 0; c < num_channels; ++c) {
-        field[sample(i, c)] = T{0};
-      }
-      continue;
-    }
-    const int32_t* indices = connectivity.simplices + owner * corners;
-    const auto weights = reconstruct_barycentrics<T, D>(bary + i * static_cast<int64_t>(D));
-    for (int64_t c = 0; c < num_channels; ++c) {
-      T local[D + 1];
-      for (std::size_t j = 0; j <= D; ++j) {
-        local[j] = values[vertex(indices[j], c)];
-      }
-      field[sample(i, c)] = interpolate_channel(weights, local);
-    }
+    sample(i);
   }
 }
 
@@ -148,8 +103,15 @@ void interpolate_vjp_values(const int32_t* simplex_id, const T* bary,
                             const ConnectivityView<D>& connectivity, const T* grad_field,
                             int64_t num_samples, int64_t num_channels, ChannelLayout layout,
                             T* grad_values) {
-  const auto sample =
-      check_interpolation<T, double>(simplex_id, connectivity, num_samples, num_channels, layout);
+  const auto sample = detail::check_interpolation(connectivity, num_samples, num_channels, layout);
+  check_size<double>(connectivity.num_vertices, num_channels);  // Scatter buffer.
+  check_disjoint({grad_values, connectivity.num_vertices, num_channels},
+                 {{simplex_id, num_samples},
+                  {bary, num_samples, D},
+                  {connectivity.simplices, connectivity.num_simplices, D + 1},
+                  {grad_field, num_samples, num_channels}});
+  detail::check_vertex_indices(connectivity);
+  check_owners(simplex_id, num_samples, connectivity.num_simplices);
   constexpr int64_t corners = D + 1;
   const ChannelStrides vertex{num_channels, 1};
   scatter(num_samples, grad_values, connectivity.num_vertices * num_channels,
@@ -175,8 +137,14 @@ template <Real T, std::size_t D>
 void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& connectivity,
                           const T* values, const T* grad_field, int64_t num_samples,
                           int64_t num_channels, ChannelLayout layout, T* grad_bary) {
-  const auto sample =
-      check_interpolation<T, T>(simplex_id, connectivity, num_samples, num_channels, layout);
+  const auto sample = detail::check_interpolation(connectivity, num_samples, num_channels, layout);
+  check_disjoint({grad_bary, num_samples, D},
+                 {{simplex_id, num_samples},
+                  {connectivity.simplices, connectivity.num_simplices, D + 1},
+                  {values, connectivity.num_vertices, num_channels},
+                  {grad_field, num_samples, num_channels}});
+  detail::check_vertex_indices(connectivity);
+  check_owners(simplex_id, num_samples, connectivity.num_simplices);
   constexpr int64_t corners = D + 1;
   const ChannelStrides vertex{num_channels, 1};
 #pragma omp parallel for schedule(static)
@@ -211,9 +179,11 @@ void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex
     throw std::invalid_argument("num_samples must be nonnegative");
   }
   constexpr int64_t width = (D + 1) * D;
-  check_size<int32_t>(num_samples, 1);
-  check_size<T>(num_samples, D);  // Both bary and grad_bary.
   check_size<double>(count, width);
+  const detail::ByteRange out{moments, count, width};
+  check_disjoint(out,
+                 {{simplex_id, num_samples}, {bary, num_samples, D}, {grad_bary, num_samples, D}});
+  check_disjoint(out, setup);
   check_owners(simplex_id, num_samples, count, setup.status);
 
   scatter(num_samples, moments, count * width, [&](int64_t i, double* sums) {
@@ -243,10 +213,10 @@ void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>&
     throw std::invalid_argument("setup and simplices disagree on the number of simplices");
   }
   constexpr int64_t width = (D + 1) * D;
-  check_size<int32_t>(count, D + 1);
-  check_size<T>(count, width);
-  check_size<int64_t>(count, width);
   check_size<double>(n, D);
+  const detail::ByteRange out{grad_positions, n, D};
+  check_disjoint(out, {{connectivity.simplices, count, D + 1}, {moments, count, width}});
+  check_disjoint(out, setup);
   detail::check_vertex_indices(connectivity);
 
   scatter(count, grad_positions, n * static_cast<int64_t>(D), [&](int64_t s, double* sums) {

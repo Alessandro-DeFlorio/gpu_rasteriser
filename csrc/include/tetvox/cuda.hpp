@@ -1,6 +1,5 @@
-// CUDA backend of the rasterisation ops (ADR 0007, 0009, 0010, 0012): the twins of tetvox::cpu
-// (tetvox/cpu.hpp). Each op takes a required trailing stream. The shared per-element procedures
-// (tetvox/raster.hpp) give bit-identical results on inputs supported by both backends.
+// CUDA rasterisation and interpolation (ADR 0007, 0009, 0010, 0012, 0017). Each op takes a
+// required trailing stream. Rasterisation gives bit-identical results on both backends.
 //
 // CUDA ownership precondition for locate and rasterize (unchecked). After snapping and skipping,
 // at most one simplex may claim each voxel centre. Holes are allowed. The tie-break resolves
@@ -17,9 +16,9 @@
 // synchronisation the first allocation costs about 0.115 ms of host time on the benchmark GPU.
 // tetvox leaves the default memory pool settings unchanged (ADR 0013).
 //
-// Invalid arguments throw std::invalid_argument before any output is written, as on the CPU. A CUDA
-// error throws std::runtime_error with the CUDA error string; an error of queued work surfaces at
-// a later call that waits.
+// Failed host checks throw std::invalid_argument before any output is written, as on the CPU. A
+// CUDA error throws std::runtime_error with the CUDA error string; an error of queued work surfaces
+// at a later call that waits.
 #pragma once
 
 #include "tetvox/config.hpp"
@@ -75,5 +74,16 @@ void rasterize(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* sim
 template <Real T, std::size_t D>
 void count_claims(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* claims,
                   cudaStream_t stream);
+
+// Interpolate (num_vertices, num_channels) values at the supplied samples on stream without
+// waiting. The caller guarantees simplex_id in [-1, num_simplices) and all connectivity indices
+// in [0, num_vertices). Invalid device indices are unchecked and can cause out-of-bounds reads.
+// As on CPU, field is (num_samples, num_channels) for last or (num_channels, num_samples) for
+// first. Overlap with any input throws before launch. Unowned samples give positive zero.
+// Reconstruct pi_0, multiply and sum in T, allowing FMA (ADR 0017).
+template <Real T, std::size_t D>
+void interpolate(const int32_t* simplex_id, const T* bary, const ConnectivityView<D>& connectivity,
+                 const T* values, int64_t num_samples, int64_t num_channels, ChannelLayout layout,
+                 T* field, cudaStream_t stream);
 
 }  // namespace tetvox::cuda

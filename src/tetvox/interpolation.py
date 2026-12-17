@@ -1,4 +1,4 @@
-"""CPU interpolation, independent gradients and fused cost accumulation.
+"""CPU and CUDA interpolation, CPU gradients and fused CPU cost accumulation.
 
 The gradients hold ownership fixed. An unowned sample or an entirely zero upstream
 vector contributes zero even with nonfinite data. Otherwise every channel participates
@@ -17,6 +17,7 @@ from tetvox.raster import (
     SimplexSetup,
     _arrays,
     _empty,
+    _prepare_outputs,
     _reject_grad,
     _stream,
     _torch_cuda_of,
@@ -26,24 +27,39 @@ from tetvox.raster import (
 _DLPACK_CUDA = 2  # DLDeviceType.kDLCUDA. Pinned host memory has a distinct device type.
 
 
-def _is_cuda(array: npt.NDArray[Any]) -> bool:
-    """Check the device without exporting the input or importing its framework."""
+def _cuda_device(array: npt.NDArray[Any]) -> int | None:
+    """Read the CUDA ordinal without exporting DLPack or importing the framework."""
     if isinstance(array, np.ndarray):
-        return False
+        return None
     if _torch_of(array) is not None:
-        return _torch_cuda_of(array) is not None
-    return hasattr(array, "__dlpack_device__") and array.__dlpack_device__()[0] == _DLPACK_CUDA
+        if _torch_cuda_of(array) is None:
+            return None
+        return int(array.get_device())
+    if hasattr(array, "__dlpack_device__"):
+        kind, index = array.__dlpack_device__()
+        if kind == _DLPACK_CUDA:
+            return int(index)
+    return None
 
 
-def _check_allocation(op: str, channel_axis: int, *inputs: npt.NDArray[Any]) -> None:
-    """Reject invalid layouts and CUDA inputs before allocating a potentially large output."""
+def _check_allocation(
+    op: str, channel_axis: int, *inputs: npt.NDArray[Any], cuda_enabled: bool = False
+) -> None:
+    """Reject incompatible inputs before allocating a potentially large output."""
     if channel_axis not in (-1, 0):
         raise ValueError("channel_axis must be -1 or 0")
-    _require_cpu(op, *inputs)
+    if not cuda_enabled:
+        _require_cpu(op, *inputs)
+        return
+    devices = {_cuda_device(a) for a in inputs}
+    if len(devices) > 1:
+        if None in devices:
+            raise TypeError("cannot mix CPU and CUDA arrays")
+        raise ValueError("the arrays are on different CUDA devices")
 
 
 def _require_cpu(op: str, *inputs: npt.NDArray[Any]) -> None:
-    if any(_is_cuda(a) for a in inputs):
+    if any(_cuda_device(a) is not None for a in inputs):
         raise TypeError(f"{op} requires CPU arrays")
 
 
@@ -67,28 +83,43 @@ def interpolate(
         values: (N, C) vertex values, float32 or float64 like bary. C may be zero.
         channel_axis: -1 for (*G, C) or 0 for (C, *G). All arrays must be C-contiguous.
         out: writable field of the requested shape and dtype, disjoint from all inputs.
-        stream: ignored on CPU.
+        stream: CUDA stream handle, defaulting to the current torch stream for torch
+            CUDA values and stream 0 otherwise. Ignored on CPU.
 
     Returns:
         The field in the dtype of values. Returns out itself when supplied, otherwise
-        allocates like values (NumPy or torch). Other CPU DLPack arrays can pass out.
+        allocates like values (NumPy or torch). Other DLPack arrays can pass out.
         Use detached tensors only. This operation records no autograd graph.
 
-    The CPU reconstructs pi_0 as one minus the sum of the stored weights in their
-    dtype, without clamping. Weighted sums use double precision before the final cast.
+    Both backends reconstruct pi_0 in the input dtype without clamping. CPU weighted
+    sums use double precision. CUDA uses the input dtype and may contract multiply-adds.
+
+    CUDA is asynchronous. All arrays must be on the same device. The caller must
+    ensure simplex_id is in [-1, S) and simplices in [0, N). Invalid device indices
+    are unchecked and may read out of bounds. Use matching raster and mesh data.
+    Order and keep inputs and supplied out alive until the stream finishes.
     """
     _reject_grad("simplex_id", simplex_id)
     _reject_grad("bary", bary)
     _reject_grad("simplices", simplices)
     _reject_grad("values", values)
     if out is None:
-        _check_allocation("interpolate", channel_axis, simplex_id, bary, simplices, values)
+        _check_allocation(
+            "interpolate",
+            channel_axis,
+            simplex_id,
+            bary,
+            simplices,
+            values,
+            cuda_enabled=_core.cuda_enabled,
+        )
         # Slice so the binding can report an invalid rank even for scalar values.
         channels: tuple[int, ...] = values.shape[1:2]
         shape = (
             (*channels, *simplex_id.shape) if channel_axis == 0 else (*simplex_id.shape, *channels)
         )
         out = _empty(values, shape)
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.interpolate(

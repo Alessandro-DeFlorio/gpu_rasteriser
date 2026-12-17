@@ -1,5 +1,6 @@
 """Native CPU interpolation against the independent NumPy pilot (ADR 0015)."""
 
+import dataclasses
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -311,7 +312,7 @@ def test_other_dlpack_framework(inputs: Inputs) -> None:
     np.testing.assert_array_equal(mixed, expected)
 
 
-def test_reject_cuda(inputs: Inputs) -> None:
+def test_reject_mixed_devices_before_allocation(inputs: Inputs) -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
@@ -324,8 +325,9 @@ def test_reject_cuda(inputs: Inputs) -> None:
                 tetvox.interpolate(*mixed)
         with pytest.raises(TypeError):
             tetvox.interpolate(cast(Array, DLPackArray(gpu[0])), *inputs[1:])
-        with pytest.raises(TypeError):
-            tetvox.interpolate(*gpu)
+        if not tetvox.cuda_enabled:
+            with pytest.raises(TypeError):
+                tetvox.interpolate(*gpu)
         empty.assert_not_called()
     out = np.full((3, 2), 7.0)
     with pytest.raises(TypeError):
@@ -335,3 +337,63 @@ def test_reject_cuda(inputs: Inputs) -> None:
     with pytest.raises(TypeError):
         tetvox.interpolate(*inputs, out=cuda_out)
     np.testing.assert_array_equal(cuda_out.cpu().numpy(), 7)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_output_ranges(dtype: type[np.floating]) -> None:
+    ids = np.array([0, 0, 0], np.int32)
+    bary = np.array([[0.0], [0.25], [0.5]], dtype)
+    simplices = np.array([[0, 1]], np.int32)
+    storage = np.arange(9, dtype=dtype).reshape(9, 1)
+    values = storage[3:6]
+    original = storage.copy()
+    for offset in (1, 3, 5):
+        with pytest.raises(ValueError, match="overlap"):
+            tetvox.interpolate(ids, bary, simplices, values, out=storage[offset : offset + 3])
+        np.testing.assert_array_equal(storage, original)
+    for out in (storage[:3], storage[6:]):
+        assert tetvox.interpolate(ids, bary, simplices, values, out=out) is out
+        np.testing.assert_array_equal(out[:, 0], [3, 3.25, 3.5])
+    assert tetvox.interpolate(ids[:0], bary[:0], simplices, values, out=values[:0]).size == 0
+
+    # Aliased arrays are still invalid when the scatter uses separate double scratch.
+    before = values.copy()
+    with pytest.raises(ValueError, match="overlap"):
+        tetvox.interpolate_vjp_values(ids, bary, simplices, values, num_vertices=3, out=values)
+    with pytest.raises(ValueError, match="overlap"):
+        tetvox.interpolate_vjp_bary(ids, simplices, values, bary, out=values)
+    np.testing.assert_array_equal(values, before)
+
+
+def test_output_overlaps_integer_inputs() -> None:
+    ids = np.array([0, -1], np.int32)
+    simplices = np.array([[0, 1]], np.int32)
+    bary = np.zeros((2, 1), np.float32)
+    values = np.ones_like(bary)
+    for source in (ids, simplices, bary):
+        before = source.copy()
+        with pytest.raises(ValueError, match="overlap"):
+            tetvox.interpolate(
+                ids, bary, simplices, values, out=source.view(np.float32).reshape(2, 1)
+            )
+        np.testing.assert_array_equal(source, before)
+
+
+@pytest.mark.parametrize("name", [field.name for field in dataclasses.fields(tetvox.SimplexSetup)])
+def test_geometry_outputs_disjoint_from_whole_setup(name: str) -> None:
+    # Reuse the same bytes across different dtypes, even for setup fields an op never reads.
+    simplices = np.array([[0, 1]], np.int32)
+    setup = tetvox.setup_simplices(np.array([[0.0], [1.0]]), simplices)
+    original = getattr(setup, name)
+    out = np.full((1, 2, 1), 7.0)
+    alias = out.view(original.dtype).ravel()[: original.size].reshape(original.shape)
+    alias[...] = original
+    setup = dataclasses.replace(setup, **{name: alias})
+    before = out.tobytes()
+    ids = np.empty(0, np.int32)
+    bary = np.empty((0, 1))
+    with pytest.raises(ValueError, match="overlap"):
+        tetvox.simplex_moments(setup, ids, bary, bary, out=out)
+    with pytest.raises(ValueError, match="overlap"):
+        tetvox.vertex_grad(setup, simplices, np.zeros_like(out), num_vertices=2, out=out[0])
+    assert out.tobytes() == before

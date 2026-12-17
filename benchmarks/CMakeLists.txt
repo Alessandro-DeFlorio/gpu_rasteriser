@@ -1,5 +1,4 @@
-# The K3 launcher benchmark (ADR 0010 D4, ADR 0013; docs/knowledge/rasteriser-cuda.md). Built only
-# with TETVOX_BUILD_BENCHMARKS; not installed.
+# CUDA benchmarks (ADR 0013 and ADR 0017). Built only with TETVOX_BUILD_BENCHMARKS.
 if(NOT TETVOX_CUDA_ENABLED)
   message(FATAL_ERROR "TETVOX_BUILD_BENCHMARKS needs TETVOX_ENABLE_CUDA=ON")
 endif()
@@ -11,6 +10,8 @@ string(REPLACE "\\" "\\\\" repository_path "${PROJECT_SOURCE_DIR}")
 string(REPLACE "\"" "\\\"" repository_path "${repository_path}")
 configure_file(repository.hpp.in repository.hpp @ONLY)
 
-add_executable(k3_launchers k3_launchers.cu)
-target_include_directories(k3_launchers PRIVATE "${PROJECT_SOURCE_DIR}/csrc/src" "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(k3_launchers PRIVATE tetvox_core ZLIB::ZLIB)
+foreach(benchmark IN ITEMS k3_launchers interpolation)
+  add_executable(${benchmark} ${benchmark}.cu)
+  target_include_directories(${benchmark} PRIVATE "${PROJECT_SOURCE_DIR}/csrc/src" "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(${benchmark} PRIVATE tetvox_core ZLIB::ZLIB)
+endforeach()

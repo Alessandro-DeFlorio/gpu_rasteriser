@@ -29,6 +29,15 @@ inline void check_connectivity_counts(int64_t num_vertices, int64_t num_simplice
   }
 }
 
+// All counts are nonnegative here. Both element offsets and byte sizes must fit in ptrdiff_t.
+template <class V>
+void check_size(int64_t rows, int64_t columns) {
+  constexpr int64_t max_elements = static_cast<int64_t>(PTRDIFF_MAX / sizeof(V));
+  if (columns != 0 && rows > max_elements / columns) {
+    throw std::invalid_argument("array size overflow");
+  }
+}
+
 // The host checks of setup_simplices (ADR 0008, 0009).
 template <Real T, std::size_t D>
 void check_setup_arguments(const MeshView<T, D>& mesh, int snap_bits) {

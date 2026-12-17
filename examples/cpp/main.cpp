@@ -1,6 +1,6 @@
 // Minimal consumer of the installed tetvox C++ package (ADR 0004): reports the build, then
 // rasterises a Kuhn cube in 1D, 2D and 3D. Check ownership, interpolation and gradients on
-// the CPU and compare all six CUDA raster operations with the CPU in a CUDA build.
+// the CPU. In a CUDA build compare the raster and interpolate the coordinate field on device.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -47,9 +47,14 @@ class DeviceBuffer {
 
   T* get() const { return static_cast<T*>(data_); }
 
-  bool matches(const std::vector<T>& expected) const {
+  std::vector<T> download() const {
     std::vector<T> host(bytes_ / sizeof(T));
     check(cudaMemcpy(host.data(), data_, bytes_, cudaMemcpyDeviceToHost));
+    return host;
+  }
+
+  bool matches(const std::vector<T>& expected) const {
+    const auto host = download();
     return host.size() == expected.size() && std::memcmp(host.data(), expected.data(), bytes_) == 0;
   }
 
@@ -61,6 +66,8 @@ class DeviceBuffer {
 
 // Side of the cube [0, side]^D, in voxels.
 constexpr int64_t side = 3;
+// Absolute tolerance for the float fields and reductions over this small cube.
+constexpr float kTol = 1e-5f;
 
 // The D! simplices of the Kuhn triangulation of a cube: for each order of the axes, the path from
 // vertex 0 to vertex 2^D − 1 adding one axis bit at a time. Vertex i sits at side · (bits of i).
@@ -100,7 +107,6 @@ bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
                          const tetvox::ConnectivityView<D>& connectivity,
                          tetvox::GridShape<D> shape, const std::vector<float>& positions,
                          const std::vector<int32_t>& simplex_id, const std::vector<float>& bary) {
-  constexpr float kTol = 1e-5f;
   constexpr int64_t channels = 2;
   constexpr auto layout = tetvox::ChannelLayout::last;
   constexpr float slope[channels][3] = {{0.25f, -0.5f, 0.125f}, {-0.125f, 0.25f, 0.5f}};
@@ -283,6 +289,8 @@ bool rasterize_kuhn_cube() {
       num, n.get(), c.get(), f.get(), scale.get(), lo.get(), hi.get(), device_status.get()};
   DeviceBuffer<int32_t> ids(voxels), located(voxels), counts(voxels);
   DeviceBuffer<float> weights(bary.size()), chained(bary.size());
+  DeviceBuffer<float> coordinates(voxels * D);
+  const tetvox::ConnectivityView<D> device_connectivity{indices.get(), num_vertices, num};
 
   cudaStream_t stream;
   check(cudaStreamCreate(&stream));
@@ -292,6 +300,9 @@ bool rasterize_kuhn_cube() {
   tetvox::cuda::barycentrics(device_setup, shape, located.get(), chained.get(), stream);
   tetvox::cuda::rasterize(device_setup, shape, ids.get(), weights.get(), stream);
   tetvox::cuda::count_claims(device_setup, shape, counts.get(), stream);
+  // Taking the vertex positions as values must reproduce each owned voxel's coordinates.
+  tetvox::cuda::interpolate(ids.get(), weights.get(), device_connectivity, vertices.get(), voxels,
+                            D, tetvox::ChannelLayout::first, coordinates.get(), stream);
   check(cudaStreamSynchronize(stream));
   check(cudaStreamDestroy(stream));
 
@@ -302,10 +313,22 @@ bool rasterize_kuhn_cube() {
                      f.matches(fractions) && scale.matches(bary_scale) && lo.matches(box_lo) &&
                      hi.matches(box_hi) && located.matches(simplex_id) && chained.matches(bary) &&
                      ids.matches(simplex_id) && weights.matches(bary) && counts.matches(claims);
-  std::printf("tetvox: %zuD CUDA outputs %s the CPU bit for bit\n", D,
+  std::printf("tetvox: %zuD CUDA raster outputs %s the CPU bit for bit\n", D,
               match ? "match" : "differ from");
   if (!match) {
     return false;
+  }
+  const auto field = coordinates.download();
+  for (int64_t i = 0; i < voxels; ++i) {
+    int64_t rest = i;
+    for (std::size_t d = D; d > 0; --d) {
+      const float expected = simplex_id[i] < 0 ? 0.0f : static_cast<float>(rest % (side + 1));
+      if (!(std::abs(field[(d - 1) * voxels + i] - expected) <= kTol)) {
+        std::printf("tetvox: %zuD CUDA coordinate interpolation failed\n", D);
+        return false;
+      }
+      rest /= side + 1;
+    }
   }
 #endif
 

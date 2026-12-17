@@ -51,7 +51,8 @@ void count_claims(const SimplexSetupView<T, D>& s, GridShape<D> shape, int32_t* 
 // Interpolate values (num_vertices, num_channels) on a full raster or a selection of samples.
 // simplex_id (num_samples) and bary (num_samples, D) must describe the same samples in order.
 // field is (num_samples, num_channels) for last or (num_channels, num_samples) for first.
-// Storage must be disjoint from inputs. Unowned samples (-1) give zeros. Empty arrays are valid.
+// For ops 7–11, overlap of any nonempty output with any input (including setup arrays) throws
+// before writes. Unowned samples (-1) give zeros. Empty arrays are valid.
 // Checks counts, size products, layout, connectivity and owner ranges before writing.
 template <Real T, std::size_t D>
 void interpolate(const int32_t* simplex_id, const T* bary, const ConnectivityView<D>& connectivity,

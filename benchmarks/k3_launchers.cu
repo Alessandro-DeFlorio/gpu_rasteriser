@@ -12,12 +12,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <filesystem>
 #include <iterator>
 #include <memory>
-#include <numeric>
-#include <optional>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -25,9 +21,7 @@
 
 #include "cuda_common.cuh"
 #include "k3_launchers.cuh"
-#include "meshes.hpp"
-#include "npz.hpp"
-#include "repository.hpp"
+#include "measure.cuh"
 #include "tetvox/cpu.hpp"
 #include "tetvox/cuda.hpp"
 #include "tetvox/types.hpp"
@@ -35,7 +29,24 @@
 namespace {
 
 namespace k3 = tetvox::cuda::detail;
+using bench::adult_atlas;
+using bench::cpu_reference;
+using bench::cpu_setup;
+using bench::DeviceArray;
+using bench::dtype_name;
+using bench::EventTimer;
+using bench::for_each_round;
+using bench::HostSetup;
+using bench::load_samseg_mesh;
 using bench::Mesh;
+using bench::num_voxels;
+using bench::Raster;
+using bench::repetitions;
+using bench::Stats;
+using bench::summarize;
+using bench::template_shape;
+using bench::to_double;
+using bench::warm_up_repetitions;
 using tetvox::GridShape;
 using tetvox::Real;
 using tetvox::SimplexSetupView;
@@ -48,24 +59,11 @@ using WideLauncher = k3::SimplexBatchLauncher<k3::batch_threads, wide_batch_simp
 
 // ---- Constants of the measurement ----
 
-// Timed repetitions per case and untimed ones before them (the first launch of a kernel in a
-// process loads its module, docs/knowledge/rasteriser-cuda.md).
-constexpr int repetitions = 60;
-constexpr int warm_up_repetitions = 5;
-// The untimed repetitions go on for at least this long, so that an idle GPU or CPU reaches its
-// working clock before the first timed one (the laptop GPU idles at 180 MHz).
-constexpr double min_warm_up_ms = 1000.0;
-// Seed of the order in which we time the clears and the full ops. Any value does.
-constexpr uint64_t order_seed = 13;
 // The deformation loop of examples/python/deformation_loop.py: steps per loop, timed loops per
 // run and untimed ones.
 constexpr int loop_steps = 100;
 constexpr int loop_rounds = 5;
 constexpr int loop_warm_up_rounds = 1;
-
-// Byte written over the outputs before a checked call, so that a voxel the op leaves unwritten
-// shows.
-constexpr int poison_byte = 0x5A;
 
 // Cell size in voxels and jitter of the jittered grids, as in tests/test_raster.py.
 constexpr double jittered_cell = 4.0;
@@ -89,64 +87,6 @@ constexpr int64_t scaled_extent = 256;
 constexpr int64_t coarse_cells[] = {1, 2};
 constexpr int64_t coarse_extent = 256;
 
-// ---- Device and host storage ----
-
-template <class V>
-class DeviceArray {
- public:
-  explicit DeviceArray(int64_t count) : count_(count) { k3::check(cudaMalloc(&data_, bytes())); }
-  explicit DeviceArray(const std::vector<V>& host)
-      : DeviceArray(static_cast<int64_t>(host.size())) {
-    k3::check(cudaMemcpy(data_, host.data(), bytes(), cudaMemcpyHostToDevice));
-  }
-  ~DeviceArray() { cudaFree(data_); }
-  DeviceArray(const DeviceArray&) = delete;
-  DeviceArray& operator=(const DeviceArray&) = delete;
-
-  V* get() const { return static_cast<V*>(data_); }
-  int64_t count() const { return count_; }
-  void poison() const { k3::check(cudaMemset(data_, poison_byte, bytes())); }
-  std::vector<V> download() const {
-    std::vector<V> host(static_cast<std::size_t>(count_));
-    k3::check(cudaMemcpy(host.data(), data_, bytes(), cudaMemcpyDeviceToHost));
-    return host;
-  }
-
- private:
-  std::size_t bytes() const { return static_cast<std::size_t>(count_) * sizeof(V); }
-
-  void* data_ = nullptr;
-  int64_t count_;
-};
-
-template <Real T, std::size_t D>
-struct HostSetup {
-  explicit HostSetup(int64_t n)
-      : normals(n * (D + 1) * D),
-        offsets(n * (D + 1)),
-        fractions(n * (D + 1)),
-        bary_scale(n),
-        box_lo(n * D),
-        box_hi(n * D),
-        status(n) {}
-
-  SimplexSetupView<T, D> view() {
-    return {static_cast<int64_t>(status.size()),
-            normals.data(),
-            offsets.data(),
-            fractions.data(),
-            bary_scale.data(),
-            box_lo.data(),
-            box_hi.data(),
-            status.data()};
-  }
-
-  std::vector<int64_t> normals, offsets;
-  std::vector<T> fractions, bary_scale;
-  std::vector<int64_t> box_lo, box_hi;
-  std::vector<tetvox::SimplexStatus> status;
-};
-
 template <Real T, std::size_t D>
 struct DeviceSetup {
   explicit DeviceSetup(const HostSetup<T, D>& host)
@@ -169,22 +109,6 @@ struct DeviceSetup {
   DeviceArray<tetvox::SimplexStatus> status;
 };
 
-template <Real T, std::size_t D>
-HostSetup<T, D> cpu_setup(const Mesh<T, D>& mesh) {
-  HostSetup<T, D> setup(mesh.num_simplices());
-  tetvox::cpu::setup_simplices(mesh.view(), tetvox::default_snap_bits, setup.view());
-  return setup;
-}
-
-template <std::size_t D>
-int64_t num_voxels(const GridShape<D>& shape) {
-  int64_t voxels = 1;
-  for (const int64_t extent : shape) {
-    voxels *= extent;
-  }
-  return voxels;
-}
-
 template <std::size_t D>
 GridShape<D> cube_shape(int64_t extent) {
   GridShape<D> shape{};
@@ -201,30 +125,9 @@ std::string to_string(const GridShape<D>& shape) {
   return text;
 }
 
-template <Real T>
-const char* dtype_name() {
-  return sizeof(T) == sizeof(float) ? "float32" : "float64";
-}
-
-// The outputs of rasterize on the host.
-template <Real T>
-struct Raster {
-  std::vector<int32_t> simplex_id;
-  std::vector<T> bary;
-};
-
 template <class V>
 bool same_bits(const std::vector<V>& a, const std::vector<V>& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(V)) == 0;
-}
-
-// rasterize of the CPU backend: the reference of every comparison.
-template <Real T, std::size_t D>
-Raster<T> cpu_reference(HostSetup<T, D>& setup, const GridShape<D>& shape) {
-  const auto voxels = static_cast<std::size_t>(num_voxels(shape));
-  Raster<T> out{std::vector<int32_t>(voxels), std::vector<T>(voxels * D)};
-  tetvox::cpu::rasterize(setup.view(), shape, out.simplex_id.data(), out.bary.data());
-  return out;
 }
 
 // ---- Check mode ----
@@ -345,88 +248,12 @@ bool run_check(cudaStream_t stream) {
 
 // ---- Time mode ----
 
-struct Stats {
-  double min;
-  double median;
-  double p95;
-};
-
-Stats summarize(std::vector<double> samples) {
-  std::sort(samples.begin(), samples.end());
-  const std::size_t n = samples.size();
-  const auto p95_rank = static_cast<std::size_t>(std::ceil(0.95 * static_cast<double>(n)));
-  return {samples.front(), 0.5 * (samples[(n - 1) / 2] + samples[n / 2]), samples[p95_rank - 1]};
-}
-
-// Milliseconds on the device between two events recorded on the stream around the work a call
-// queues. A call's waits are included.
-class EventTimer {
- public:
-  explicit EventTimer(cudaStream_t stream) : stream_(stream) {
-    k3::check(cudaEventCreate(&start_));
-    k3::check(cudaEventCreate(&stop_));
-  }
-  ~EventTimer() {
-    cudaEventDestroy(start_);
-    cudaEventDestroy(stop_);
-  }
-  EventTimer(const EventTimer&) = delete;
-  EventTimer& operator=(const EventTimer&) = delete;
-
-  template <class Call>
-  double operator()(const Call& call) const {
-    k3::check(cudaEventRecord(start_, stream_));
-    call();
-    k3::check(cudaEventRecord(stop_, stream_));
-    k3::check(cudaEventSynchronize(stop_));
-    float ms = 0;
-    k3::check(cudaEventElapsedTime(&ms, start_, stop_));
-    return ms;
-  }
-
- private:
-  cudaStream_t stream_;
-  cudaEvent_t start_{};
-  cudaEvent_t stop_{};
-};
-
 template <class Call>
 double host_ms(const Call& call) {
   const auto start = std::chrono::steady_clock::now();
   call();
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
       .count();
-}
-
-// Runs run(v, timed) once per round for every variant v in [0, variants), in a new random order
-// each round, so that no variant always follows the same one and drift of the clocks and of the
-// temperature spreads over all of them. The warm-up rounds, at least `warm_up_rounds` and
-// min_warm_up_ms long, pass timed = false.
-template <class Run>
-void for_each_round(std::size_t variants, int warm_up_rounds, int rounds, const Run& run) {
-  std::mt19937_64 rng(order_seed);
-  std::vector<std::size_t> order(variants);
-  std::iota(order.begin(), order.end(), std::size_t{0});
-  const auto start = std::chrono::steady_clock::now();
-  const auto warm = [&] {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-               .count() >= min_warm_up_ms;
-  };
-  int warm_up_done = 0;
-  for (int round = 0; round < rounds;) {
-    const bool timed = warm_up_done >= warm_up_rounds && warm();
-    for (std::size_t i = variants; i > 1; --i) {
-      std::swap(order[i - 1], order[rng() % i]);
-    }
-    for (const std::size_t v : order) {
-      run(v, timed);
-    }
-    if (timed) {
-      ++round;
-    } else {
-      ++warm_up_done;
-    }
-  }
 }
 
 void print_stats(const Stats& stats) {
@@ -546,30 +373,6 @@ void time_loop(const std::string& name, const Mesh<T, D>& start,
   std::printf("\n");
 }
 
-// The tetrahedral mesh of a samseg .npz file of the repository, or nothing, with a message, when
-// the file is not there (atlases/ and data/ are local only, ADR 0003).
-std::optional<Mesh<float, 3>> load_samseg_mesh(const std::string& relative) {
-  const std::filesystem::path file = std::filesystem::path(bench::repository) / relative;
-  if (!std::filesystem::exists(file)) {
-    std::printf("\nskipped: %s not found\n", file.c_str());
-    return std::nullopt;
-  }
-  return Mesh<float, 3>{bench::read_npz_array<float>(file, "positions").data,
-                        bench::read_npz_array<int32_t>(file, "tetrahedra").data};
-}
-
-// The smallest grid holding every vertex: floor(max) + 1 voxels per axis (the template grid of a
-// samseg atlas; examples/python/_common.py).
-template <std::size_t D>
-GridShape<D> template_shape(const std::vector<float>& positions) {
-  GridShape<D> shape{};
-  for (std::size_t i = 0; i < positions.size(); ++i) {
-    const auto extent = static_cast<int64_t>(std::floor(positions[i])) + 1;
-    shape[i % D] = std::max(shape[i % D], extent);
-  }
-  return shape;
-}
-
 // The mesh stretched along each axis so that its template grid becomes `shape`.
 Mesh<float, 3> scaled_to(Mesh<float, 3> mesh, const GridShape<3>& shape) {
   const GridShape<3> from = template_shape<3>(mesh.positions);
@@ -578,11 +381,6 @@ Mesh<float, 3> scaled_to(Mesh<float, 3> mesh, const GridShape<3>& shape) {
     mesh.positions[i] = static_cast<float>(mesh.positions[i] * factor);
   }
   return mesh;
-}
-
-// The same mesh with float64 positions.
-Mesh<double, 3> to_double(const Mesh<float, 3>& mesh) {
-  return {std::vector<double>(mesh.positions.begin(), mesh.positions.end()), mesh.simplices};
 }
 
 Mesh<float, 2> jittered_plane(int64_t leg) {
@@ -597,7 +395,6 @@ Mesh<float, D> coarse_mesh(int64_t cells, int64_t extent) {
   return bench::kuhn_grid<float, D>(cells, cell, jitter_fraction * cell);
 }
 
-const char* const adult_atlas = "atlases/adult_template/atlas_adult.npz";
 const char* const mcrib_start = "data/samseg_runs/mcrib_sub-001_ses-1mo/mesh_start.npz";
 const char* const mcrib_final = "data/samseg_runs/mcrib_sub-001_ses-1mo/mesh_final.npz";
 
