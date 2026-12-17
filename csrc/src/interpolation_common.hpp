@@ -1,4 +1,5 @@
-// Host checks and per-sample bodies shared by CPU and CUDA interpolation (ADRs 0015 and 0017).
+// Host checks shared by CPU and CUDA interpolation, and the per-sample bodies of the CPU ops
+// (ADRs 0015 and 0017). The CUDA kernels are in interpolation_cuda.cu.
 #pragma once
 
 #include <initializer_list>
@@ -103,19 +104,30 @@ struct InterpolateSample {
   }
 };
 
-// Only the CPU also validates the contents of the connectivity and owner arrays.
-template <Real Accum, Real T, std::size_t D>
-InterpolateSample<T, D, Accum> make_interpolator(const int32_t* simplex_id, const T* bary,
-                                                 const ConnectivityView<D>& connectivity,
-                                                 const T* values, int64_t num_samples,
-                                                 int64_t num_channels, ChannelLayout layout,
-                                                 T* field) {
+// The host checks of op 7 on both backends. Only the CPU also validates the contents of the
+// connectivity and owner arrays.
+template <Real T, std::size_t D>
+ChannelStrides check_interpolate(const int32_t* simplex_id, const T* bary,
+                                 const ConnectivityView<D>& connectivity, const T* values,
+                                 int64_t num_samples, int64_t num_channels, ChannelLayout layout,
+                                 const T* field) {
   const auto sample = check_interpolation(connectivity, num_samples, num_channels, layout);
   check_disjoint({field, num_samples, num_channels},
                  {{simplex_id, num_samples},
                   {bary, num_samples, D},
                   {connectivity.simplices, connectivity.num_simplices, D + 1},
                   {values, connectivity.num_vertices, num_channels}});
+  return sample;
+}
+
+template <Real Accum, Real T, std::size_t D>
+InterpolateSample<T, D, Accum> make_interpolator(const int32_t* simplex_id, const T* bary,
+                                                 const ConnectivityView<D>& connectivity,
+                                                 const T* values, int64_t num_samples,
+                                                 int64_t num_channels, ChannelLayout layout,
+                                                 T* field) {
+  const auto sample = check_interpolate(simplex_id, bary, connectivity, values, num_samples,
+                                        num_channels, layout, field);
   return {simplex_id, bary, connectivity.simplices, values, num_channels, sample, field};
 }
 
@@ -149,10 +161,10 @@ ChannelStrides check_vjp_values(const int32_t* simplex_id, const T* bary,
   return sample;
 }
 
-// Op 9 for one sample: D dot products of values[m] - values[0] with the upstream vector, in
-// local corner order. The CPU widens to Accum = double before differencing. CUDA uses
-// Accum = T (ADR 0017). The whole upstream vector is tested once. Individual zero components
-// of an active sample still multiply their values, so nonfinite values propagate.
+// Op 9 for one sample on the CPU: D dot products of values[m] - values[0] with the upstream
+// vector, in local corner order, widened to Accum = double before differencing. The whole
+// upstream vector is tested once. Individual zero components of an active sample still
+// multiply their values, so nonfinite values propagate.
 template <Real T, std::size_t D, Real Accum>
 struct VjpBarySample {
   const int32_t* simplex_id;
@@ -187,18 +199,28 @@ struct VjpBarySample {
   }
 };
 
-// Only the CPU also validates the contents of the connectivity and owner arrays.
-template <Real Accum, Real T, std::size_t D>
-VjpBarySample<T, D, Accum> make_vjp_bary(const int32_t* simplex_id,
-                                         const ConnectivityView<D>& connectivity, const T* values,
-                                         const T* grad_field, int64_t num_samples,
-                                         int64_t num_channels, ChannelLayout layout, T* grad_bary) {
+// The host checks of op 9 on both backends. Only the CPU also validates the contents of the
+// connectivity and owner arrays.
+template <Real T, std::size_t D>
+ChannelStrides check_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& connectivity,
+                              const T* values, const T* grad_field, int64_t num_samples,
+                              int64_t num_channels, ChannelLayout layout, const T* grad_bary) {
   const auto sample = check_interpolation(connectivity, num_samples, num_channels, layout);
   check_disjoint({grad_bary, num_samples, D},
                  {{simplex_id, num_samples},
                   {connectivity.simplices, connectivity.num_simplices, D + 1},
                   {values, connectivity.num_vertices, num_channels},
                   {grad_field, num_samples, num_channels}});
+  return sample;
+}
+
+template <Real Accum, Real T, std::size_t D>
+VjpBarySample<T, D, Accum> make_vjp_bary(const int32_t* simplex_id,
+                                         const ConnectivityView<D>& connectivity, const T* values,
+                                         const T* grad_field, int64_t num_samples,
+                                         int64_t num_channels, ChannelLayout layout, T* grad_bary) {
+  const auto sample = check_vjp_bary(simplex_id, connectivity, values, grad_field, num_samples,
+                                     num_channels, layout, grad_bary);
   return {simplex_id, connectivity.simplices, values, grad_field, num_channels, sample, grad_bary};
 }
 

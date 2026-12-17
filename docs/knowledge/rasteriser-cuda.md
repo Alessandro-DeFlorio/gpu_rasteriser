@@ -16,6 +16,12 @@ ADR 0013 selects the K3 launcher and records the performance trade-offs.
   `std::runtime_error`. The K3 row count has no such limit. `check_launch_size` holds this
   test. An op that queues a memset before its launches calls it first for every launch
   size, so that a failure leaves the output untouched (op 8, ADR 0017).
+- **Whole warps.** `detail::for_each_thread` launches `for_each_thread_kernel<Body>` with the
+  same block size and limit, and calls the body on every thread of the blocks that cover
+  the count, also past it. The body tests its own range. A body that uses warp collectives
+  (`__ballot_sync`, `__shfl_down_sync` with the full mask) needs this, so that all 32 lanes
+  of a tail warp reach them. Blocks hold whole warps (`static_assert`), so thread t of a
+  launch is lane t mod 32. Op 9 uses it for its [lane kernel](#kernel-tuning-of-ops-79).
 - **Shared with the CPU** (`csrc/src/common.hpp`, private, not installed): the host argument
   checks and their messages, `voxel_index`, `row_indices`, `Box`/`clipped_box`, `for_each_in_box`,
   `valid_simplex_id`, `valid_vertex` and `setup_simplex_of` (the per-simplex body of
@@ -519,14 +525,25 @@ value rows for every vertex, and matching IDs and weights, including on gathers.
 The host checks sizes and disjoint storage. Op 7 allocates no scratch, reads no
 device data on the host and performs no stream synchronisation.
 
-The CPU and CUDA implementations share the loop body. Each owned sample reconstructs
-π₀ in the input dtype and gathers D + 1 vertex row pointers once. Indexing the
-connectivity array inside the channel loop caused repeated loads in the generated
-PTX. Hoisting those pointers reduced the 3D float32 kernel to four connectivity
-loads outside the loop. Each of the 128 threads in a block processes one sample.
-Unowned samples write positive zero before any weight or vertex gather.
+The CPU and CUDA backends share the host checks (`check_interpolate` in
+[interpolation_common.hpp](../../csrc/src/interpolation_common.hpp)) and the per-channel
+sum `interpolate_channel`. Since the [kernel tuning](#kernel-tuning-of-ops-79) the CUDA
+kernel `InterpolateLanes` is its own body in
+[interpolation_cuda.cu](../../csrc/src/interpolation_cuda.cu), with the layout and the
+number of lanes per sample as compile-time parameters. Each owned sample reconstructs π₀
+in the input dtype and gathers D + 1 vertex row pointers once. Indexing the connectivity
+array inside the channel loop caused repeated loads in the generated PTX. Hoisting those
+pointers reduced the 3D float32 kernel to four connectivity loads outside the loop.
+Unowned samples write positive zero before any weight or vertex gather. Channels first,
+and channels last below a channel threshold, each of the 128 threads in a block processes
+one sample. Above the threshold several adjacent threads share a sample.
 
 ### Measurements
+
+These are the Phase 3A measurements of the one-thread-per-sample kernel that shared the
+CPU loop body. The [current timings](#public-timings-after-tuning) are lower channels
+last. The widened row is still that kernel, so the benchmark's control no longer differs
+from the public op in the accumulator alone.
 
 The [benchmark](../../benchmarks/interpolation.cu) reuses the K3 timing protocol.
 For each mesh, width and storage dtype it interleaves layouts and arithmetic choices
@@ -563,11 +580,13 @@ With channels first, adjacent threads write adjacent elements at each channel.
 On the adult atlas, native float32 gave a 1.91× speedup over widening with channels
 last and a 5.36× speedup with channels first. Measure the complete cost and backward
 path before choosing a field layout for an application. The comparison excludes
-layout conversions. Cooperative channel processing remains a Phase 3D experiment.
+layout conversions. Cooperative channel processing was a Phase 3D experiment then. The
+[kernel tuning](#kernel-tuning-of-ops-79) brought it forward.
 
 The compiler reported 38, 40, 40 registers in 1D, 2D and 3D for float32 and
-40, 48, 48 for float64. The widened 3D control used 56 registers. All had zero
-stack frame and spill bytes. See the [build procedure](build.md#cuda-interpolation-checks).
+40, 48, 48 for float64 for that kernel. The widened 3D control used 56 registers. All had
+zero stack frame and spill bytes. See the [build procedure](build.md#cuda-interpolation-checks)
+and the [current counts](#registers-after-tuning).
 
 ### Accuracy checks
 
@@ -594,11 +613,13 @@ checks counts, layout, byte sizes and disjoint storage. The work is then queued 
 device read-back and no stream synchronisation. Owner and vertex index ranges are caller
 preconditions. An invalid index makes op 8 add outside its sums.
 
-**Op 8** runs one thread per element k of `grad_field` in memory order, 128 per block.
-Its sample and channel are (k / C, k mod C) for channels last and (k mod M, k / M) for
-channels first. A thread returns for an unowned sample before reading a weight. Otherwise
-it reconstructs π₀ in the input dtype and issues D + 1 `atomicAdd(double)` of
-`double(π_j) · double(u)` into the rows of the owner's vertices.
+**Op 8** runs one thread per term k = i C + c, 128 per block: sample k / C and channel
+k mod C in both layouts. Channels last this is the memory order of `grad_field`. Channels
+first the thread reads element c M + i. Phase 3B used memory order there too, (k mod M,
+k / M), which was twice as slow ([kernel tuning](#kernel-tuning-of-ops-79)). A thread
+returns for an unowned sample before reading a weight. Otherwise it reconstructs π₀ in the
+input dtype and issues D + 1 `atomicAdd(double)` of `double(π_j) · double(u)` into the rows
+of the owner's vertices.
 
 - A float64 call zeroes `grad_values` with `cudaMemsetAsync` and adds into it. A float32
   call takes a zeroed `Temporary<double>` of N × C elements from the default pool and
@@ -614,19 +635,26 @@ it reconstructs π₀ in the input dtype and issues D + 1 `atomicAdd(double)` of
   A float64 call has no narrowing launch but is tested alike, as the ADR words it.
   N C doubles beyond one launch would need over 2 TB.
 
-**Op 9** runs one thread per sample. The body, `VjpBarySample` in
-[interpolation_common.hpp](../../csrc/src/interpolation_common.hpp), is shared with the
-CPU and takes the accumulator as a parameter. The CPU keeps double. CUDA uses the input
-dtype for differences, products and sums, with FMA allowed. It tests the whole upstream
-vector once, hoists the D + 1 vertex row pointers as op 7 does and writes D sums. There
-is no memset and no temporary. With C = 0 the kernel still writes M × D zeros.
+**Op 9** uses the input dtype for differences, products and sums, with FMA allowed. It
+tests the whole upstream vector once, hoists the D + 1 vertex row pointers as op 7 does
+and writes D sums. There is no memset and no temporary. With C = 0 the kernel still
+writes M × D zeros. Phase 3B ran one thread per sample on `VjpBarySample`, the body in
+[interpolation_common.hpp](../../csrc/src/interpolation_common.hpp) shared with the CPU.
+Since the [kernel tuning](#kernel-tuning-of-ops-79) the CUDA kernel is `VjpBaryLanes` in
+[interpolation_cuda.cu](../../csrc/src/interpolation_cuda.cu) and the shared header keeps
+the host checks (`check_vjp_bary`) and the CPU body. One thread per sample remains the
+mapping channels first, in float64, and channels last below 16 channels in float32.
 
 Moving the op 9 body and the op 8 host checks into the shared header left the CPU
-results unchanged. SHA-256 digests of the outputs of CPU ops 7–9 on 240 cases (1D–3D,
+results unchanged, and so did splitting the host checks of ops 7 and 9 from the CPU
+bodies for the tuning. SHA-256 digests of the outputs of CPU ops 7–9 on 240 cases (1D–3D,
 both dtypes and layouts, C in 0, 1, 7 and 44, with `OMP_NUM_THREADS=1`) were identical
-before and after.
+before and after, both times.
 
 ### Gradient measurements
+
+These are the Phase 3B measurements, before the [kernel tuning](#kernel-tuning-of-ops-79).
+See the [current timings](#public-timings-after-tuning).
 
 The [benchmark](../../benchmarks/interpolation.cu) times the two public ops with the
 protocol of the [forward measurements](#measurements): ops and layouts interleaved in
@@ -671,19 +699,19 @@ channels last / first.
   unlikely. Profile both ops in Phase 3D before tuning.
 - Float32 op 8 pays about 0.06 ms per call for its temporary and narrowing launch.
   It shows at one channel and vanishes in the noise at 44.
-- Op 8 is slower channels first from seven channels up, by a factor of two on the
-  atlas. The cause was not profiled. A plausible one: adjacent threads then hold the
-  same channel of neighbouring samples, which often share vertices, so they add to the
-  same sums. Channels last, a warp covers one sample's channels and its addresses
-  differ. This is the tiling question of R6 D8, left to Phase 3D. No candidate was
-  compared here.
-- Op 9 in float32 is faster channels first at 44 channels, like op 7, and slightly
-  slower at seven. Float64 shows no layout effect.
+- Op 8 was slower channels first from two channels up, by a factor of two on the
+  atlas. Adjacent threads then held the same channel of neighbouring samples, which
+  often share vertices, so they added to the same sums. Channels last, a warp covers one
+  sample's channels and its addresses differ. The [kernel tuning](#kernel-tuning-of-ops-79)
+  confirmed this by giving both layouts the same thread order, which removed the gap.
+- Op 9 in float32 was faster channels first at 44 channels, like op 7, and slightly
+  slower at seven. Float64 showed no layout effect.
 
 The compiler reported 20, 22, 22 registers for the float32 scatter in 1D, 2D and 3D,
 22, 24, 26 for float64 and 10 for the narrowing kernel. Op 9 used 48, 48, 48 in float32
 and 48, 48, 52 in float64. All had zero stack frame and spill bytes
-([procedure](build.md#cuda-interpolation-checks)).
+([procedure](build.md#cuda-interpolation-checks)). See the
+[current counts](#registers-after-tuning).
 
 ### Gradient accuracy checks
 
@@ -778,6 +806,330 @@ shown in float32. For float64 the table gives the larger of the two.
 
 `check_vjps` in the test module returns these metrics. Call it from a scratch script
 on the fixtures to refresh the table.
+
+## Kernel tuning of ops 7–9
+
+Tuned 2026-12-17 after Phase 3B, on the GPU and compiler of the tables above. The pass
+changed thread mappings only. The public C++ and Python API, the contracts of ADRs 0015
+and 0017 and every byte of the CPU outputs are unchanged.
+
+### Mappings and dispatch
+
+| Op | Layout | Storage | Channels | Mapping | Launcher |
+|---|---|---|---|---|---|
+| 7 | last | float32 | C ≥ 8 | 4 lanes per sample | `for_each`, 4 M threads |
+| 7 | last | float64 | C ≥ 12 | 2 lanes per sample | `for_each`, 2 M threads |
+| 7 | last | both | fewer | one thread per sample | `for_each` |
+| 7 | first | both | all | one thread per sample | `for_each` |
+| 8 | both | both | all | one thread per term k = i C + c | `for_each` |
+| 9 | last | float32 | C ≥ 16 | 4 lanes per sample, ballot and shuffle tree | `for_each_thread`, 4 M threads |
+| 9 | last | float32 | fewer | one thread per sample | `for_each` |
+| 9 | last | float64 | all | one thread per sample | `for_each` |
+| 9 | first | both | all | one thread per sample | `for_each` |
+
+- **Lanes.** With channels last, one thread per sample reads and writes elements C apart
+  from its neighbours', so each access of a warp is spread over up to 32 cache lines.
+  With K lanes,
+  thread t is lane t mod K of sample t / K and takes channels lane, lane + K, … A warp then
+  holds 32 / K samples and its accesses fall on adjacent elements. `InterpolateLanes` and
+  `VjpBaryLanes` take the layout and K as template parameters. K = 1 is the
+  one-thread-per-sample kernel, so each op has one body.
+- **Thresholds.** `interpolate_dispatch<T>` and `vjp_bary_dispatch<T>` in
+  [interpolation_cuda.cu](../../csrc/src/interpolation_cuda.cu) hold K and the smallest
+  channel count that uses the lanes. They are internal compile-time constants, measured
+  on this one GPU on the adult atlas. Measure again before relying on them on other
+  hardware.
+- **Launch limit.** A lane launch needs K M threads. `use_lanes` falls back to one thread
+  per sample when K M exceeds one launch, 128 (2³¹ − 1) threads, so the largest accepted M
+  is unchanged. The comparison is 64-bit.
+- **Even passes.** `for_each_lane_channel` gives every lane ⌊C / K⌋ passes and then one
+  more to the lanes below C mod K. See the [findings](#findings-of-the-tuning).
+- **Op 7** needs no cooperation between lanes. Threads past the last sample return in
+  `for_each_kernel`. An unowned sample's lanes write its zeros before any gather.
+- **Op 9 with lanes.** Each lane scans its own channels of the upstream vector and stops
+  at the first nonzero. `__ballot_sync` with the full mask collects the votes. The K bits
+  of a sample start at bit `t mod 32 − lane`. A sample is active if any of its bits is
+  set, so one nonzero or NaN component enables every channel of every lane and an
+  entirely zero vector masks nonfinite values (ADR 0015). Active lanes add their terms
+  into D partial sums. `__shfl_down_sync` with the full mask and offsets K / 2, …, 1 then
+  adds them in a fixed tree, and lane 0 writes the D results. The launch covers whole
+  blocks (`for_each_thread`). A thread past the last sample has owner −1, reads nothing,
+  votes zero and takes part in the ballot and every shuffle. The kernel never calls
+  `__activemask` and never returns before the collectives. With K = 1 the ballot, the
+  tree and the range test compile away.
+- **Op 8** maps thread k to sample k / C and channel k mod C in both layouts and reads
+  `grad_field` through the layout's strides. The host checks, the zeroed double sums, the
+  masking rule and the narrowing launch are those of Phase 3B.
+
+### What changes in the results
+
+- **Op 7** evaluates the same expression for each channel in every mapping. All
+  312,802,028 adult field entries were bit-identical to Phase 3B in both dtypes, for
+  every candidate.
+- **Op 8** issues the same atomic updates. Float32 still matches the CPU in every
+  element. Float64 sums in an arbitrary order as before.
+- **Op 9, float32, channels last, C ≥ 16** adds its terms in another order: four
+  interleaved partial sums combined as (s₀ + s₂) + (s₁ + s₃). A launch still repeats bit
+  for bit. On the adult atlas with 44 channels, 5,698,747 of 21,327,411 results differ
+  from Phase 3B in their last bits. The maximum absolute error against the CPU stayed
+  2.384e−7 and the relative L2 error rose from 4.29e−8 to 4.93e−8. The tests' bound of
+  `2 γ_n A + 2 n η` covers any order.
+  - The bits now depend on the layout and on which side of the threshold C lies. They
+    do not depend on M below the launch limit.
+  - A zero result can change sign. Every partial sum starts at +0.0. One thread returns
+    −0.0 when its first product underflows to −0.0 and no later term changes that. A
+    lane whose own products are exact zeros keeps +0.0, and the tree then returns +0.0.
+    The candidate with lanes at one channel showed this on 43,662 adult elements, where
+    the lanes without a channel contribute +0.0. Both zeros are inside the bound.
+  - Four shorter partial sums round less. On 1,024 adult samples with 8,192 channels the
+    maximum error against the CPU fell from 5.1e−4 to 2.1e−4.
+
+### Candidate method
+
+Commit `a6cde9e` holds the harness that compared the candidates,
+`benchmarks/interpolation_candidates.cu` and `.cuh`, built against the Phase 3B kernels.
+The tuning commit removes it again. Restore it with
+`git show a6cde9e:benchmarks/interpolation_candidates.cu`. For one op, mesh, dtype and
+channel count it runs the public op and every candidate in shuffled interleaved rounds
+(`bench::for_each_round`, at least one second of warm-up, 30 or 60 timed rounds, CUDA
+events), poisons the output before each checked launch and counts the elements that
+differ from the public result and between two launches. All candidates had a zero-byte
+stack frame and no spills. The loop variants of the
+[unroll finding](#findings-of-the-tuning) were added to a scratch copy afterwards and
+are not in that commit.
+
+Medians vary by up to about 8 % between harness runs on this laptop, so compare
+candidates within a row.
+
+### Candidate timings
+
+Adult atlas, 7,109,137 samples, median in ms. "Phase 3B" is the public op before the
+tuning and "one thread" the new kernel with K = 1.
+
+**Op 7, float32, channels last.**
+
+| C | Phase 3B | One thread | 2 lanes | 4 lanes | 8 lanes | 16 lanes | 32 lanes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.485 | 0.493 | 1.000 | 1.649 | 2.955 | 4.472 | 8.759 |
+| 4 | 1.229 | 1.063 | 1.180 | 1.803 | 3.137 | 4.816 | 8.834 |
+| 7 | 2.931 | 2.052 | 2.008 | 2.036 | 3.151 | 5.113 | 9.315 |
+| 8 | 3.379 | 2.407 | 1.514 | 1.951 | 3.109 | 5.166 | 9.339 |
+| 16 | 7.071 | 6.397 | 3.060 | 2.454 | 3.615 | 5.705 | 10.385 |
+| 32 | 15.266 | 15.138 | 7.957 | 4.491 | 4.001 | 6.412 | 10.416 |
+| 44 | 22.863 | 20.573 | 9.248 | 4.873 | 5.092 | 7.587 | 12.471 |
+
+The 16- and 32-lane columns come from an earlier run of the same harness, whose 4-lane
+column agreed within 3 % at 44 channels.
+
+**Op 7, float64, channels last.**
+
+| C | Phase 3B | One thread | 2 lanes | 4 lanes | 8 lanes |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0.960 | 0.990 | 1.611 | 3.021 | 5.847 |
+| 4 | 2.011 | 2.018 | 2.424 | 3.226 | 6.231 |
+| 8 | 4.184 | 3.989 | 4.260 | 5.172 | 6.944 |
+| 12 | 6.246 | 6.078 | 5.643 | 6.518 | 9.955 |
+| 16 | 9.087 | 9.157 | 7.133 | 8.034 | 9.713 |
+| 32 | 17.433 | 17.472 | 13.310 | 13.971 | 15.791 |
+| 44 | 24.664 | 25.449 | 18.554 | 19.263 | 22.883 |
+
+**Op 9, float32, channels last.**
+
+| C | Phase 3B | One thread | 2 lanes | 4 lanes | 8 lanes | 16 lanes |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 0.599 | 0.601 | 1.023 | 1.693 | 3.073 | 5.923 |
+| 4 | 1.054 | 1.068 | 1.217 | 1.887 | 3.412 | 6.610 |
+| 8 | 1.758 | 1.778 | 1.547 | 2.149 | 3.620 | 7.000 |
+| 12 | 3.273 | 2.417 | 1.974 | 2.632 | 4.245 | 7.464 |
+| 16 | 5.003 | 4.850 | 3.021 | 2.751 | 4.375 | 7.215 |
+| 32 | 14.795 | 15.746 | 8.275 | 5.240 | 5.427 | 8.298 |
+| 44 | 26.124 | 19.080 | 9.702 | 5.829 | 7.427 | 10.889 |
+
+**Op 9, float64, channels last.**
+
+| C | Phase 3B | One thread | 2 lanes | 4 lanes | 8 lanes | 16 lanes |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 0.991 | 0.991 | 1.754 | 4.089 | 9.965 | 23.745 |
+| 8 | 4.075 | 4.000 | 4.708 | 6.317 | 10.732 | 26.480 |
+| 16 | 8.406 | 8.251 | 8.912 | 10.873 | 15.790 | 29.771 |
+| 32 | 17.721 | 16.544 | 17.822 | 19.807 | 25.466 | 38.687 |
+| 44 | 26.509 | 24.261 | 25.793 | 29.249 | 36.378 | 48.283 |
+
+**Op 9, 1,024 samples of the adult atlas, channels last.**
+
+| Storage | C | Phase 3B | One thread | 2 lanes | 4 lanes | 8 lanes | 16 lanes | 32 lanes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| float32 | 512 | 0.073 | 0.072 | 0.024 | 0.016 | 0.012 | 0.009 | 0.010 |
+| float32 | 8,192 | 1.399 | 1.364 | 0.520 | 0.377 | 0.285 | 0.155 | 0.161 |
+| float64 | 512 | 0.086 | 0.084 | 0.045 | 0.045 | 0.045 | 0.041 | 0.043 |
+| float64 | 8,192 | 1.783 | 1.736 | 1.181 | 0.993 | 0.865 | 0.616 | 0.573 |
+
+**Op 8, channels first.** "Memory order" is the Phase 3B mapping. An a × b tile is a 2D
+block of a samples by b channels, channel-major within the block.
+
+| Storage | C | Memory order | Sample-major | 32 × 4 | 16 × 8 | 8 × 16 | 4 × 32 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| float32 | 1 | 1.868 | 1.868 | 21.254 | 10.844 | 5.517 | 3.211 |
+| float32 | 2 | 3.560 | 2.263 | 21.599 | 10.999 | 5.623 | 3.172 |
+| float32 | 7 | 12.945 | 6.847 | 25.694 | 12.247 | 7.196 | 8.040 |
+| float32 | 16 | 30.615 | 16.071 | 26.834 | 15.667 | 14.779 | 16.467 |
+| float32 | 32 | 66.658 | 33.052 | 33.292 | 32.139 | 30.221 | 33.581 |
+| float32 | 44 | 90.943 | 42.893 | 60.212 | 45.084 | 44.928 | 45.431 |
+| float64 | 7 | 13.434 | 7.526 | 28.123 | 13.730 | 7.449 | — |
+| float64 | 44 | 98.614 | 46.616 | 66.194 | 50.454 | 51.035 | — |
+
+### Findings of the tuning
+
+- **Four lanes are the float32 optimum on the dense atlas**, not 8 or 16. More lanes
+  put fewer samples in a warp and leave lanes idle when C is small. Eight lanes win only
+  near 32 channels (4.0 against 4.5 ms for op 7).
+- **Float64 gains less.** A float64 row of 44 channels spans 5.5 cache lines, so one
+  thread per sample wastes less. Two lanes gain 7 % in op 7 at 12 channels and 27 % at
+  44. In op 9 no lane count won on the dense atlas at any width, so float64 keeps one
+  thread.
+- **Small M was not given its own dispatch.** On 1,024 samples with 8,192 channels 16
+  lanes took 0.155 ms in float32 and 0.616 in float64, against 0.377 for the shipped
+  four lanes and 1.736 for the shipped float64 thread. Choosing K from M would make the
+  bits of op 9 depend on the sample count. This is the rest of R6 D6 and stays open.
+- **Two lanes from 8 to 15 channels in float32** were up to 20 % faster than four
+  (1.5 against 1.9 ms for op 7 at eight channels). One K per op and dtype was kept.
+- **A masked upstream field keeps the gain.** With every second sample's vector zero,
+  four lanes took 5.4 ms against 16.9 for one thread at 44 channels in float32.
+- **Unrolling splits lanes.** nvcc unrolls the channel loop by four. With the loop
+  `for (c = lane; c < C; c += K)` the lanes of a sample have different trip counts when
+  C is not a multiple of K, and whenever those counts straddle a multiple of four
+  (C mod 4K above 3K) some lanes run an unrolled pass while the others run the
+  remainder. The warp diverges and the kernel loses its gain: float32 op 7 with four
+  lanes took 9.5 ms at 45 channels against 5.2 at 44, and float64 with two lanes lost
+  to one thread at 15 channels (9.6 against 8.3 ms). Three fixes were compared, all
+  bit-identical. Median in ms on the adult atlas, channels last.
+
+  | Op, storage, lanes | C | Per-lane bound | `#pragma unroll 1` | Predicated passes | Even passes and a tail |
+  |---|---|---:|---:|---:|---:|
+  | 7, float32, 4 | 13 | 3.154 | 2.804 | 2.475 | 2.539 |
+  | 7, float32, 4 | 16 | 2.511 | 2.530 | 2.617 | 2.542 |
+  | 7, float32, 4 | 44 | 5.155 | 5.860 | 5.458 | 5.350 |
+  | 7, float32, 4 | 45 | 9.478 | 7.834 | 6.679 | 6.754 |
+  | 7, float32, 4 | 47 | 9.624 | 8.008 | 6.938 | 7.029 |
+  | 7, float64, 2 | 15 | 9.611 | 7.173 | 7.399 | 7.304 |
+  | 7, float64, 2 | 44 | 18.680 | 18.776 | 18.775 | 18.697 |
+  | 7, float64, 2 | 47 | 25.400 | 21.385 | 21.005 | 20.683 |
+  | 9, float32, 4 | 16 | 2.833 | 2.803 | 3.162 | 3.077 |
+  | 9, float32, 4 | 29 | 5.669 | 5.168 | 5.260 | 4.883 |
+  | 9, float32, 4 | 44 | 6.012 | 6.917 | 7.035 | 6.529 |
+  | 9, float32, 4 | 45 | 7.767 | 7.065 | 6.870 | 6.663 |
+  | 9, float32, 4 | 47 | 8.243 | 7.529 | 7.226 | 7.380 |
+
+  The kernels use the last column (`for_each_lane_channel`). In float32 it costs about
+  4 % for op 7 and 5 to 9 % for op 9 where the per-lane bound did not diverge, which
+  includes the 44 channels of the adult atlas, and it removes the cliff elsewhere. In
+  float64 it costs nothing. A variant that kept the original loop up to C − C mod K and
+  added the same tail was slower in op 9 and below 16 channels in op 7.
+- **`__restrict__` on the upstream pointer of op 9.** Without it the shipped kernel with
+  one thread per sample was 9 to 14 % slower than the candidate at 11, 13 and 15
+  channels last (3.11 against 2.74 ms at 13). With it they agree (2.75 against 2.79),
+  and the shipped four lanes at 44 channels went from 5 % slower than the per-lane
+  candidate to 7 % faster (6.28 against 6.73 ms), which recovers the cost of the even
+  passes there. The inputs are only read, so the qualifier holds even if they overlap.
+- **Unrolling pragmas did not help one thread per sample** (19.0 and 18.9 ms with
+  `#pragma unroll 4` and `8` against 20.6 at 44 channels).
+- **The range test of a whole-block launch is not free.** With K = 1 and channels first
+  it cost op 9 1.5 ms of 9.4 at 44 channels. The ballot and the lane arithmetic cost
+  nothing measurable. K = 1 therefore launches with `for_each` and compiles the test
+  away.
+- **Run-time strides cost the lane kernels 4 to 9 %.** A kernel taking the layout's
+  strides as fields served both layouts but was slower than the compile-time layout
+  (5.57 against 5.12 ms for op 7).
+- **Op 8 needs no 2D blocks.** Sample-major order in a 1D launch was as fast as the best
+  tile or faster at every width, has no threshold and cannot exceed `gridDim.y`. Tiles
+  with few channels per block were up to eleven times slower at one channel. Channels
+  first is now as fast as channels last. Channels last did not change: its remaining
+  cost is the atomics themselves.
+- **The specialised one-thread kernels are faster than the shared body** at some widths:
+  2.05 against 2.93 ms for float32 op 7 at seven channels last, 2.42 against 3.27 for
+  op 9 at twelve.
+
+### Public timings after tuning
+
+The committed [benchmark](../../benchmarks/interpolation.cu) with the protocol of the
+[Phase 3B measurements](#gradient-measurements), 60 timed rounds. A Phase 3B build
+(`6524858`) and the tuned build ran alternately, twice each. The table gives the first
+run of each. The second agreed within 2 % on every adult median. Errors are against the
+CPU ops.
+
+**Adult template, 44 channels**, 7,109,137 samples. Median in ms before, then median /
+p95 after. Errors are those of the tuned build, the larger of the two layouts.
+
+| Op and storage | Last before | Last after | First before | First after | Max absolute error | Relative L2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 7 float32 | 18.567 | 4.855 / 4.870 | 6.860 | 5.788 / 5.958 | 1.192e−7 | 3.395e−8 |
+| 7 float64 | 24.944 | 18.369 / 23.443 | 18.643 | 17.333 / 22.024 | 3.331e−16 | 5.320e−17 |
+| 8 float32 | 44.642 | 43.121 / 53.076 | 90.472 | 42.574 / 50.776 | 0 | 0 |
+| 8 float64 | 46.432 | 45.260 / 52.210 | 96.834 | 44.858 / 53.421 | 4.690e−12 | 4.689e−15 |
+| 9 float32 | 21.456 | 5.062 / 5.387 | 8.319 | 6.299 / 6.992 | 2.384e−7 | 4.926e−8 |
+| 9 float64 | 28.107 | 27.872 / 31.745 | 27.687 | 27.682 / 31.004 | 4.441e−16 | 2.709e−17 |
+
+- Channels last, float32 op 7 is 3.8 times as fast and op 9 4.2 times. Both are now
+  faster channels last than channels first. Float64 op 7 takes 26 % less time.
+- Op 8 channels first is 2.1 times as fast in both dtypes and equals channels last.
+  Float32 op 8 still matches the CPU in every element.
+- Channels first, float32 op 7 takes 16 % less time and op 9 24 % less, from the kernels
+  with a compile-time layout and restrict pointers.
+- Op 8 channels last and float64 op 9 are unchanged. They are the remaining costs of a
+  44-channel chain.
+- The errors of op 7 and op 8 are those of Phase 3B. Op 9 in float32 channels last kept
+  its maximum and its relative L2 error went from 4.287e−8 to 4.926e−8.
+
+**Synthetic jittered 64³ Kuhn grid**, 262,144 samples. Median in ms, before → after.
+
+| Channels | Op and storage | Last | First |
+|---|---|---:|---:|
+| 1 | 7 float32 | 0.012 → 0.012 | 0.012 → 0.012 |
+| 1 | 7 float64 | 0.029 → 0.028 | 0.029 → 0.028 |
+| 1 | 8 float32 | 0.123 → 0.122 | 0.123 → 0.122 |
+| 1 | 8 float64 | 0.055 → 0.052 | 0.054 → 0.052 |
+| 1 | 9 float32 | 0.017 → 0.017 | 0.017 → 0.017 |
+| 1 | 9 float64 | 0.027 → 0.026 | 0.027 → 0.026 |
+| 7 | 7 float32 | 0.069 → 0.041 | 0.022 → 0.023 |
+| 7 | 7 float64 | 0.111 → 0.110 | 0.108 → 0.107 |
+| 7 | 8 float32 | 0.252 → 0.252 | 0.410 → 0.257 |
+| 7 | 8 float64 | 0.215 → 0.212 | 0.366 → 0.213 |
+| 7 | 9 float32 | 0.037 → 0.038 | 0.039 → 0.030 |
+| 7 | 9 float64 | 0.135 → 0.134 | 0.135 → 0.133 |
+| 44 | 7 float32 | 0.613 → 0.171 | 0.182 → 0.187 |
+| 44 | 7 float64 | 1.031 → 0.846 | 0.840 → 0.836 |
+| 44 | 8 float32 | 1.533 → 1.578 | 2.646 → 1.595 |
+| 44 | 8 float64 | 1.526 → 1.558 | 2.601 → 1.563 |
+| 44 | 9 float32 | 0.697 → 0.272 | 0.297 → 0.285 |
+| 44 | 9 float64 | 1.022 → 1.035 | 0.998 → 1.013 |
+
+- One channel is unchanged: no call there uses lanes, and op 8 has one term per sample
+  in either order.
+- Four rows are 1 to 3 % slower in both runs at 44 channels: float32 op 7 channels first
+  (0.182, 0.179 → 0.187, 0.185), op 8 channels last in both dtypes (1.533, 1.558 →
+  1.578, 1.590 in float32) and float64 op 9 (1.022, 1.028 → 1.035, 1.046). On the adult
+  atlas the same rows were unchanged or faster.
+- Float32 op 9 at seven channels last is bimodal on this grid: 0.037 and 0.030 before,
+  0.038 and 0.041 after, with a p95 between 0.053 and 0.057 in all four runs. It runs
+  one thread per sample before and after.
+- On this grid the float32 error of op 9 channels last at 44 channels fell from 3.815e−6
+  to 1.907e−6 (relative L2 1.258e−7 to 8.217e−8).
+
+### Registers after tuning
+
+`scripts/kernel_stats.py` on the tuned release object, in 1D, 2D and 3D. All 40 kernels
+have a zero-byte stack frame, and ptxas reported no spill stores or loads.
+
+| Kernel | float32 | float64 |
+|---|---|---|
+| `InterpolateLanes`, channels last, one thread | 40, 40, 40 | 40, 40, 48 |
+| `InterpolateLanes`, channels last, lanes (4 or 2) | 40, 40, 40 | 40, 46, 54 |
+| `InterpolateLanes`, channels first | 40, 40, 40 | 40, 40, 48 |
+| `ScatterToVertices` | 22, 22, 24 | 24, 26, 28 |
+| `NarrowSums` | 10 | not used |
+| `VjpBaryLanes`, channels last, one thread | 40, 40, 48 | 44, 48, 56 |
+| `VjpBaryLanes`, channels last, 4 lanes (`for_each_thread_kernel`) | 36, 40, 48 | not built |
+| `VjpBaryLanes`, channels first | 40, 40, 48 | 40, 48, 48 |
 
 ## Error checking of CUDA API calls (internal)
 - CUDA API calls other than launches are checked like launches and raise the same

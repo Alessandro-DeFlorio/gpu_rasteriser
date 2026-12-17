@@ -125,3 +125,7 @@ unchanged.
   longer FP64-compute-bound so `SubWarpCoop16` measured `11.0 ms` vs `18.6 ms` for
   `SampleThread` on `C = 44` `ChannelLayout::last`) remain internal kernel choices to
   profile and tune in Phase 3D / Phase 5 without API or ADR changes.
+- **Status 2026-12-17.** D8 and the dense-raster part of D6 were tuned ahead of
+  Phase 3D, with no change to this contract. See the
+  [kernel tuning](../knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79). Op 8 now
+  runs sample-major in both layouts. D7 and the small-`M` part of D6 remain.

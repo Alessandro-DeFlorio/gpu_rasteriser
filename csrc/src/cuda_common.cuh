@@ -1,6 +1,7 @@
-// Launch helpers of the CUDA backend: error check, one-thread-per-index launches, stream-ordered
-// temporaries, fills and read-backs. Shared by cuda.cu, the K3 launcher (k3_launchers.cuh) and the
-// launcher benchmark (benchmarks/k3_launchers.cu). Private to the library: not installed.
+// Launch helpers of the CUDA backend: error check, one-thread-per-index and whole-warp launches,
+// stream-ordered temporaries, fills and read-backs. Shared by cuda.cu, the K3 launcher
+// (k3_launchers.cuh) and the launcher benchmark (benchmarks/k3_launchers.cu). Private to the
+// library: not installed.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -26,6 +27,15 @@ inline constexpr int threads_per_block = 128;
 // Most blocks of one launch: the largest first dimension of a grid of thread blocks (2^31 − 1 on
 // every compute capability; CUDA C++ Programming Guide, "Compute Capabilities").
 inline constexpr int64_t max_blocks = INT32_MAX;
+// Most threads of one launch of the one-thread-per-index kernels.
+inline constexpr int64_t max_launch_items = max_blocks * threads_per_block;
+
+// Threads of a warp, and the mask naming all of them in a warp collective (CUDA C++ Programming
+// Guide, "Warp Shuffle Functions"). Blocks hold whole warps, so the lane of thread t of a launch
+// is t mod warp_size.
+inline constexpr int warp_size = 32;
+inline constexpr unsigned full_warp = 0xffffffffu;
+static_assert(threads_per_block % warp_size == 0);
 
 // Bytes that cudaMemset repeats to fill an output: all bits clear is 0 for integers and reals, all
 // bits set is −1 for int32.
@@ -52,7 +62,7 @@ __global__ void for_each_kernel(int64_t n, Body body) {
 // queues other work before its launches calls this first, so a failure leaves its outputs
 // untouched (ADR 0017).
 inline void check_launch_size(int64_t n) {
-  if (n > max_blocks * threads_per_block) {
+  if (n > max_launch_items) {
     throw std::runtime_error("the work does not fit one CUDA launch (more than 2^31 - 1 blocks)");
   }
 }
@@ -66,6 +76,25 @@ void for_each(int64_t n, const Body& body, cudaStream_t stream) {
   check_launch_size(n);
   const int64_t blocks = 1 + (n - 1) / threads_per_block;
   for_each_kernel<<<static_cast<unsigned int>(blocks), threads_per_block, 0, stream>>>(n, body);
+  check(cudaGetLastError());
+}
+
+// As for_each_kernel, but every thread of the last block also calls body(t) with t >= n. The body
+// tests its own range, so that all lanes of a warp reach the warp collectives it uses.
+template <class Body>
+__global__ void for_each_thread_kernel(Body body) {
+  body(static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x);
+}
+
+// Queues body(t) for every thread t of the whole blocks that cover [0, n).
+template <class Body>
+void for_each_thread(int64_t n, const Body& body, cudaStream_t stream) {
+  if (n <= 0) {
+    return;
+  }
+  check_launch_size(n);
+  const int64_t blocks = 1 + (n - 1) / threads_per_block;
+  for_each_thread_kernel<<<static_cast<unsigned int>(blocks), threads_per_block, 0, stream>>>(body);
   check(cudaGetLastError());
 }
 

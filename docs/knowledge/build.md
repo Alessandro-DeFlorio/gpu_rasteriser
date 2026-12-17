@@ -256,6 +256,83 @@ remain open and none blocks Phase 3C.
   or NaN where a partial sum overflows. The owner has not decided whether the contract
   should state this.
 
+### Ops 7–9 kernel tuning checks
+
+Verified 2026-12-17 on `differentiable-interpolation` at `a6cde9e` plus the
+[tuning](rasteriser-cuda.md#kernel-tuning-of-ops-79) of CUDA ops 7–9. The commands of
+the two blocks above apply, with both CUDA interpolation test files under the sanitizer
+and a separate build directory for the timings and registers.
+
+```bash
+python -m pytest -q -rs tests/test_interpolation_cuda.py tests/test_interpolation_vjp_cuda.py
+scripts/check.sh -rs
+for tool in memcheck initcheck synccheck; do
+  /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 build/cpp/example/tetvox_example
+done
+/usr/local/cuda/bin/compute-sanitizer --tool memcheck --error-exitcode 10 \
+  python -m pytest -q -rs tests/test_interpolation_cuda.py tests/test_interpolation_vjp_cuda.py
+cmake -S . -B build/phase3t -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTETVOX_BUILD_BENCHMARKS=ON -DCMAKE_CUDA_FLAGS="-Xptxas=-v"
+cmake --build build/phase3t --target interpolation
+python scripts/kernel_stats.py build/phase3t/CMakeFiles/tetvox_core.dir/csrc/src/interpolation_cuda.cu.o
+OMP_NUM_THREADS=14 build/phase3t/benchmarks/interpolation
+```
+
+- **Tests.** The two CUDA interpolation files passed 188 tests with four two-GPU skips
+  before the change and 294 with the same skips after it. The 106 new passes are
+  `test_lane_dispatch_boundaries` in both files (channel counts below, at and above
+  each dispatch threshold, with every remainder of C modulo the lane count, on 1, 9
+  and 33 gathered samples with unowned ones) and `test_nonfinite_masking_across_lanes`.
+  The forward boundary test also requires both layouts to return the same bytes. Two
+  existing tests grew: `test_cancellation_and_high_fan_in` has a five-sample case with
+  8,192 cancelling channels, and `test_overlapping_and_adjacent_storage` starts the
+  output inside the last element of every input in turn. The full check passed both
+  installed consumers, all 30 K3 cases at both batch sizes, the Python examples and
+  822 tests with the six two-GPU skips.
+- **CPU results unchanged.** `interpolation_cpu.cpp` is untouched. The shared header
+  `interpolation_common.hpp` now separates the host checks from the CPU bodies. The
+  SHA-256 digests of CPU ops 7–9 on the 240 cases of the Phase 3B block were identical
+  before and after.
+- **Mutations.** Five temporary changes each failed tests and were reverted.
+  - A vote per lane instead of per sample in op 9 failed only
+    `test_nonfinite_masking_across_lanes`.
+  - Dropping the last stage of the shuffle tree failed `test_grid`.
+  - Starting every forward lane at channel 0 failed the forward
+    `test_lane_dispatch_boundaries`.
+  - Reading `grad_field[k]` in op 8 without the layout's strides failed `test_grid`.
+  - Skipping the highest lane of the last, partial pass failed eight forward and one
+    gradient case of `test_lane_dispatch_boundaries`. The gradient test then had one
+    channel count with a partial pass above its threshold. It now has three (17, 18
+    and 19).
+- **Sanitizer.** memcheck, initcheck and synccheck reported zero errors on the installed
+  CUDA consumer. It uses two channels, so it runs the one-thread kernels and the new
+  op 8 order but no lane kernel. The Python tests reach every lane kernel, the ballot
+  and the shuffles. memcheck and synccheck over both CUDA interpolation test files
+  reported zero errors with 294 passes and four skips.
+- **initcheck and asynchrony tests.** initcheck over the same two files also reported
+  zero errors, but two tests failed: `test_asynchronous_stream[values-float32-*]`
+  found `stream.query()` true right after queuing float32 op 8 on a busy stream, also
+  with a busy period 20 times longer. Four `test_async_op_is_queued_on_the_stream`
+  cases of the unchanged rasteriser (`locate`, `rasterize`) fail the same way under
+  initcheck. Each failing op allocates a stream-ordered temporary. Op 7, op 9 and
+  float64 op 8 allocate none and pass. The tool appears to wait for the stream around
+  such allocations (inferred, not looked up). Use memcheck or synccheck for the Python
+  tests, or deselect the asynchrony tests under initcheck.
+- **Registers.** All 40 kernels of `interpolation_cuda.cu` have a zero-byte stack frame
+  and no spills ([counts](rasteriser-cuda.md#registers-after-tuning)). The name filter
+  of `scripts/kernel_stats.py` now also strips the argument list of
+  `for_each_thread_kernel`.
+- **Benchmark.** The Phase 3B binary in `build/phase3b`, built before the change, and
+  the tuned one ran alternately, twice each. The second pair agreed within 2 % on every
+  adult median ([results](rasteriser-cuda.md#public-timings-after-tuning)).
+- **Candidates.** `git show a6cde9e:benchmarks/interpolation_candidates.cu` and `.cuh`
+  restore the harness. Add `interpolation_candidates` to the `foreach` in
+  `benchmarks/CMakeLists.txt` as that commit does. At that commit its public reference
+  is the Phase 3B kernels.
+- **Not repeated.** The isolated serial build without CUDA or OpenMP and the installed
+  C++ probe of the Phase 3B block were not run again. The pass changed no host check
+  and no CPU source.
+
 ## CPU interpolation checks
 
 ### Fused CPU costs

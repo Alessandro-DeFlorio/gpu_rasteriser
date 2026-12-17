@@ -18,7 +18,7 @@ from pathlib import Path
 
 DEFAULT_OBJECT = Path("build/cpp/core/CMakeFiles/tetvox_core.dir/csrc/src/cuda.cu.o")
 # Parts of a demangled kernel name that carry no information in the table.
-NOISE = re.compile(r"^void |tetvox::cuda::|\(anonymous namespace\)::|\(long, .*$")
+NOISE = re.compile(r"^void |\((long, |tetvox::).*$|tetvox::cuda::|\(anonymous namespace\)::")
 
 
 def find_cuobjdump() -> str:

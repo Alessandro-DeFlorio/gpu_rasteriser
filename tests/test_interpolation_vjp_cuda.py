@@ -15,7 +15,13 @@ import pytest
 from conftest import kuhn_grid
 from test_interpolation import ATLAS_SAMPLES, DIMS, SEED
 from test_interpolation_cpu import AXES, DTYPES, Array, DLPackArray, Indices
-from test_interpolation_cuda import REPEATS, native_bound
+from test_interpolation_cuda import (
+    LANE_CHANNELS,
+    LANE_SAMPLES,
+    REPEATS,
+    lane_gather,
+    native_bound,
+)
 from test_interpolation_vjp_cpu import (
     CANCELLATION_SCALE,
     FAN_IN,
@@ -210,6 +216,21 @@ def test_grid(dim: int, dtype: type[np.floating], axis: int, channels: int) -> N
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("axis", AXES)
+@pytest.mark.parametrize("channels", LANE_CHANNELS)
+def test_lane_dispatch_boundaries(dtype: type[np.floating], axis: int, channels: int) -> None:
+    # Too few samples for the aggregate guards. The elementwise interval, the op 9 bound and
+    # the repeated launches still apply.
+    rng = np.random.default_rng(SEED)
+    for samples in LANE_SAMPLES:
+        ids, bary, simplices, vertices = lane_gather(dtype, samples)
+        values = rng.uniform(-1, 1, (vertices, channels)).astype(dtype)
+        grad = rng.uniform(-1, 1, (samples, channels)).astype(dtype)
+        grad[2::3] = 0  # Inactive samples between the active ones of a warp.
+        check_vjps(ids, bary, simplices, values, grad, axis, signal=False)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("axis", AXES)
 def test_slice_and_gather(dtype: type[np.floating], axis: int) -> None:
     positions, simplices = _common.kuhn_grid(2, 3, scale=3, jitter=0.5, seed=SEED)
     setup = tetvox.setup_simplices(positions.astype(dtype), simplices)
@@ -259,7 +280,11 @@ def test_cancellation_and_high_fan_in(dtype: type[np.floating], axis: int) -> No
     check_vjps(ids, bary, simplices, np.ones((2, 3), dtype), grad, axis, signal=False)
     # The same cancellation across channels instead of samples.
     values = np.tile(rng.uniform(-1, 1, (2, half)).astype(dtype), (1, 2))
-    check_vjps(ids[:1], bary[:1], simplices, values, grad[:, 0][None, :], axis, signal=False)
+    across = grad[:, 0][None, :]
+    check_vjps(ids[:1], bary[:1], simplices, values, across, axis, signal=False)
+    # Several samples of that width, one of them inactive, ending inside a warp.
+    rows = np.tile(across, (5, 1)) * np.array([[1], [-2], [0], [0.5], [3]], dtype)
+    check_vjps(ids[:5], bary[:5], simplices, values, rows, axis, signal=False)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -369,6 +394,44 @@ def test_nonfinite_masking(dtype: type[np.floating], axis: int) -> None:
 
 @pytest.mark.parametrize("axis", AXES)
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_nonfinite_masking_across_lanes(dtype: type[np.floating], axis: int) -> None:
+    # At this width float32 op 9 shares a sample between four lanes. The whole upstream
+    # vector must decide, also when its only nonzero component is on another lane than the
+    # nonfinite value. Fifteen samples end inside a warp.
+    channels, high = 24, 23  # Channel 0 is on the first lane and channel 23 on the last.
+    simplices = np.array([[0, 1], [2, 3]], np.int32)
+    values = np.zeros((4, channels), dtype)
+    values[1, 0] = np.inf
+    values[3] = np.arange(1, channels + 1)
+    # Zero vector over infinite data, a nonzero and a NaN far from it, and an unowned sample.
+    ids = np.tile(np.array([0, 0, 1, 1, -1], np.int32), 3)
+    bary = np.tile(np.array([[np.nan], [0.25], [0.25], [0.25], [np.nan]], dtype), (3, 1))
+    pattern = np.zeros((5, channels), dtype)
+    pattern[0, 5] = -0.0
+    pattern[1, high] = pattern[2, high] = 2
+    pattern[3, high] = np.nan
+    pattern[4] = np.nan
+    grad = to_gpu(np.ascontiguousarray(np.moveaxis(np.tile(pattern, (3, 1)), -1, axis)))
+    gb = to_host(
+        tetvox.interpolate_vjp_bary(
+            to_gpu(ids), to_gpu(simplices), to_gpu(values), grad, channel_axis=axis
+        )
+    ).reshape(3, 5)
+    assert positive_zeros(gb[:, [0, 4]])
+    # The zero component over the infinite difference gives NaN once the vector is nonzero.
+    assert np.isnan(gb[:, [1, 3]]).all()
+    np.testing.assert_array_equal(gb[:, 2], 2 * (high + 1))
+    gv = to_host(
+        tetvox.interpolate_vjp_values(
+            to_gpu(ids), to_gpu(bary), to_gpu(simplices), grad, num_vertices=4, channel_axis=axis
+        )
+    )
+    assert positive_zeros(gv[:, :high])
+    np.testing.assert_array_equal(gv[:, high], [4.5, 1.5, np.nan, np.nan])
+
+
+@pytest.mark.parametrize("axis", AXES)
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_weights_overflowing_to_infinite_pi0(dtype: type[np.floating], axis: int) -> None:
     # Finite stored weights whose sum overflows give pi_0 = -inf. A zero component of a
     # nonzero upstream vector must then add NaN at vertex 0 only, and nothing for a zero vector.
@@ -456,11 +519,18 @@ def test_overlapping_and_adjacent_storage(case: Case) -> None:
     op, inputs, expected = case
     grad = torch.as_tensor(inputs[-1])
     before = to_host(grad).tobytes()
-    # The float64 scatter would otherwise zero its own upstream gradient before reading it.
-    alias = grad.reshape(-1)[: expected.size].reshape(expected.shape)
-    with pytest.raises(ValueError, match="overlap"):
-        op(*inputs, out=alias)
-    assert to_host(grad).tobytes() == before
+    # The float64 scatter would otherwise zero an input before reading it. Place each input
+    # in turn at the start of one buffer, with an output that starts in its last element.
+    for k, array in enumerate(map(torch.as_tensor, inputs)):
+        size = array.numel() * array.element_size()
+        start = (size - 1) // expected.itemsize * expected.itemsize
+        buffer = torch.zeros(start + expected.nbytes, dtype=torch.uint8, device="cuda")
+        source = buffer[:size].view(array.dtype).reshape(array.shape).copy_(array)
+        alias = buffer[start:].view(grad.dtype).reshape(expected.shape)
+        original = to_host(buffer).tobytes()
+        with pytest.raises(ValueError, match="overlap"):
+            op(*inputs[:k], source, *inputs[k + 1 :], out=alias)
+        assert to_host(buffer).tobytes() == original
     storage = torch.empty(grad.numel() + expected.size, dtype=grad.dtype, device="cuda")
     neighbour = storage[: grad.numel()].reshape(grad.shape).copy_(grad)
     out = storage[grad.numel() :].reshape(expected.shape)

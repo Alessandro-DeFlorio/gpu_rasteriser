@@ -1,7 +1,9 @@
-// Phases 3A and 3B. Time the public forward op, a float32 control differing only in Accum, and
-// the public gradient ops 8 and 9. Setup, rasterisation, the caller's allocations, transfers
-// and comparisons are outside the event timings. The double temporary that float32 op 8
-// allocates is inside them.
+// Time the public forward op, a float32 control with double accumulation, and the public
+// gradient ops 8 and 9. The control is the CPU loop body at one thread per sample. It differed
+// from the public op only in Accum until the public kernels got their own thread mappings
+// (docs/knowledge/rasteriser-cuda.md, "Kernel tuning of ops 7–9"). Setup, rasterisation, the
+// caller's allocations, transfers and comparisons are outside the event timings. The double
+// temporary that float32 op 8 allocates is inside them.
 #include <algorithm>
 #include <cmath>
 #include <concepts>

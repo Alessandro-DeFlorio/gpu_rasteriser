@@ -22,6 +22,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 REPEATS = 20  # Concurrency spread check, ADR 0017 D5.
+# Channel counts on both sides of the widths from which channels-last kernels share a sample
+# between lanes of a warp (interpolation_cuda.cu): 8 for float32 op 7, 12 for float64 op 7
+# and 16 for float32 op 9. Above them the counts leave one, two, three or no lanes of a
+# sample with a last channel that the others lack.
+LANE_CHANNELS = (0, 1, 2, 3, 4, 7, 8, 9, 11, 12, 13, 15, 16, 17, 18, 19, 44)
+# With up to four lanes per sample these end inside the first warp, inside the second warp
+# and inside the second block of 128 threads.
+LANE_SAMPLES = (1, 9, 33)
 
 
 def native_bound(magnitude: Array, operations: int, dtype: npt.DTypeLike) -> Array:
@@ -61,6 +69,36 @@ def check_field(ids: Indices, bary: Array, simplices: Indices, values: Array, ax
     out = torch.full_like(result, torch.nan)
     assert tetvox.interpolate(*inputs, channel_axis=axis, out=out) is out
     assert to_host(out).tobytes() == field.tobytes()
+
+
+def lane_gather(dtype: type[np.floating], samples: int) -> tuple[Indices, Array, Indices, int]:
+    """Random samples of a 3D raster, with repeats and every fourth one unowned.
+
+    Returns simplex_id (samples,), bary (samples, 3), simplices and the vertex count.
+    """
+    positions, simplices = kuhn_grid(2, 3)
+    setup = tetvox.setup_simplices((positions * 3).astype(dtype), simplices)
+    ids, bary = tetvox.rasterize(setup, (7, 6, 5))
+    take = np.random.default_rng(SEED).choice(ids.size, samples)
+    taken = ids.ravel()[take]
+    taken[3::4] = -1
+    return taken, bary.reshape(-1, 3)[take], simplices, len(positions)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("channels", LANE_CHANNELS)
+def test_lane_dispatch_boundaries(dtype: type[np.floating], channels: int) -> None:
+    rng = np.random.default_rng(SEED)
+    for samples in LANE_SAMPLES:
+        ids, bary, simplices, vertices = lane_gather(dtype, samples)
+        values = rng.uniform(-1, 1, (vertices, channels)).astype(dtype)
+        for axis in AXES:
+            check_field(ids, bary, simplices, values, axis)
+        # Each channel is the same sum whatever the thread mapping, so the lanes of
+        # channels last must repeat the one thread per sample of channels first bit for bit.
+        inputs = tuple(to_gpu(a) for a in (ids, bary, simplices, values))
+        last, first = (to_host(tetvox.interpolate(*inputs, channel_axis=axis)) for axis in AXES)
+        assert np.moveaxis(first, 0, -1).tobytes() == last.tobytes()
 
 
 @pytest.mark.parametrize("dim", DIMS)

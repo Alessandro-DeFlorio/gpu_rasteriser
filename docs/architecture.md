@@ -40,21 +40,25 @@ boundary between the library and user-defined parametrisations, and the
      with the public cost template. The private header `cuda_common.cuh` holds launch helpers and
      stream-ordered temporaries. `k3_launchers.cuh` defines the row procedure, the simplex batch
      kernel and the `Launcher` alias used by the library and benchmark.
-   - Forward interpolation shares the sample loop body in `interpolation_common.hpp`.
-     `interpolation_cuda.cu` queues one thread per sample. Each thread reconstructs
-     weights and finds the vertex rows once, then processes channels in the input dtype.
-     CPU uses double products and sums. Both check counts, byte sizes, layout and output
-     overlap on the host. This includes all seven setup arrays in CPU ops 10–11.
-     CUDA ops 7–9 trust owner and connectivity indices on the device
-     ([ADR 0017](decisions/0017-cuda-interpolation.md)).
-   - The same header holds the host checks of op 8 and the per-sample body of op 9 with
-     a selectable accumulator: double on the CPU, the input dtype on CUDA. CUDA op 8
-     runs one thread per element of the upstream gradient in memory order. It widens
+   - `interpolation_common.hpp` holds the host checks of ops 7–9 for both backends and
+     the per-sample bodies of CPU ops 7 and 9. Both backends check counts, byte sizes,
+     layout and output overlap on the host. This includes all seven setup arrays in CPU
+     ops 10–11. CUDA ops 7–9 trust owner and connectivity indices on the device
+     ([ADR 0017](decisions/0017-cuda-interpolation.md)). CPU uses double products and sums.
+   - `interpolation_cuda.cu` has its own kernels for ops 7 and 9, in the input dtype.
+     Each takes the layout and the lanes per sample at compile time. A thread reconstructs
+     weights (op 7) and finds the vertex rows once, then processes its channels. Channels
+     first, and channels last below a measured channel count, one thread serves a sample.
+     Above it, two or four adjacent threads share a sample and split its channels, so
+     that a warp touches adjacent elements. Op 9 then adds the lanes' partial sums in a
+     fixed tree and runs on whole warps (`for_each_thread` in `cuda_common.cuh`).
+   - CUDA op 8 runs one thread per term in sample-major order in both layouts. It widens
      weight and gradient before multiplying and adds with `atomicAdd(double)` into the
      zeroed float64 output or, for float32, a zeroed stream-ordered double temporary
      that a second launch narrows. It tests both launch sizes before its memset
      (`check_launch_size` in `cuda_common.cuh`). See the
-     [kernels and measurements](knowledge/rasteriser-cuda.md#interpolation-gradients).
+     [kernels](knowledge/rasteriser-cuda.md#interpolation-gradients) and the
+     [thread mappings and their measurements](knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79).
    - CPU interpolation ([ADR 0015](decisions/0015-cpu-interpolation.md)) lives in
      `interpolation_cpu.cpp`. It shares the connectivity pre-pass in `cpu_common.hpp` with
      CPU setup. Before writing, it checks counts, layout, array byte sizes against
