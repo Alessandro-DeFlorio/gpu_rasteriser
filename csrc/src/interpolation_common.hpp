@@ -1,4 +1,4 @@
-// Shared host checks and per-sample forward computation (ADRs 0015 and 0017).
+// Host checks and per-sample bodies shared by CPU and CUDA interpolation (ADRs 0015 and 0017).
 #pragma once
 
 #include <initializer_list>
@@ -117,6 +117,89 @@ InterpolateSample<T, D, Accum> make_interpolator(const int32_t* simplex_id, cons
                   {connectivity.simplices, connectivity.num_simplices, D + 1},
                   {values, connectivity.num_vertices, num_channels}});
   return {simplex_id, bary, connectivity.simplices, values, num_channels, sample, field};
+}
+
+// An inactive sample must not read nonfinite weights or values (ADR 0015). A single nonzero
+// component, including NaN, enables ordinary arithmetic on every channel.
+template <Real T>
+TETVOX_HD bool zero_upstream(const T* grad_field, ChannelStrides sample, int64_t i,
+                             int64_t num_channels) {
+  for (int64_t c = 0; c < num_channels; ++c) {
+    if (grad_field[sample(i, c)] != T{0}) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The host checks of op 8 on both backends. The scatter sums in double even for float output,
+// so the double buffer's byte size is checked for both dtypes.
+template <Real T, std::size_t D>
+ChannelStrides check_vjp_values(const int32_t* simplex_id, const T* bary,
+                                const ConnectivityView<D>& connectivity, const T* grad_field,
+                                int64_t num_samples, int64_t num_channels, ChannelLayout layout,
+                                const T* grad_values) {
+  const auto sample = check_interpolation(connectivity, num_samples, num_channels, layout);
+  check_size<double>(connectivity.num_vertices, num_channels);
+  check_disjoint({grad_values, connectivity.num_vertices, num_channels},
+                 {{simplex_id, num_samples},
+                  {bary, num_samples, D},
+                  {connectivity.simplices, connectivity.num_simplices, D + 1},
+                  {grad_field, num_samples, num_channels}});
+  return sample;
+}
+
+// Op 9 for one sample: D dot products of values[m] - values[0] with the upstream vector, in
+// local corner order. The CPU widens to Accum = double before differencing. CUDA uses
+// Accum = T (ADR 0017). The whole upstream vector is tested once. Individual zero components
+// of an active sample still multiply their values, so nonfinite values propagate.
+template <Real T, std::size_t D, Real Accum>
+struct VjpBarySample {
+  const int32_t* simplex_id;
+  const int32_t* simplices;
+  const T* values;
+  const T* grad_field;
+  int64_t num_channels;
+  ChannelStrides sample;
+  T* grad_bary;
+
+  TETVOX_HD void operator()(int64_t i) const {
+    const int64_t owner = simplex_id[i];
+    Accum sums[D]{};
+    if (owner != -1 && !zero_upstream(grad_field, sample, i, num_channels)) {
+      const int32_t* indices = simplices + owner * (D + 1);
+      const T* rows[D + 1];
+      for (std::size_t j = 0; j <= D; ++j) {
+        rows[j] = values + indices[j] * num_channels;
+      }
+      for (int64_t c = 0; c < num_channels; ++c) {
+        const Accum u = grad_field[sample(i, c)];
+        const Accum base = rows[0][c];
+        for (std::size_t m = 0; m < D; ++m) {
+          const Accum value = rows[m + 1][c];
+          sums[m] += (value - base) * u;
+        }
+      }
+    }
+    for (std::size_t m = 0; m < D; ++m) {
+      grad_bary[i * D + m] = static_cast<T>(sums[m]);
+    }
+  }
+};
+
+// Only the CPU also validates the contents of the connectivity and owner arrays.
+template <Real Accum, Real T, std::size_t D>
+VjpBarySample<T, D, Accum> make_vjp_bary(const int32_t* simplex_id,
+                                         const ConnectivityView<D>& connectivity, const T* values,
+                                         const T* grad_field, int64_t num_samples,
+                                         int64_t num_channels, ChannelLayout layout, T* grad_bary) {
+  const auto sample = check_interpolation(connectivity, num_samples, num_channels, layout);
+  check_disjoint({grad_bary, num_samples, D},
+                 {{simplex_id, num_samples},
+                  {connectivity.simplices, connectivity.num_simplices, D + 1},
+                  {values, connectivity.num_vertices, num_channels},
+                  {grad_field, num_samples, num_channels}});
+  return {simplex_id, connectivity.simplices, values, grad_field, num_channels, sample, grad_bary};
 }
 
 }  // namespace tetvox::detail

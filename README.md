@@ -6,8 +6,9 @@ centre in the domain has one owning simplex and a set of barycentric coordinates
 piecewise-linear interpolator whose output is differentiable with respect to vertex positions and
 vertex values.
 
-Native CPU and CUDA operations cover rasterisation and forward interpolation in 1D, 2D and 3D.
-The CPU also supports gradients for vertex values, stored weights and vertex positions. The
+Native CPU and CUDA operations cover rasterisation, forward interpolation and its gradients
+for vertex values and stored weights in 1D, 2D and 3D. The CPU also supports gradients for
+vertex positions. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses
 the native CPU operations in float64 to interpolate one field and compute position and value
 gradients for both SAMSEG and half-squared error. See the
@@ -52,7 +53,8 @@ Include `<tetvox/cuda.hpp>` for `tetvox::cuda::*`. Each op takes the same argume
 `tetvox::cpu` counterpart plus a trailing `cudaStream_t`. Select the device that owns the buffers
 and stream before calling. See the [C++ example](examples/cpp/main.cpp).
 
-`locate`, `rasterize`, `count_claims` and `interpolate` queue work without waiting. `setup_simplices` and
+`locate`, `rasterize`, `count_claims`, `interpolate`, `interpolate_vjp_values` and
+`interpolate_vjp_bary` queue work without waiting. `setup_simplices` and
 `barycentrics` wait for validation before queuing writes. `count_skipped` waits for its result.
 Use outputs on the same stream or synchronise first. After a synchronisation, the first temporary
 allocation cost about 0.115 ms of host time on our GPU. tetvox leaves the default pool unchanged.
@@ -113,10 +115,10 @@ in the input dtype without clamping. The CPU computes weighted sums in double pr
 CUDA uses the input dtype and allows fused multiply-adds. For cancellation or very
 small contributions, use float64 throughout. See the [accuracy and timing results](docs/knowledge/rasteriser-cuda.md#forward-interpolation).
 
-### Compute gradients on CPU
+### Compute gradients
 
 Given a loss gradient `grad_field` in the same layout and dtype as `field`, request
-either derivative independently. Use the same values that produced the field.
+either derivative independently on CPU or CUDA. Use the same values that produced the field.
 
 ```python
 grad_values = tetvox.interpolate_vjp_values(
@@ -131,8 +133,17 @@ Both calls allocate like `grad_field` or overwrite `out=`. Pass `num_vertices` e
 when reusing a value gradient. Unowned samples and entirely zero upstream vectors
 contribute zero. Parallel addition order can affect the last bits of `grad_values`.
 
+On CUDA both calls are asynchronous and trust the same
+[index precondition](#interpolate-on-cpu-or-cuda) as `interpolate`. An invalid index
+can also write outside `grad_values`. Both backends sum `grad_values` in double
+precision. For float32 arrays CUDA takes a temporary buffer of N × C doubles from the
+device's default memory pool. CUDA computes `grad_bary` in the input dtype with fused
+multiply-adds, as it does the field, and repeats it bit for bit. The CPU widens to
+double first. See the [accuracy and timing results](docs/knowledge/rasteriser-cuda.md#interpolation-gradients).
+
 To differentiate positions, pass `grad_bary` through the two geometry operations
-using the setup and connectivity that produced the raster. You can omit
+using the setup and connectivity that produced the raster. They run on CPU only, so
+copy a CUDA `grad_bary` and its raster to the host first. You can omit
 `interpolate_vjp_values` when only positions change.
 
 ```python

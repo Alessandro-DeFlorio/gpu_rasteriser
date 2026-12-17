@@ -5,8 +5,9 @@ CUDA build. It includes the atlas loader, shared per-element procedures and CPU 
 for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA backend uses
 persistent simplex batches (ADR 0012, 0013). Both builds provide native interpolation
 and gradients of values and positions (ops 7–11) on CPU. The tests keep an independent
-NumPy reference. CUDA forward interpolation (op 7) uses the same explicit interface.
-Phases 3B and 3C add CUDA gradients (ops 8–11). Phase 4 will add optional Torch autograd
+NumPy reference. CUDA forward interpolation and its value and barycentric gradients
+(ops 7–9) use the same explicit interface. Phase 3C adds the CUDA geometry gradients
+(ops 10–11). Phase 4 will add optional Torch autograd
 after CUDA cost and performance work in Phases 5/6.
 The [fused CPU operation](decisions/0016-cpu-accumulation.md) supports position
 gradients. Its CUDA counterpart and the deformation prior remain separate work.
@@ -44,8 +45,16 @@ boundary between the library and user-defined parametrisations, and the
      weights and finds the vertex rows once, then processes channels in the input dtype.
      CPU uses double products and sums. Both check counts, byte sizes, layout and output
      overlap on the host. This includes all seven setup arrays in CPU ops 10–11.
-     CUDA op 7 trusts owner and connectivity indices on the device
+     CUDA ops 7–9 trust owner and connectivity indices on the device
      ([ADR 0017](decisions/0017-cuda-interpolation.md)).
+   - The same header holds the host checks of op 8 and the per-sample body of op 9 with
+     a selectable accumulator: double on the CPU, the input dtype on CUDA. CUDA op 8
+     runs one thread per element of the upstream gradient in memory order. It widens
+     weight and gradient before multiplying and adds with `atomicAdd(double)` into the
+     zeroed float64 output or, for float32, a zeroed stream-ordered double temporary
+     that a second launch narrows. It tests both launch sizes before its memset
+     (`check_launch_size` in `cuda_common.cuh`). See the
+     [kernels and measurements](knowledge/rasteriser-cuda.md#interpolation-gradients).
    - CPU interpolation ([ADR 0015](decisions/0015-cpu-interpolation.md)) lives in
      `interpolation_cpu.cpp`. It shares the connectivity pre-pass in `cpu_common.hpp` with
      CPU setup. Before writing, it checks counts, layout, array byte sizes against
@@ -87,7 +96,8 @@ boundary between the library and user-defined parametrisations, and the
      count comes from the kernel's occupancy. Batches shrink on small meshes to target at least
      16 batches per resident block (ADR 0013). K3 allocates only an 8-byte work counter.
    - CUDA ops run on the calling thread's current device and queue work on the caller's stream
-     (ADR 0012, 0013, 0017). `locate`, `rasterize`, `count_claims` and `interpolate` do not wait.
+     (ADR 0012, 0013, 0017). `locate`, `rasterize`, `count_claims`, `interpolate`,
+     `interpolate_vjp_values` and `interpolate_vjp_bary` do not wait.
      `setup_simplices` and `barycentrics` wait for device validation before queuing writes.
      `count_skipped` waits for its result. Failed argument checks throw
      `std::invalid_argument` before any output is written.
@@ -96,7 +106,9 @@ boundary between the library and user-defined parametrisations, and the
    - `benchmarks/k3_launchers.cu` builds with `TETVOX_BUILD_BENCHMARKS=ON` (default OFF, requires
      CUDA and zlib). Its `check` mode compares both K3 batch sizes with CPU `rasterize` bit for
      bit. Its `time` mode measures the public CUDA ops on synthetic and local meshes.
-     The same build produces the [interpolation benchmark](knowledge/rasteriser-cuda.md#forward-interpolation).
+     The same build produces the interpolation benchmark for the public CUDA ops
+     [7](knowledge/rasteriser-cuda.md#forward-interpolation) and
+     [8–9](knowledge/rasteriser-cuda.md#gradient-measurements).
      Both benchmarks use `benchmarks/measure.cuh` for reference rasters, storage and timing.
    - [The SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) compares the public CPU
      operations, experimental CPU and CUDA kernels and the prototype rasterisers on local data.
@@ -106,8 +118,9 @@ boundary between the library and user-defined parametrisations, and the
      builds. On 1D–3D Kuhn cubes it checks exactly-once ownership and CPU ops 7–11 using
      a two-channel affine field (`float`, channels last). It instantiates op 12 with a
      custom linear cost and compares the resulting moments. CUDA builds also compare all six
-     raster ops against CPU results byte for byte and interpolate a channels-first
-     coordinate field. `scripts/check.sh` runs the example in
+     raster ops against CPU results byte for byte, interpolate a channels-first
+     coordinate field and compare CUDA ops 8–9 with the CPU results within the example's
+     tolerance. `scripts/check.sh` runs the example in
      both builds and the benchmark check in the CUDA build.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
      cell scripts, run headless by `scripts/check.sh`. Mesh and display helpers live in
@@ -127,7 +140,8 @@ boundary between the library and user-defined parametrisations, and the
    so `_core` can avoid linking the driver library. In `bind_interpolate`, `with_samples`
    and its callback check dimension, sample count, layout and shapes before constructing
    `Backend::Scope`. A malformed shape therefore cannot trigger a switch in the binding.
-   Ops 8–12 have CPU overloads only. Ops 7–9 infer D from
+   `bind_interpolate` binds ops 7–9 for each backend. Ops 10–12 have CPU overloads only.
+   Ops 7–9 infer D from
    the width of `simplices`. Ops 10–12 infer D from the seven setup arrays. Ops 11 and 12
    check the connectivity width. Op 12 takes its full D-dimensional grid from the likelihoods
    and checks any mask against it. Ops 7–10 check matching sample axes of rank 1
@@ -152,8 +166,10 @@ boundary between the library and user-defined parametrisations, and the
    return the supplied `out`. Ops 8 and 11 require `num_vertices` even with caller
    storage. Both field layouts are C-contiguous.
    Before allocating, the wrappers check channel axes and device compatibility.
-   Op 7 rejects mixed devices and ops 8–12 reject CUDA inputs, including all setup
-   fields. The binding enforces device and layout rules for direct calls and supplied outputs.
+   Ops 7–9 reject mixed devices, and CUDA inputs in a CPU-only build. Ops 10–12 reject
+   CUDA inputs, including all setup fields. New torch CUDA outputs of ops 7–9 go through
+   `_prepare_outputs`. The binding enforces device and layout rules for direct calls and
+   supplied outputs.
 
 ## Data flow (ADR 0005, R2, ADR 0010)
 - Inputs are in **voxel index space**. Voxel centres are the integer points of

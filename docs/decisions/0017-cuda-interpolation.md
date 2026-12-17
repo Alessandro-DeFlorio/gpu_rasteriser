@@ -8,7 +8,9 @@ Phase 3A. Amends [ADR 0005](0005-scope-and-contracts.md) /
 and [ADR 0015](0015-cpu-interpolation.md) (CUDA arithmetic, validation and output aliasing).
 
 Phase 3A implements CUDA op 7 and host overlap checks on CPU ops 7–11.
-CUDA ops 8–11 are scheduled for Phases 3B and 3C.
+Phase 3B implements CUDA ops 8–9 under the [decisions below](#phase-3b-decisions-2026-12-17)
+([results](../knowledge/rasteriser-cuda.md#interpolation-gradients)).
+CUDA ops 10–11 are scheduled for Phase 3C.
 
 ## Decisions
 
@@ -88,6 +90,33 @@ CUDA ops 8–11 are scheduled for Phases 3B and 3C.
   bound against widened `float64` reference, upfront `isfinite`, per-row $L_1$ sparsity
   ratio ($\ge 1 - 10^{-5}$ above noise floor to catch dropped atomics), `rel_l2`, cosine,
   signed bias, and 20-launch concurrency spread checks.
+
+## Phase 3B decisions (2026-12-17)
+
+Owner answers given before implementing CUDA ops 8–9. They refine D5 and leave D1–D4
+unchanged.
+
+- **Op 8 aggregate guards are derived, with no new constants.** Let `e[v, c]` be the
+  largest deviation the elementwise rule of [ADR 0015](0015-cpu-interpolation.md) allows:
+  radius $2\gamma_{k+1} A$ in double for fan-in $k$ and absolute sum $A$, followed by
+  the cast to the output dtype.
+  - The L1 noise floor of vertex row $v$ is $\sum_c e[v, c] / 10^{-5}$. Rows above it
+    must meet the ratio $1 - 10^{-5}$. Below it, the permitted rounding alone could
+    break the ratio. Each fixture used for this guard must have rows above the floor.
+  - Relative L2 is at most $\|e\|_2 / \|\mathrm{ref}\|_2$. Cosine and signed bias use the
+    limits implied by the same `e`. The 20-launch spread stays within each element's
+    acceptance interval.
+  - Record the measured values in `docs/knowledge/` so Phase 3D can set tighter limits
+    from data.
+- **Phase 3B times the shipped kernels only.** Extend the committed interpolation
+  benchmark with the public ops 8–9 and report the issued atomic-update count.
+  Candidate comparisons (D6–D8) remain in Phase 3D.
+- **Launch limit.** Op 8 queues a memset before its kernels. Test both launch sizes
+  ($MC$ scatter threads and $NC$ cast threads) on the host first and throw the existing
+  `std::runtime_error` of `for_each`, leaving the output untouched. The limit is about
+  $2.7 \times 10^{11}$ items per launch.
+- **Initial op 8 mapping.** The thread index follows `grad_field` memory order in both
+  layouts, as in R6 §2.3. Other mappings belong to D8.
 
 ## Deferred tuning (Phase 3D / Phase 5)
 - R6 decisions **D6–D8** (small-`M`/large-`C` warp-cooperative Op 9, thresholded warp

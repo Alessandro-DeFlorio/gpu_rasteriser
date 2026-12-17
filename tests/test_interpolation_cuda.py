@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import interpolation_reference as ref
 import numpy as np
+import numpy.typing as npt
 import pytest
 from conftest import kuhn_grid
 from test_interpolation import ATLAS_SAMPLES, DIMS, SEED
@@ -21,6 +22,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 REPEATS = 20  # Concurrency spread check, ADR 0017 D5.
+
+
+def native_bound(magnitude: Array, operations: int, dtype: npt.DTypeLike) -> Array:
+    """Bound two evaluations in `dtype` with `operations` rounded steps along each term's path."""
+    # Include both reductions, and a smallest subnormal per rounded operation for gradual
+    # underflow, for example in very small atlas priors.
+    info = np.finfo(dtype)
+    nu = operations * float(info.eps) / 2
+    bound: Array = 2 * nu / (1 - nu) * magnitude + 2 * operations * float(info.smallest_subnormal)
+    return bound
 
 
 def check_field(ids: Indices, bary: Array, simplices: Indices, values: Array, axis: int) -> None:
@@ -42,12 +53,8 @@ def check_field(ids: Indices, bary: Array, simplices: Indices, values: Array, ax
     weights = ref.full_bary(bary[owned]).astype(np.float64)
     terms = weights[:, :, None] * wide[simplices[ids[owned]]]
     magnitude = np.abs(terms).sum(axis=1)
-    # A product and at most D adds per path. Include both reductions, and a smallest
-    # subnormal per rounded operation for gradual underflow in very small atlas priors.
-    info = np.finfo(values.dtype)
-    n = simplices.shape[1]
-    nu = n * float(info.eps) / 2
-    bound = 2 * nu / (1 - nu) * magnitude + 2 * n * float(info.smallest_subnormal)
+    # A product and at most D adds per path.
+    bound = native_bound(magnitude, simplices.shape[1], values.dtype)
     for target in (expected, np.moveaxis(cpu, axis, -1)):
         assert (np.abs(actual[owned].astype(np.float64) - target[owned]) <= bound).all()
 

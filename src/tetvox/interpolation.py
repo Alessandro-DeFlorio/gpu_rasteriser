@@ -1,8 +1,16 @@
-"""CPU and CUDA interpolation, CPU gradients and fused CPU cost accumulation.
+"""Interpolation and its gradients, with the fused CPU cost accumulation.
+
+`interpolate`, `interpolate_vjp_values` and `interpolate_vjp_bary` run on CPU or CUDA.
+`simplex_moments`, `vertex_grad` and `accumulate_samseg` run on CPU only.
 
 The gradients hold ownership fixed. An unowned sample or an entirely zero upstream
 vector contributes zero even with nonfinite data. Otherwise every channel participates
 in ordinary floating-point arithmetic, including individually zero components.
+
+The three CUDA calls are asynchronous and need all arrays on one device. They trust
+simplex_id in [-1, S) and simplices in [0, N). Invalid device indices are unchecked and
+may read or write out of bounds. Order and keep inputs and a supplied out alive until
+the stream finishes.
 """
 
 import sys
@@ -149,15 +157,20 @@ def interpolate_vjp_values(
         num_vertices: N including unused vertices. Required even with out.
         channel_axis: -1 for (*G, C) or 0 for (C, *G). All arrays must be C-contiguous.
         out: writable (N, C) array of the same dtype, disjoint from all inputs.
-        stream: ignored on CPU.
+        stream: CUDA stream handle, defaulting to the current torch stream for a torch
+            CUDA grad_field and stream 0 otherwise. Ignored on CPU.
 
     Returns:
         The (N, C) gradient, with zeros for unused vertices. Returns out itself when
-        supplied, otherwise allocates like grad_field (NumPy or torch). Other CPU
-        DLPack arrays can pass out. Use detached tensors only.
+        supplied, otherwise allocates like grad_field (NumPy or torch). Other DLPack
+        arrays can pass out. Use detached tensors only.
 
     Reconstructs pi_0 in the input dtype and sums in double precision before the final
     cast. Parallel addition order can affect the last bits. Each call overwrites out.
+
+    CUDA is asynchronous under the module's index precondition. It widens each weight
+    and upstream component before multiplying and adds atomically in double. A float32
+    call uses a temporary of N * C doubles on the device.
     """
     _reject_grad("simplex_id", simplex_id)
     _reject_grad("bary", bary)
@@ -165,13 +178,20 @@ def interpolate_vjp_values(
     _reject_grad("grad_field", grad_field)
     if out is None:
         _check_allocation(
-            "interpolate_vjp_values", channel_axis, simplex_id, bary, simplices, grad_field
+            "interpolate_vjp_values",
+            channel_axis,
+            simplex_id,
+            bary,
+            simplices,
+            grad_field,
+            cuda_enabled=_core.cuda_enabled,
         )
         if num_vertices < 0:
             raise ValueError("num_vertices is negative")
         if len(grad_field.shape) != len(simplex_id.shape) + 1:
             raise ValueError("grad_field must have one channel axis in addition to the samples")
         out = _empty(grad_field, (num_vertices, grad_field.shape[channel_axis]))
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.interpolate_vjp_values(
@@ -206,16 +226,22 @@ def interpolate_vjp_bary(
         grad_field: (*G, C) or (C, *G) upstream gradients of the same dtype as values.
         channel_axis: -1 for (*G, C) or 0 for (C, *G). All arrays must be C-contiguous.
         out: writable (*G, D) array of the same dtype, disjoint from all inputs.
-        stream: ignored on CPU.
+        stream: CUDA stream handle, defaulting to the current torch stream for a torch
+            CUDA grad_field and stream 0 otherwise. Ignored on CPU.
 
     Returns:
         The (*G, D) gradient, zero where unowned and for C = 0. Returns out itself when
-        supplied, otherwise allocates like grad_field (NumPy or torch). Other CPU
-        DLPack arrays can pass out. Use detached tensors only.
+        supplied, otherwise allocates like grad_field (NumPy or torch). Other DLPack
+        arrays can pass out. Use detached tensors only.
 
     Each component is the dot product of values[m] - values[0] in local simplex order
-    with the upstream gradient. Differences and sums use double precision. This
-    operation reads no weights.
+    with the upstream gradient. This operation reads no weights. The CPU computes
+    differences, products and sums in double precision.
+
+    CUDA is asynchronous under the module's index precondition. It computes in the
+    input dtype and may contract multiply-adds, so float32 results can differ from the
+    CPU near cancellation. Repeated calls give identical bits. Use float64 arrays when
+    the difference matters.
     """
     _reject_grad("simplex_id", simplex_id)
     _reject_grad("simplices", simplices)
@@ -223,7 +249,13 @@ def interpolate_vjp_bary(
     _reject_grad("grad_field", grad_field)
     if out is None:
         _check_allocation(
-            "interpolate_vjp_bary", channel_axis, simplex_id, simplices, values, grad_field
+            "interpolate_vjp_bary",
+            channel_axis,
+            simplex_id,
+            simplices,
+            values,
+            grad_field,
+            cuda_enabled=_core.cuda_enabled,
         )
         if len(simplices.shape) != 2:
             raise TypeError("simplices must be a matrix")
@@ -231,6 +263,7 @@ def interpolate_vjp_bary(
         if dim not in (1, 2, 3):
             raise ValueError("the simplex dimension D must be 1, 2 or 3")
         out = _empty(grad_field, (*simplex_id.shape, dim))
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.interpolate_vjp_bary(

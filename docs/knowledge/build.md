@@ -149,6 +149,65 @@ warning for the benchmarks. Both targets built and the K3 comparison passed.
 The kernels were unchanged. The [register counts](rasteriser-cuda.md#forward-interpolation)
 matched the earlier build. See the [Phase 3B handoff](../briefs/I3B-cuda-interpolation-backward.md).
 
+### Phase 3B checks
+
+Verified 2026-12-17 on `differentiable-interpolation` at `db62a11` plus the Phase 3B
+working changes (CUDA ops 8–9). The commands of the Phase 3A block above apply with
+the new test file added.
+
+```bash
+python -m pytest -q -rs tests/test_interpolation*.py
+scripts/check.sh -rs
+/usr/local/cuda/bin/compute-sanitizer --tool memcheck --error-exitcode 10 \
+  python -m pytest -q -rs tests/test_interpolation_vjp_cuda.py
+cmake -S . -B build/phase3b -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTETVOX_BUILD_BENCHMARKS=ON -DCMAKE_CUDA_FLAGS="-Xptxas=-v"
+cmake --build build/phase3b --target interpolation
+OMP_NUM_THREADS=14 build/phase3b/benchmarks/interpolation
+```
+
+- **Tests.** The interpolation files passed 323 tests with one two-GPU skip before the
+  change and 437 with four skips after it, with `OMP_DYNAMIC=FALSE` and
+  `OMP_NUM_THREADS=1` and `4`. The 114 new passes and three skips are the
+  [CUDA gradient tests](../../tests/test_interpolation_vjp_cuda.py). The full check
+  passed both installed consumers, all 30 K3 cases at both batch sizes, the Python
+  examples and 716 tests. Its six skips all need a second GPU, so device switching and
+  the validation order across devices remain unverified on hardware for ops 8–9.
+- **Sanitizer.** memcheck, initcheck and synccheck reported zero errors on the installed
+  CUDA consumer, which now runs CUDA ops 8–9 and compares them with the CPU. Python
+  memcheck reported zero errors with 114 passes and three skips.
+- **CPU results unchanged.** A scratch script hashed the outputs of CPU ops 7–9 on 240
+  cases (1D–3D, both dtypes and layouts, C in 0, 1, 7 and 44) with `OMP_NUM_THREADS=1`.
+  The SHA-256 digests were identical before and after sharing the op 9 body and the
+  op 8 host checks.
+- **Serial build.** The [isolated procedure](#phase-2a-baseline) without CUDA or OpenMP
+  passed the installed CPU consumer and 414 tests (omit the `-k` filter). `ldd` showed
+  no OpenMP or CUDA dependency. Only this build runs the branch of
+  `test_reject_mixed_devices_before_allocation` that rejects all-CUDA calls to ops 8–9.
+- **Mutations.** Three temporary changes each failed the new tests and were reverted:
+  a float product in op 8 (elementwise interval), no whole-vector test for nonfinite
+  weights in op 8 (eight masking tests) and double accumulators in CUDA op 9 (the
+  native arithmetic test).
+- **Installed C++ probe.** A temporary Debug consumer of `build/cpp/install` passed 282
+  checks over both dtypes and 1D–3D. Use fake disjoint addresses 2⁴⁴ bytes apart for
+  the arrays that a rejected call never touches.
+  - With C = 256 and M C one item above `128 (2³¹ − 1)`, op 8 threw the launch error
+    in both layouts and left a real poisoned output unchanged. With N = 2³¹ − 1 it
+    threw the same error for N C, in float64 too. Op 9 threw it for M above the limit.
+  - Negative counts, an invalid layout, an output starting one byte inside the upstream
+    gradient, an upstream array beyond `PTRDIFF_MAX` bytes and op 8's double buffer
+    beyond it (also for float32) all threw `std::invalid_argument` and left poisoned
+    outputs unchanged.
+  - M = 0 zeroed a nonempty op 8 output from null inputs. C = 0 made op 9 write zeros
+    and op 8 write nothing. Both ops agreed with the CPU in both layouts.
+  - `nm -C --defined-only` showed six definitions per CUDA interpolation op in the
+    installed archive, 18 in all.
+- **Benchmark.** The run took 81 s. The adult float64 case frees the forward output
+  before uploading the upstream gradient, so the device holds one 2.33 GiB field at a
+  time. The host holds the float32 and float64 upstream fields (3.5 GiB) and, during
+  the forward comparison, two more float64 fields. See the
+  [results](rasteriser-cuda.md#gradient-measurements) and registers.
+
 ## CPU interpolation checks
 
 ### Fused CPU costs

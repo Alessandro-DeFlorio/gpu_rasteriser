@@ -16,6 +16,7 @@ namespace {
 using detail::ChannelStrides;
 using detail::check_disjoint;
 using detail::check_size;
+using detail::zero_upstream;
 
 void check_owners(const int32_t* simplex_id, int64_t num_samples, int64_t num_simplices,
                   const SimplexStatus* status = nullptr) {
@@ -33,18 +34,6 @@ void check_owners(const int32_t* simplex_id, int64_t num_samples, int64_t num_si
     }
     throw std::invalid_argument("simplex_id holds a value outside [-1, num_simplices)");
   }
-}
-
-// An inactive sample must not read nonfinite weights or values (ADR 0015). A single nonzero
-// component, including NaN, enables ordinary arithmetic on every channel.
-template <Real T>
-bool zero_upstream(const T* grad_field, ChannelStrides sample, int64_t i, int64_t num_channels) {
-  for (int64_t c = 0; c < num_channels; ++c) {
-    if (grad_field[sample(i, c)] != T{0}) {
-      return false;
-    }
-  }
-  return true;
 }
 
 // All counts, byte sizes and indices have already been checked. The callback adds one
@@ -103,13 +92,8 @@ void interpolate_vjp_values(const int32_t* simplex_id, const T* bary,
                             const ConnectivityView<D>& connectivity, const T* grad_field,
                             int64_t num_samples, int64_t num_channels, ChannelLayout layout,
                             T* grad_values) {
-  const auto sample = detail::check_interpolation(connectivity, num_samples, num_channels, layout);
-  check_size<double>(connectivity.num_vertices, num_channels);  // Scatter buffer.
-  check_disjoint({grad_values, connectivity.num_vertices, num_channels},
-                 {{simplex_id, num_samples},
-                  {bary, num_samples, D},
-                  {connectivity.simplices, connectivity.num_simplices, D + 1},
-                  {grad_field, num_samples, num_channels}});
+  const auto sample = detail::check_vjp_values(simplex_id, bary, connectivity, grad_field,
+                                               num_samples, num_channels, layout, grad_values);
   detail::check_vertex_indices(connectivity);
   check_owners(simplex_id, num_samples, connectivity.num_simplices);
   constexpr int64_t corners = D + 1;
@@ -137,34 +121,13 @@ template <Real T, std::size_t D>
 void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& connectivity,
                           const T* values, const T* grad_field, int64_t num_samples,
                           int64_t num_channels, ChannelLayout layout, T* grad_bary) {
-  const auto sample = detail::check_interpolation(connectivity, num_samples, num_channels, layout);
-  check_disjoint({grad_bary, num_samples, D},
-                 {{simplex_id, num_samples},
-                  {connectivity.simplices, connectivity.num_simplices, D + 1},
-                  {values, connectivity.num_vertices, num_channels},
-                  {grad_field, num_samples, num_channels}});
+  const auto sample = detail::make_vjp_bary<double>(simplex_id, connectivity, values, grad_field,
+                                                    num_samples, num_channels, layout, grad_bary);
   detail::check_vertex_indices(connectivity);
   check_owners(simplex_id, num_samples, connectivity.num_simplices);
-  constexpr int64_t corners = D + 1;
-  const ChannelStrides vertex{num_channels, 1};
 #pragma omp parallel for schedule(static)
   for (int64_t i = 0; i < num_samples; ++i) {
-    const int64_t owner = simplex_id[i];
-    double sums[D]{};
-    if (owner != -1 && !zero_upstream(grad_field, sample, i, num_channels)) {
-      const int32_t* indices = connectivity.simplices + owner * corners;
-      for (int64_t c = 0; c < num_channels; ++c) {
-        const double u = grad_field[sample(i, c)];
-        const double base = values[vertex(indices[0], c)];
-        for (std::size_t m = 0; m < D; ++m) {
-          const double value = values[vertex(indices[m + 1], c)];
-          sums[m] += (value - base) * u;
-        }
-      }
-    }
-    for (std::size_t m = 0; m < D; ++m) {
-      grad_bary[i * D + m] = static_cast<T>(sums[m]);
-    }
+    sample(i);
   }
 }
 

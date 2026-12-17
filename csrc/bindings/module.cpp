@@ -104,6 +104,22 @@ struct Cpu {
                           std::uintptr_t) {
     tetvox::cpu::interpolate(ids, bary, connectivity, values, samples, channels, layout, field);
   }
+  template <class T, std::size_t D>
+  static void interpolate_vjp_values(const int32_t* ids, const T* bary,
+                                     const tetvox::ConnectivityView<D>& connectivity,
+                                     const T* grad_field, int64_t samples, int64_t channels,
+                                     tetvox::ChannelLayout layout, T* grad_values, std::uintptr_t) {
+    tetvox::cpu::interpolate_vjp_values(ids, bary, connectivity, grad_field, samples, channels,
+                                        layout, grad_values);
+  }
+  template <class T, std::size_t D>
+  static void interpolate_vjp_bary(const int32_t* ids,
+                                   const tetvox::ConnectivityView<D>& connectivity, const T* values,
+                                   const T* grad_field, int64_t samples, int64_t channels,
+                                   tetvox::ChannelLayout layout, T* grad_bary, std::uintptr_t) {
+    tetvox::cpu::interpolate_vjp_bary(ids, connectivity, values, grad_field, samples, channels,
+                                      layout, grad_bary);
+  }
 };
 
 #if TETVOX_CUDA_ENABLED
@@ -167,6 +183,24 @@ struct Cuda {
                           std::uintptr_t stream) {
     tetvox::cuda::interpolate(ids, bary, connectivity, values, samples, channels, layout, field,
                               handle(stream));
+  }
+  template <class T, std::size_t D>
+  static void interpolate_vjp_values(const int32_t* ids, const T* bary,
+                                     const tetvox::ConnectivityView<D>& connectivity,
+                                     const T* grad_field, int64_t samples, int64_t channels,
+                                     tetvox::ChannelLayout layout, T* grad_values,
+                                     std::uintptr_t stream) {
+    tetvox::cuda::interpolate_vjp_values(ids, bary, connectivity, grad_field, samples, channels,
+                                         layout, grad_values, handle(stream));
+  }
+  template <class T, std::size_t D>
+  static void interpolate_vjp_bary(const int32_t* ids,
+                                   const tetvox::ConnectivityView<D>& connectivity, const T* values,
+                                   const T* grad_field, int64_t samples, int64_t channels,
+                                   tetvox::ChannelLayout layout, T* grad_bary,
+                                   std::uintptr_t stream) {
+    tetvox::cuda::interpolate_vjp_bary(ids, connectivity, values, grad_field, samples, channels,
+                                       layout, grad_bary, handle(stream));
   }
 };
 #endif
@@ -408,6 +442,8 @@ void with_samples(const Ids& ids, const Simplices& simplices, int64_t num_vertic
   });
 }
 
+// Ops 7-9 of one backend for one real dtype. Each checks its layout, dimension and shapes
+// before the Scope can select a device (ADR 0012, amendment 2).
 template <class T, class Backend>
 void bind_interpolate(nb::module_& m) {
   using Dev = typename Backend::Device;
@@ -437,23 +473,11 @@ void bind_interpolate(nb::module_& m) {
       nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
       nb::arg("simplices").noconvert(), nb::arg("values").noconvert(), nb::arg("channel_axis"),
       nb::arg("field").noconvert(), nb::arg("stream"), nb::call_guard<nb::gil_scoped_release>());
-}
-
-template <class T>
-void bind_cpu_gradients_and_cost(nb::module_& m) {
-  using Dev = nb::device::cpu;
-  using I64 = const int64_t;
-  using R = const T;
-  using U8 = const uint8_t;
-  using Ids = Grid<const int32_t, Dev>;
-  using Simplices = Array<const int32_t, 2, Dev>;
-  using Input = Grid<const T, Dev>;
-  using Values = Array<const T, 2, Dev>;
 
   m.def(
       "interpolate_vjp_values",
       [](Ids simplex_id, Input bary, Simplices simplices, Input grad_field, int64_t num_vertices,
-         int channel_axis, Array<T, 2, Dev> grad_values, std::uintptr_t /*stream*/) {
+         int channel_axis, Array<T, 2, Dev> grad_values, std::uintptr_t stream) {
         require(num_vertices == static_cast<int64_t>(grad_values.shape(0)),
                 "grad_values must have num_vertices rows");
         with_samples(
@@ -465,9 +489,11 @@ void bind_cpu_gradients_and_cost(nb::module_& m) {
               require_sample_shape(
                   simplex_id, grad_field, grad_values.shape(1), layout,
                   "grad_field shape disagrees with simplex_id, grad_values or channel_axis");
-              tetvox::cpu::interpolate_vjp_values(
+              typename Backend::Scope scope(simplex_id, bary, simplices, grad_field, grad_values);
+              Backend::interpolate_vjp_values(
                   simplex_id.data(), bary.data(), connectivity, grad_field.data(), samples,
-                  static_cast<int64_t>(grad_values.shape(1)), layout, grad_values.data());
+                  static_cast<int64_t>(grad_values.shape(1)), layout, grad_values.data(), stream);
+              scope.restore();
             });
       },
       nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
@@ -478,25 +504,40 @@ void bind_cpu_gradients_and_cost(nb::module_& m) {
   m.def(
       "interpolate_vjp_bary",
       [](Ids simplex_id, Simplices simplices, Values values, Input grad_field, int channel_axis,
-         Grid<T, Dev> grad_bary, std::uintptr_t /*stream*/) {
-        with_samples(simplex_id, simplices, static_cast<int64_t>(values.shape(0)), channel_axis,
-                     [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity,
-                                        int64_t samples, Layout layout) {
-                       require_sample_shape(
-                           simplex_id, grad_field, values.shape(1), layout,
-                           "grad_field shape disagrees with simplex_id, values or channel_axis");
-                       require_sample_shape(simplex_id, grad_bary, D, Layout::last,
-                                            "grad_bary must have shape (*simplex_id.shape, D)");
-                       tetvox::cpu::interpolate_vjp_bary(simplex_id.data(), connectivity,
-                                                         values.data(), grad_field.data(), samples,
-                                                         static_cast<int64_t>(values.shape(1)),
-                                                         layout, grad_bary.data());
-                     });
+         Grid<T, Dev> grad_bary, std::uintptr_t stream) {
+        with_samples(
+            simplex_id, simplices, static_cast<int64_t>(values.shape(0)), channel_axis,
+            [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity, int64_t samples,
+                               Layout layout) {
+              require_sample_shape(
+                  simplex_id, grad_field, values.shape(1), layout,
+                  "grad_field shape disagrees with simplex_id, values or channel_axis");
+              require_sample_shape(simplex_id, grad_bary, D, Layout::last,
+                                   "grad_bary must have shape (*simplex_id.shape, D)");
+              typename Backend::Scope scope(simplex_id, simplices, values, grad_field, grad_bary);
+              Backend::interpolate_vjp_bary(
+                  simplex_id.data(), connectivity, values.data(), grad_field.data(), samples,
+                  static_cast<int64_t>(values.shape(1)), layout, grad_bary.data(), stream);
+              scope.restore();
+            });
       },
       nb::arg("simplex_id").noconvert(), nb::arg("simplices").noconvert(),
       nb::arg("values").noconvert(), nb::arg("grad_field").noconvert(), nb::arg("channel_axis"),
       nb::arg("grad_bary").noconvert(), nb::arg("stream"),
       nb::call_guard<nb::gil_scoped_release>());
+}
+
+// Ops 10-12 have CPU overloads only.
+template <class T>
+void bind_cpu_gradients_and_cost(nb::module_& m) {
+  using Dev = nb::device::cpu;
+  using I64 = const int64_t;
+  using R = const T;
+  using U8 = const uint8_t;
+  using Ids = Grid<const int32_t, Dev>;
+  using Simplices = Array<const int32_t, 2, Dev>;
+  using Input = Grid<const T, Dev>;
+  using Values = Array<const T, 2, Dev>;
 
   def_op(
       m, "simplex_moments",

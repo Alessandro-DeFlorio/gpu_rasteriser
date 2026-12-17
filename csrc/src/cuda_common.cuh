@@ -47,17 +47,24 @@ __global__ void for_each_kernel(int64_t n, Body body) {
   }
 }
 
-// Queues body(i) for every i in [0, n). At 128 threads per block the one-launch error is
-// unreachable below about 2.7e11 items (over 1 TB for simplex_id alone, ADR 0013).
+// Throws if for_each cannot cover n items in one launch. At 128 threads per block the error is
+// unreachable below about 2.7e11 items (over 1 TB for simplex_id alone, ADR 0013). An op that
+// queues other work before its launches calls this first, so a failure leaves its outputs
+// untouched (ADR 0017).
+inline void check_launch_size(int64_t n) {
+  if (n > max_blocks * threads_per_block) {
+    throw std::runtime_error("the work does not fit one CUDA launch (more than 2^31 - 1 blocks)");
+  }
+}
+
+// Queues body(i) for every i in [0, n).
 template <class Body>
 void for_each(int64_t n, const Body& body, cudaStream_t stream) {
   if (n <= 0) {
     return;
   }
+  check_launch_size(n);
   const int64_t blocks = 1 + (n - 1) / threads_per_block;
-  if (blocks > max_blocks) {
-    throw std::runtime_error("the work does not fit one CUDA launch (more than 2^31 - 1 blocks)");
-  }
   for_each_kernel<<<static_cast<unsigned int>(blocks), threads_per_block, 0, stream>>>(n, body);
   check(cudaGetLastError());
 }

@@ -35,6 +35,32 @@ and device index validation were superseded.
   and measure the actual kernel before inferring utilisation. Defer D6–D8
   (cooperative dispatch, warp reductions and layout tiling) to profiling.
 
+## Owner decisions (2026-12-17)
+
+Settled before implementation and recorded in
+[ADR 0017](../decisions/0017-cuda-interpolation.md#phase-3b-decisions-2026-12-17).
+Do not reopen them.
+
+- **Op 8 test limits.** Derive every aggregate guard from the elementwise bound of
+  `check_reduction` in the [CPU VJP tests](../../tests/test_interpolation_vjp_cpu.py).
+  Add no new constants. The ADR gives the noise floor and the implied limits. Record
+  the measured metrics in `docs/knowledge/`.
+- **Timings.** Extend the [committed benchmark](../../benchmarks/interpolation.cu) to
+  time the public CUDA ops 8–9 in both layouts and dtypes, on the synthetic grid and
+  the optional adult atlas. Report errors against the CPU ops and the issued update
+  count (owned samples with a nonzero upstream vector × C × (D + 1)). Compare no kernel
+  candidates.
+- **Launch limit.** Split the block-count test out of `for_each` in
+  [cuda_common.cuh](../../csrc/src/cuda_common.cuh). Op 8 applies it to M × C and N × C
+  before its memset.
+- **Op 8 mapping.** Thread k reads `grad_field[k]` in both layouts. That gives
+  (s, c) = (k / C, k mod C) for channels last and (k mod M, k / M) for channels first.
+- **Shared op 9 body.** Put the per-sample body in
+  [interpolation_common.hpp](../../csrc/src/interpolation_common.hpp) with a selectable
+  accumulator, as op 7 did. CPU keeps double and CUDA uses T. CPU outputs must stay
+  bit-identical. Compare bytes before and after the change.
+- **C++ consumer.** Compare CUDA ops 8–9 with the CPU results using the existing `kTol`.
+
 ## Implementation path
 
 Hold ownership fixed. Let M be the flattened sample count, G the sample shape,

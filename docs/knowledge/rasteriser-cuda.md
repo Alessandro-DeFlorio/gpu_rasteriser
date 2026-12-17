@@ -1,6 +1,7 @@
 # The CUDA backend (2026-12-17)
 
-The six raster ops and [forward interpolation](#forward-interpolation) in `tetvox/cuda.hpp`
+The six raster ops, [forward interpolation](#forward-interpolation) and its
+[value and barycentric gradients](#interpolation-gradients) in `tetvox/cuda.hpp`
 run on the current device and caller-supplied stream.
 `cuda.cu` and `cpu.cpp` use the same per-element procedures in `tetvox/raster.hpp`.
 The Python wrappers in `src/tetvox/raster.py` and `src/tetvox/interpolation.py` call the CUDA overloads in
@@ -12,7 +13,9 @@ ADR 0013 selects the K3 launcher and records the performance trade-offs.
   `for_each_kernel<Body>` with 128 threads per block for setup, both validation passes, skipped
   counts, barycentrics, claims and interpolation. It checks `cudaGetLastError` after launch. A non-positive
   count launches nothing. More than 2³¹ − 1 blocks (about 2.7·10¹¹ items) raises
-  `std::runtime_error`. The K3 row count has no such limit.
+  `std::runtime_error`. The K3 row count has no such limit. `check_launch_size` holds this
+  test. An op that queues a memset before its launches calls it first for every launch
+  size, so that a failure leaves the output untouched (op 8, ADR 0017).
 - **Shared with the CPU** (`csrc/src/common.hpp`, private, not installed): the host argument
   checks and their messages, `voxel_index`, `row_indices`, `Box`/`clipped_box`, `for_each_in_box`,
   `valid_simplex_id`, `valid_vertex` and `setup_simplex_of` (the per-simplex body of
@@ -83,6 +86,7 @@ cannot prevent the race. The prior and its choice of snapped or original geometr
 | `barycentrics` | yes, then queues its kernel | `simplex_id` validation |
 | `count_claims` | no | — |
 | `interpolate` | no | host metadata and overlap checks only |
+| `interpolate_vjp_values`, `interpolate_vjp_bary` | no | host metadata and overlap checks only |
 
 An empty grid needs no work. With an empty mesh, `locate`, `rasterize` and `count_claims`
 still clear the grid. Read outputs on the same stream or synchronise before using them on
@@ -580,6 +584,184 @@ in native arithmetic and one subnormal after widening. The sequence of weighted
 terms `2²⁴, 1, −2²⁴, 0` similarly gives zero versus one. These examples explain
 why a fixed ulp limit can fail near zero. See also the
 [seven-class measurement](samseg-data-term-benchmark.md#cuda-forward-precision).
+
+## Interpolation gradients
+
+Phase 3B (2026-12-17) adds `tetvox::cuda::interpolate_vjp_values` (op 8) and
+`tetvox::cuda::interpolate_vjp_bary` (op 9), with CUDA dispatch in the Python wrappers.
+Both follow the [contract](../decisions/0017-cuda-interpolation.md) of op 7. The host
+checks counts, layout, byte sizes and disjoint storage. The work is then queued with no
+device read-back and no stream synchronisation. Owner and vertex index ranges are caller
+preconditions. An invalid index makes op 8 add outside its sums.
+
+**Op 8** runs one thread per element k of `grad_field` in memory order, 128 per block.
+Its sample and channel are (k / C, k mod C) for channels last and (k mod M, k / M) for
+channels first. A thread returns for an unowned sample before reading a weight. Otherwise
+it reconstructs π₀ in the input dtype and issues D + 1 `atomicAdd(double)` of
+`double(π_j) · double(u)` into the rows of the owner's vertices.
+
+- A float64 call zeroes `grad_values` with `cudaMemsetAsync` and adds into it. A float32
+  call takes a zeroed `Temporary<double>` of N × C elements from the default pool and
+  narrows it with a second launch (`NarrowSums`), so each element is rounded once.
+  With M = 0 a nonempty output is zeroed directly and nothing is allocated.
+- **Zero components.** A thread whose component is zero returns if π₀ is finite. π₀ is
+  finite only if every stored weight is, so all D + 1 products would be zeros and adding
+  them changes no sum. With a nonfinite π₀ the thread scans its sample's whole upstream
+  vector and returns only if that is zero. An entirely zero vector masks nonfinite
+  weights. A zero component of a nonzero vector does not (ADR 0015). Finite stored
+  weights whose sum overflows also give an infinite π₀ and take this path.
+- **Launch limit.** The host applies `check_launch_size` to M C and N C before the memset.
+  A float64 call has no narrowing launch but is tested alike, as the ADR words it.
+  N C doubles beyond one launch would need over 2 TB.
+
+**Op 9** runs one thread per sample. The body, `VjpBarySample` in
+[interpolation_common.hpp](../../csrc/src/interpolation_common.hpp), is shared with the
+CPU and takes the accumulator as a parameter. The CPU keeps double. CUDA uses the input
+dtype for differences, products and sums, with FMA allowed. It tests the whole upstream
+vector once, hoists the D + 1 vertex row pointers as op 7 does and writes D sums. There
+is no memset and no temporary. With C = 0 the kernel still writes M × D zeros.
+
+Moving the op 9 body and the op 8 host checks into the shared header left the CPU
+results unchanged. SHA-256 digests of the outputs of CPU ops 7–9 on 240 cases (1D–3D,
+both dtypes and layouts, C in 0, 1, 7 and 44, with `OMP_NUM_THREADS=1`) were identical
+before and after.
+
+### Gradient measurements
+
+The [benchmark](../../benchmarks/interpolation.cu) times the two public ops with the
+protocol of the [forward measurements](#measurements): ops and layouts interleaved in
+shuffled order, 60 timed rounds, CUDA events on the calling stream. The float32 op 8
+timing includes its stream-ordered allocation, memset, narrowing launch and free.
+The upstream gradient is uniform in (−1, 1) at every sample. One buffer of M C elements
+is read in both layouts, so the two layouts see different dense fields. Errors are
+against the CPU ops on the same inputs.
+
+**Adult template, 44 channels**, 7,109,137 samples of which 6,998,400 are owned, same
+GPU and build as the forward table. Op 8 issues 1,231,718,400 atomic updates
+(owned samples with a nonzero upstream vector × C × (D + 1)) into 2,402,312 sums.
+
+| Op and storage | Channels last median / p95 (ms) | Channels first median / p95 (ms) | Max absolute error | Relative L2 |
+|---|---:|---:|---:|---:|
+| 8 float32 | 44.586 / 50.030 | 90.521 / 101.895 | 0 | 0 |
+| 8 float64 | 45.851 / 50.482 | 96.474 / 105.318 | 4.349e−12 | 4.632e−15 |
+| 9 float32 | 21.738 / 26.060 | 8.302 / 9.933 | 2.384e−7 | 4.287e−8 |
+| 9 float64 | 28.031 / 31.571 | 27.682 / 31.265 | 4.441e−16 | 2.709e−17 |
+
+Errors are the larger of the two layouts. Float32 op 8 matched the CPU in every one of
+the 2,402,312 elements in both layouts. Channels last, op 8 issued 27.6 updates per
+nanosecond in float32 and 26.9 in float64. Channels first it issued 13.6 and 12.8.
+A second run from the release build agreed within 2 % on every adult median. The forward
+rows of both runs repeated the Phase 3A table within 2 %.
+
+**Synthetic jittered 64³ Kuhn grid**, 262,144 samples, all owned. Median in ms,
+channels last / first.
+
+| Channels | Updates | Op 8 float32 | Op 8 float64 | Op 9 float32 | Op 9 float64 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1,048,576 | 0.117 / 0.119 | 0.055 / 0.056 | 0.021 / 0.027 | 0.028 / 0.028 |
+| 7 | 7,340,032 | 0.276 / 0.435 | 0.220 / 0.372 | 0.064 / 0.075 | 0.139 / 0.139 |
+| 44 | 46,137,344 | 1.533 / 2.631 | 1.532 / 2.606 | 0.688 / 0.292 | 1.021 / 1.005 |
+
+- **Slower than the R6 figures.** R6 reported 34.6 ms for op 8 and 13.9 ms for native
+  float32 op 9, both channels last on this atlas. Here they took 44.6 and 21.7 ms.
+  The R6 harnesses were discarded and recorded neither their upstream field nor the
+  issued update count, so the figures are not comparable. This run is dense: every
+  owned sample issues all C (D + 1) updates. The forward rows repeat Phase 3A, whose
+  18.7 ms matched R6's own 18.6 ms for the same kernel, so a different GPU state is
+  unlikely. Profile both ops in Phase 3D before tuning.
+- Float32 op 8 pays about 0.06 ms per call for its temporary and narrowing launch.
+  It shows at one channel and vanishes in the noise at 44.
+- Op 8 is slower channels first from seven channels up, by a factor of two on the
+  atlas. The cause was not profiled. A plausible one: adjacent threads then hold the
+  same channel of neighbouring samples, which often share vertices, so they add to the
+  same sums. Channels last, a warp covers one sample's channels and its addresses
+  differ. This is the tiling question of R6 D8, left to Phase 3D. No candidate was
+  compared here.
+- Op 9 in float32 is faster channels first at 44 channels, like op 7, and slightly
+  slower at seven. Float64 shows no layout effect.
+
+The compiler reported 20, 22, 22 registers for the float32 scatter in 1D, 2D and 3D,
+22, 24, 26 for float64 and 10 for the narrowing kernel. Op 9 used 48, 48, 48 in float32
+and 48, 48, 52 in float64. All had zero stack frame and spill bytes
+([procedure](build.md#cuda-interpolation-checks)).
+
+### Gradient accuracy checks
+
+The [CUDA gradient tests](../../tests/test_interpolation_vjp_cuda.py) launch both ops 20
+times per fixture. The first launch allocates. Later ones overwrite outputs poisoned
+with NaN. The references are the NumPy oracle with weights kept in their dtype and the
+CPU ops.
+
+**Op 9** must repeat bit for bit. Its error against the widened reference is bounded by
+`2 γ_n A + 2 n η` in the input dtype with n = C + 1 and `A = Σ_c |ΔF_c| |u_c|`
+(a difference, a product and at most C − 1 additions per path, rounding on both sides
+and gradual underflow). The CPU example `(2²⁴ − (−1)) − 2²⁴` gives 1 after widening
+and 0 in native float32, as do `(1 + ε)² − (1 + 2ε)` and four quarter subnormals.
+Float64 inputs recover all three on CUDA.
+
+**Op 8** uses the elementwise interval of the CPU tests, `reduction_interval`: radius
+`2 γ_{k+1} A` in double around the unrounded reference for fan-in k and absolute sum A,
+with both endpoints cast to the output dtype. Every launch must lie inside it, so the
+20-launch spread does too. Rows of unused vertices must be +0.0. Let `e[v, c]` be the
+larger distance from the reference to an endpoint. The aggregate guards follow from
+`|result − reference| ≤ e` and need no constant of their own
+([ADR 0017](../decisions/0017-cuda-interpolation.md#phase-3b-decisions-2026-12-17)).
+
+- **L1 noise floor.** The L1 norms of a result row and its reference row differ by at
+  most `E_v = Σ_c e[v, c]`. The ratio of the smaller to the larger is then at least
+  `1 − E_v / ‖ref_v‖₁`. This reaches `1 − 10⁻⁵` for every permitted result exactly when
+  `‖ref_v‖₁ ≥ E_v / 10⁻⁵`, the floor of row v. Rows above the floor must meet the ratio.
+  Below it the permitted rounding alone could break the ratio, so those rows are left
+  to the elementwise interval. A fixture must have at least one row above its floor.
+- **Relative L2** is `‖d‖₂ / ‖ref‖₂` with `d = result − reference`, at most
+  `‖e‖₂ / ‖ref‖₂`.
+- **Cosine.** A ball of radius `‖e‖₂` around the reference subtends
+  `sin θ ≤ ‖e‖₂ / ‖ref‖₂` from the origin (the fixture must have `‖e‖₂ < ‖ref‖₂`).
+  The test forms `sin² θ = (‖ref‖² ‖d‖² − (ref · d)²) / (‖ref‖² ‖result‖²)` from d
+  by Lagrange's identity. A cosine formed from the two vectors would cancel to rounding
+  noise at these sizes.
+- **Signed bias** is `Σ d / Σ |ref|`, within `± Σ e / Σ |ref|`.
+
+The cancellation and high fan-in fixtures (8,192 samples on one segment, terms scaled
+by 2¹² that cancel exactly) sum to rounding noise far below any floor. They get the
+elementwise interval and the spread only. Nonfinite masking and the infinite π₀ case
+have exact tests apart from the NumPy formula.
+
+**Measured.** Last of 20 launches, value (limit). The two layouts agreed to the digits
+shown in float32. For float64 the table gives the larger of the two.
+
+| Fixture | Storage | Rows above floor | 1 − smallest L1 ratio | Relative L2 | 1 − cosine | Signed bias | Spread | Op 8 max error | Op 9 max error |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2³ Kuhn grid, C = 44 | float32 | 27 | 9.6e−9 | 2.352e−8 (2.352e−8) | 2.764e−16 (2.767e−16) | −1.6e−9 (2.1e−8) | 0 | 1.3e−7 | 2.2e−6 |
+| Slice, C = 4 | float32 | 13 | 2.0e−8 | 1.732e−8 (1.732e−8) | 1.320e−16 (1.499e−16) | 3.5e−9 (1.5e−8) | 0 | 9.2e−8 | 1.0e−6 |
+| Gather of 4, C = 4 | float32 | 3 | 2.1e−8 | 1.492e−8 (1.492e−8) | 9.2e−17 (1.1e−16) | 9.9e−9 (1.1e−8) | 0 | 2.4e−8 | 2.1e−7 |
+| Adult, 8,192 samples, C = 44 | float32 | 15,877 | 2.2e−8 | 2.535e−8 (2.535e−8) | 3.214e−16 (3.214e−16) | −4.2e−11 (2.2e−8) | 0 | 4.0e−7 | 1.3e−7 |
+| 2³ Kuhn grid, C = 44 | float64 | 27 | 3.3e−16 | 2.0e−16 (5.3e−14) | 1.9e−32 (1.4e−27) | −1.3e−17 (3.8e−14) | 2.0e−15 | 2.2e−15 | 4.4e−15 |
+| Slice, C = 4 | float64 | 13 | 2.2e−16 | 2.8e−16 (9.1e−15) | 3.6e−32 (4.2e−29) | −8.2e−17 (8.4e−15) | 8.9e−16 | 1.8e−15 | 3.6e−15 |
+| Gather of 4, C = 4 | float64 | 3 | 0 | 0 (4.9e−16) | 0 (1.2e−31) | 0 (5.2e−16) | 0 | 0 | 8.9e−16 |
+| Adult, 8,192 samples, C = 44 | float64 | 15,877 | 4.4e−16 | 1.8e−16 (5.5e−14) | 1.5e−32 (1.5e−27) | 4.0e−19 (6.2e−15) | 8.9e−15 | 9.8e−15 | 2.2e−16 |
+
+- **Float32 limits are tight.** The double interval is 10⁻⁸ to 10⁻⁶ of a float32 ulp
+  wide here, so both endpoints usually cast to the same float: the correctly rounded
+  reference. Then e is that value's own rounding error and the relative L2 limit equals
+  the measured value. Every float32 result here was the correctly rounded reference and
+  identical across launches. The adult cosine sits at its limit for the same reason.
+  The comparisons are monotone in floating point (`dd ≤ ee` sums termwise larger
+  squares in the same order), so equality passes. Any wrong element moves a float32
+  result by at least an ulp and fails the elementwise interval first.
+- **Float64 limits have a margin of about 30 to 650** in relative L2 on these
+  fixtures. Phase 3D can tighten them from this table.
+- On the adult fixture every touched row with a nonzero reference is above its floor
+  (15,877 of 15,902 touched rows; the others sum exact zeros). The floor is at most
+  0.31 % of the row norm in float32 and 3.8e−8 of it in float64.
+- The fixture cancelling across samples gave op 8 results within 1.3e−9 of the exact
+  zero for terms up to 4,096 in magnitude, with a spread of 1.6e−9 between launches.
+  The one cancelling across 8,192 channels gave a native float32 op 9 error of 0.155
+  (2.5e−10 in float64), inside its bound, which scales with the cancelled magnitude.
+  Neither can carry a relative guard.
+
+`check_vjps` in the test module returns these metrics. Call it from a scratch script
+on the fixtures to refresh the table.
 
 ## Error checking of CUDA API calls (internal)
 - CUDA API calls other than launches are checked like launches and raise the same

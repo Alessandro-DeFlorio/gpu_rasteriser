@@ -2,7 +2,7 @@
 
 The [roadmap](ROADMAP.md#next) tracks delivery. Phases 2A–2D are complete.
 The [Python examples](../examples/python/README.md) use native CPU interpolation,
-including the [full gradient chain](../README.md#compute-gradients-on-cpu) for vertex values,
+including the [full gradient chain](../README.md#compute-gradients) for vertex values,
 stored weights and positions. The [installed C++ consumer](../examples/cpp/main.cpp)
 checks ops 7–11 in both builds. The [independent NumPy reference](../tests/interpolation_reference.py)
 lives with the tests. See the [CPU optimisation pilot](knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot)
@@ -14,8 +14,9 @@ gradient interfaces. Keep the explicit operations for users who need sampled fie
 multiple losses from one raster, or gradients of the values. See
 [ADR 0016](decisions/0016-cpu-accumulation.md) for the trade-offs.
 
-Phase 3A provides [forward interpolation on CUDA](../README.md#interpolate-on-cpu-or-cuda).
-Phases 3B and 3C add the explicit gradients. In Phase 3D test fixed and moving meshes with
+Phase 3A provides [forward interpolation on CUDA](../README.md#interpolate-on-cpu-or-cuda)
+and Phase 3B its [value and barycentric gradients](../README.md#compute-gradients).
+Phase 3C adds the geometry gradients. In Phase 3D test fixed and moving meshes with
 detached device arrays and explicit gradients, keeping the cost and updates on the GPU.
 Measure the memory needed for each path before deciding what the optional Phase 4
 Torch wrapper should save for backward. The Torch examples below are **design sketches**.

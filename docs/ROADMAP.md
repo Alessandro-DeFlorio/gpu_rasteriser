@@ -27,10 +27,14 @@ Measure from updated positions to the final gradient, including validation and s
   D5 = A layered test guards; D6–D8 deferred to Phase 3D / Phase 5 profiling) and set
   the delivery order to **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5
   profiling) → Phase 4 (PyTorch autograd)**.
-- **Next step.** Read the [Phase 3B handoff](briefs/I3B-cuda-interpolation-backward.md).
-  Add independent CUDA `interpolate_vjp_values` and `interpolate_vjp_bary` (ops 8–9).
-  Follow the reviewed binding order from op 7. Validate shapes before selecting a device.
-  CUDA ops 10–12 and Torch autograd belong to later phases.
+- **Phase 3B implemented.** CUDA `interpolate_vjp_values` and `interpolate_vjp_bary`
+  (ops 8–9) follow ADR 0017 and its Phase 3B decisions. See the
+  [kernels, timings and accuracy](knowledge/rasteriser-cuda.md#interpolation-gradients)
+  and the [checks](knowledge/build.md#phase-3b-checks). Review is pending.
+- **Next step.** Read the [Phase 3C handoff](briefs/I3C-cuda-geometry-backward.md).
+  Add CUDA `simplex_moments` and `vertex_grad` (ops 10–11). The brief lists the
+  questions to put to the owner before coding. CUDA op 12 and Torch autograd belong
+  to later phases.
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -271,12 +275,25 @@ Measure from updated positions to the final gradient, including validation and s
   [Review](knowledge/build.md#phase-3a-review) moved device selection after shape
   validation and updated the CUDA header. All sanitizer runs reported zero errors.
 
+- 2026-12-17 Phase 3B on `differentiable-interpolation` after `db62a11`. Native CUDA
+  `interpolate_vjp_values` and `interpolate_vjp_bary` are available from C++ and Python
+  for D = 1–3, float32 and float64, both field layouts. Op 8 adds widened products with
+  double atomics, op 9 computes in the input dtype and shares its body with the CPU,
+  whose outputs kept every byte.
+  [On the 44-channel adult atlas](knowledge/rasteriser-cuda.md#gradient-measurements)
+  in float32, op 8 took 44.6 ms channels last and 90.5 ms channels first for 1.23·10⁹
+  atomic updates and matched the CPU in every element. Op 9 took 21.7 and 8.3 ms with a
+  maximum absolute error of 2.384e−7. The aggregate test guards of op 8 are derived from
+  the elementwise interval. [Checks](knowledge/build.md#phase-3b-checks) passed 716
+  tests with six multi-GPU skips and 414 tests in the serial CPU build. All sanitizer
+  runs reported zero errors.
+
 ## In progress
 Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`, and CPU op 12 landed in
 `86b7ef5`. On 2026-12-17 the owner settled R6 decisions D1–D5 in
 [ADR 0017](decisions/0017-cuda-interpolation.md) (deferring D6–D8 to profiling) and ordered
 delivery as **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5 profiling) →
-Phase 4 (PyTorch autograd)**. Phase 3A is complete.
+Phase 4 (PyTorch autograd)**. Phase 3A is complete. Phase 3B is implemented and awaits review.
 
 ## Next
 - doing — Phase 3. Add native CUDA interpolation and gradients in C++ and Python per
@@ -285,12 +302,16 @@ Phase 4 (PyTorch autograd)**. Phase 3A is complete.
   host `check_disjoint` on both backends, layered accuracy guards). Check each CUDA op
   against CPU and the independent NumPy reference.
   - **[3B](briefs/I3B-cuda-interpolation-backward.md).** Independent gradients for vertex
-    values and stored weights (ops 8–9).
-  - **3C.** Simplex moments and vertex position gradients (ops 10–11).
+    values and stored weights (ops 8–9). Implemented, review pending.
+  - **[3C](briefs/I3C-cuda-geometry-backward.md).** Simplex moments and vertex position
+    gradients (ops 10–11).
   - **3D.** Integrate and verify the full chain. Repeat the disk and adult atlas pilots
     using detached GPU arrays and explicit gradients. Compare fixed and moving meshes,
     per-op and full-step timings, numerical errors and peak memory; rebuild R6
     microbenchmarks and evaluate D6–D8 (including `SubWarpCoop16` for `f32` Op 7).
+    Op 8 is twice as slow channels first as channels last on the adult atlas (D8).
+    Tighten the float64 aggregate limits of op 8 from the
+    [measured metrics](knowledge/rasteriser-cuda.md#gradient-accuracy-checks).
 - todo — Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
   Profile complete evaluations on CPU and CUDA using R5 (explicit reuse, masks,
   mask-aware rasterisation, derivative selection, vertex/field layouts, D6–D8) and

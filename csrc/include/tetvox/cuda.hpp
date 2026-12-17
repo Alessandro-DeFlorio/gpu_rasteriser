@@ -8,14 +8,20 @@
 // If needed, check count_claims on the setup before launching either op.
 //
 // All pointers and the trailing stream must belong to the caller's current CUDA device.
-// locate, rasterize, count_claims and interpolate queue work without waiting for the stream.
+// locate, rasterize, count_claims, interpolate, interpolate_vjp_values and interpolate_vjp_bary
+// queue work without waiting for the stream.
 // setup_simplices and barycentrics wait for validation before queuing writes.
 // count_skipped waits for its result.
 // Read outputs on the same stream or synchronise before using them elsewhere.
 //
-// Temporaries use cudaMallocAsync on the stream. K3 needs just an 8-byte work counter. After a
-// synchronisation the first allocation costs about 0.115 ms of host time on the benchmark GPU.
-// tetvox leaves the default memory pool settings unchanged (ADR 0013).
+// Interpolation index precondition (unchecked, ADR 0017). interpolate and both of its gradients
+// trust simplex_id in [-1, num_simplices) and every connectivity index in [0, num_vertices).
+// They read no device data on the host. An invalid index can read or write out of bounds.
+//
+// Temporaries use cudaMallocAsync on the stream. K3 needs just an 8-byte work counter and float
+// interpolate_vjp_values one double per output element. After a synchronisation the first
+// allocation costs about 0.115 ms of host time on the benchmark GPU. tetvox leaves the default
+// memory pool settings unchanged (ADR 0013).
 //
 // Failed host checks throw std::invalid_argument before any output is written, as on the CPU. A
 // CUDA error throws std::runtime_error with the CUDA error string; an error of queued work surfaces
@@ -86,5 +92,31 @@ template <Real T, std::size_t D>
 void interpolate(const int32_t* simplex_id, const T* bary, const ConnectivityView<D>& connectivity,
                  const T* values, int64_t num_samples, int64_t num_channels, ChannelLayout layout,
                  T* field, cudaStream_t stream);
+
+// Both gradients take grad_field in the layout of field above, under the same index precondition,
+// and overwrite their whole output. Overlap of the output with any input throws before launch.
+// Unowned samples and entirely zero upstream vectors contribute nothing, even with nonfinite data.
+//
+// Scatter pi_j * grad_field to grad_values (num_vertices, num_channels), with positive zero rows
+// for unused vertices. Reconstruct pi_0 in T, then widen both factors and add atomically in double.
+// Additions arrive in any order, so the last bits can vary between calls. Double sums directly
+// in grad_values. Float sums in a zeroed temporary of num_vertices * num_channels doubles and is
+// rounded once. Throws std::runtime_error before any write if num_samples * num_channels or
+// num_vertices * num_channels exceeds one launch (128 * (2^31 - 1) threads).
+template <Real T, std::size_t D>
+void interpolate_vjp_values(const int32_t* simplex_id, const T* bary,
+                            const ConnectivityView<D>& connectivity, const T* grad_field,
+                            int64_t num_samples, int64_t num_channels, ChannelLayout layout,
+                            T* grad_values, cudaStream_t stream);
+
+// Write grad_bary (num_samples, D) from differences between vertex values (num_vertices,
+// num_channels) dotted with grad_field. Differences, products and sums use T and allow FMA, so
+// float results can differ from the CPU's widened sums (ADR 0017). Deterministic. No weights
+// are read. Zero channels give all zeros.
+template <Real T, std::size_t D>
+void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& connectivity,
+                          const T* values, const T* grad_field, int64_t num_samples,
+                          int64_t num_channels, ChannelLayout layout, T* grad_bary,
+                          cudaStream_t stream);
 
 }  // namespace tetvox::cuda

@@ -3,12 +3,13 @@
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 from unittest.mock import patch
 
 import _common
 import interpolation_reference as ref
 import numpy as np
+import numpy.typing as npt
 import pytest
 from conftest import kuhn_grid
 from test_interpolation import ATLAS_SAMPLES, DIMS, SEED
@@ -22,26 +23,42 @@ FAN_IN = 8192  # Stress one shared vertex and a dot product of the same length.
 CANCELLATION_SCALE = 2**12  # Reordering the pilot at this scale exceeds its small-formula atol.
 
 
-def check_reduction(
-    result: Array, reference: Array, absolute_sum: Array, terms: int | Array
-) -> None:
+def reduction_interval(
+    reference: Array, absolute_sum: Array, terms: int | Array, dtype: npt.DTypeLike
+) -> tuple[Array, Array]:
     """Bound two reduction orders, then round the interval once to the output dtype."""
     # At most k-1 additions, one product and (for grad_bary) one difference per term's
     # path. Use gamma_(k+1) for each side, even if cancellation leaves a tiny result.
     ku = (terms + 1) * UNIT_ROUNDOFF
     bound = 2 * ku / (1 - ku) * absolute_sum
-    lower = (reference - bound).astype(result.dtype)
-    upper = (reference + bound).astype(result.dtype)
+    return (reference - bound).astype(dtype), (reference + bound).astype(dtype)
+
+
+def check_reduction(
+    result: Array, reference: Array, absolute_sum: Array, terms: int | Array
+) -> None:
+    lower, upper = reduction_interval(reference, absolute_sum, terms, result.dtype)
     assert result.shape == reference.shape
     assert result.flags.c_contiguous
     np.testing.assert_array_equal((lower <= result) & (result <= upper), True)
 
 
-def check_vjps(
+class Oracle(NamedTuple):
+    """Unrounded NumPy results with the absolute sum and length of each reduction."""
+
+    grad: Array  # Upstream in the requested layout and the input dtype.
+    values: ref.Real  # (N, C)
+    value_scale: ref.Real
+    fan_in: npt.NDArray[np.int64]  # (N, 1) incident sample corners.
+    bary: ref.Real  # (*G, D)
+    bary_scale: ref.Real
+
+
+def oracle(
     ids: Indices, bary: Array, simplices: Indices, values: Array, upstream: Array, axis: int
-) -> None:
-    """Compare both calls independently, including a second pass over poisoned outputs."""
-    n, channels = values.shape
+) -> Oracle:
+    """Reference both VJPs for upstream (*G, C), independently of the native code."""
+    n = len(values)
     grad = np.ascontiguousarray(np.moveaxis(upstream, -1, axis))
     u = np.moveaxis(grad, axis, -1).astype(np.float64)
     wide = values.astype(np.float64)
@@ -57,7 +74,16 @@ def check_vjps(
     bary_scale = np.zeros_like(expected_bary)
     delta = wide[vertices[:, 1:]] - wide[vertices[:, :1]]
     bary_scale[owned] = np.abs(delta * u[owned][:, None, :]).sum(axis=-1)
+    return Oracle(grad, expected_values, value_scale, counts, expected_bary, bary_scale)
 
+
+def check_vjps(
+    ids: Indices, bary: Array, simplices: Indices, values: Array, upstream: Array, axis: int
+) -> None:
+    """Compare both calls independently, including a second pass over poisoned outputs."""
+    n, channels = values.shape
+    expected = oracle(ids, bary, simplices, values, upstream, axis)
+    grad = expected.grad
     for reuse in (False, True):
         df = np.full_like(values, np.nan) if reuse else None
         db = np.full_like(bary, np.nan) if reuse else None
@@ -70,8 +96,8 @@ def check_vjps(
         if reuse:
             assert gv is df and gb is db
         assert gv.dtype == gb.dtype == grad.dtype
-        check_reduction(gv, expected_values, value_scale, counts)
-        check_reduction(gb, expected_bary, bary_scale, channels)
+        check_reduction(gv, expected.values, expected.value_scale, expected.fan_in)
+        check_reduction(gb, expected.bary, expected.bary_scale, channels)
 
 
 @pytest.mark.parametrize("dim", DIMS)
@@ -298,13 +324,12 @@ def test_empty_tensor_with_large_leading_extents() -> None:
 Case = tuple[Callable[..., Array], list[Array], Array]
 
 
-@pytest.fixture(params=["values", "bary"])
-def case(request: pytest.FixtureRequest) -> Case:
+def make_case(name: str) -> Case:
     """Two active samples of a segment, with exactly representable results in either order."""
     ids = np.array([0, -1, 0], np.int32)
     simplices = np.array([[0, 1], [1, 2]], np.int32)
     grad = np.array([[2.0, 4.0], [3.0, 0.0], [1.0, 2.0]])
-    if request.param == "values":
+    if name == "values":
         bary = np.array([[0.25], [0], [0.75]])
         op = partial(tetvox.interpolate_vjp_values, num_vertices=3)
         return op, [ids, bary, simplices, grad], np.array([[1.75, 3.5], [1.25, 2.5], [0, 0]])
@@ -314,6 +339,11 @@ def case(request: pytest.FixtureRequest) -> Case:
         [ids, simplices, values, grad],
         np.array([[-8.0], [0], [-4]]),
     )
+
+
+@pytest.fixture(params=["values", "bary"])
+def case(request: pytest.FixtureRequest) -> Case:
+    return make_case(request.param)
 
 
 def test_reuse_and_read_only_inputs(case: Case) -> None:
@@ -430,7 +460,7 @@ def test_other_dlpack_framework(case: Case) -> None:
     np.testing.assert_array_equal(op(*arrays[:-1], inputs[-1]), expected)
 
 
-def test_reject_cuda(case: Case) -> None:
+def test_reject_mixed_devices_before_allocation(case: Case) -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
@@ -443,9 +473,10 @@ def test_reject_cuda(case: Case) -> None:
             with pytest.raises(TypeError):
                 op(*mixed)
         with pytest.raises(TypeError):
-            op(*gpu)
-        with pytest.raises(TypeError):
             op(*inputs[:-1], DLPackArray(gpu[-1]))
+        if not tetvox.cuda_enabled:
+            with pytest.raises(TypeError):
+                op(*gpu)
         empty.assert_not_called()
     out = np.full_like(expected, 7)
     with pytest.raises(TypeError):
