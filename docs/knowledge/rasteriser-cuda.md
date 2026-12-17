@@ -1,15 +1,16 @@
-# The CUDA backend (2026-12-15)
+# The CUDA backend (2026-12-17)
 
-The six array ops in `tetvox/cuda.hpp` run on the current device and caller-supplied stream.
+The six raster ops and [forward interpolation](#forward-interpolation) in `tetvox/cuda.hpp`
+run on the current device and caller-supplied stream.
 `cuda.cu` and `cpu.cpp` use the same per-element procedures in `tetvox/raster.hpp`.
-The Python wrappers in `src/tetvox/raster.py` call the CUDA overloads in
+The Python wrappers in `src/tetvox/raster.py` and `src/tetvox/interpolation.py` call the CUDA overloads in
 `csrc/bindings/module.cpp`. ADR 0012 covers device selection, validation and allocations.
 ADR 0013 selects the K3 launcher and records the performance trade-offs.
 
 ## How it is built
 - **One thread per index.** `detail::for_each` in `csrc/src/cuda_common.cuh` launches
   `for_each_kernel<Body>` with 128 threads per block for setup, both validation passes, skipped
-  counts, barycentrics and claims. It checks `cudaGetLastError` after launch. A non-positive
+  counts, barycentrics, claims and interpolation. It checks `cudaGetLastError` after launch. A non-positive
   count launches nothing. More than 2³¹ − 1 blocks (about 2.7·10¹¹ items) raises
   `std::runtime_error`. The K3 row count has no such limit.
 - **Shared with the CPU** (`csrc/src/common.hpp`, private, not installed): the host argument
@@ -81,6 +82,7 @@ cannot prevent the race. The prior and its choice of snapped or original geometr
 | `locate`, `rasterize` | no | — |
 | `barycentrics` | yes, then queues its kernel | `simplex_id` validation |
 | `count_claims` | no | — |
+| `interpolate` | no | host metadata and overlap checks only |
 
 An empty grid needs no work. With an empty mesh, `locate`, `rasterize` and `count_claims`
 still clear the grid. Read outputs on the same stream or synchronise before using them on
@@ -503,6 +505,81 @@ value (`scratch/i1/tpb_timings.py`, not committed):
   function template, and a generic lambda inside a `__device__` function passed to a
   `__host__ __device__` template (`for_each_in_box`), without `--extended-lambda` and without
   warnings.
+
+## Forward interpolation
+
+Phase 3A (2026-12-17) adds `tetvox::cuda::interpolate` and CUDA dispatch in
+`tetvox.interpolate`. The [contract](../decisions/0017-cuda-interpolation.md) keeps
+connectivity and owner ranges as caller preconditions. Pass the original connectivity,
+value rows for every vertex, and matching IDs and weights, including on gathers.
+The host checks sizes and disjoint storage. Op 7 allocates no scratch, reads no
+device data on the host and performs no stream synchronisation.
+
+The CPU and CUDA implementations share the loop body. Each owned sample reconstructs
+π₀ in the input dtype and gathers D + 1 vertex row pointers once. Indexing the
+connectivity array inside the channel loop caused repeated loads in the generated
+PTX. Hoisting those pointers reduced the 3D float32 kernel to four connectivity
+loads outside the loop. Each of the 128 threads in a block processes one sample.
+Unowned samples write positive zero before any weight or vertex gather.
+
+### Measurements
+
+The [benchmark](../../benchmarks/interpolation.cu) reuses the K3 timing protocol.
+For each mesh, width and storage dtype it interleaves layouts and arithmetic choices
+in shuffled order. It runs at least five warm-up rounds over at least one second,
+then 60 timed rounds using CUDA events on the calling stream. The native variants
+call the public C++ op. The widened control uses the same launcher and loop body
+with double accumulation on float32 inputs. Setup, rasterisation, allocation,
+transfers and comparison against CPU are outside the timings.
+
+Both benchmarks use a blocking stream created by `cudaStreamCreate`. The output
+poisoning in [measure.cuh](../../benchmarks/measure.cuh) runs on the legacy default
+stream, which orders it before the checked launch. If switching to nonblocking
+streams or per-thread default streams, queue the fill on the launch stream too.
+
+**Adult template, 44 channels.** Measured on the RTX PRO 1000 Blackwell laptop
+GPU with nvcc 13.5, `sm_120`. Grid 181 × 217 × 181, 7,109,137 samples. Both layouts
+use the same (54,598, 44) vertex table. Errors cover all 312,802,028 field entries.
+
+| Storage and arithmetic | Channels last median / p95 (ms) | Channels first median / p95 (ms) | Max absolute error | Relative L2 |
+|---|---:|---:|---:|---:|
+| float32 native | 18.655 / 20.408 | 6.866 / 7.468 | 1.192e−7 | 3.395e−8 |
+| float32 widened | 35.722 / 41.983 | 36.787 / 43.088 | 0 | 0 |
+| float64 native | 24.886 / 30.887 | 18.515 / 22.710 | 3.331e−16 | 5.320e−17 |
+
+**Synthetic jittered 64³ Kuhn grid.** Native float32 median / p95 in ms.
+
+| Channels | Last | First |
+|---|---:|---:|
+| 1 | 0.013 / 0.015 | 0.013 / 0.015 |
+| 7 | 0.071 / 0.074 | 0.024 / 0.027 |
+| 44 | 0.610 / 0.632 | 0.179 / 0.188 |
+
+With channels first, adjacent threads write adjacent elements at each channel.
+On the adult atlas, native float32 gave a 1.91× speedup over widening with channels
+last and a 5.36× speedup with channels first. Measure the complete cost and backward
+path before choosing a field layout for an application. The comparison excludes
+layout conversions. Cooperative channel processing remains a Phase 3D experiment.
+
+The compiler reported 38, 40, 40 registers in 1D, 2D and 3D for float32 and
+40, 48, 48 for float64. The widened 3D control used 56 registers. All had zero
+stack frame and spill bytes. See the [build procedure](build.md#cuda-interpolation-checks).
+
+### Accuracy checks
+
+The [CUDA tests](../../tests/test_interpolation_cuda.py) keep weights in their
+original dtype when reconstructing π₀. They compare with both CPU op 7 and
+the independent NumPy formula using widened values. For n = D + 1 terms use
+the elementwise bound `2 γ_n Σ |π_j F_j| + 2 n η`, where `γ_n = n u / (1 − n u)`,
+u is half the dtype epsilon and η its smallest positive subnormal. This allows for
+rounding on both sides, including gradual underflow. Unowned zeros, unclamped
+weight reconstruction and repeated-launch stability have separate exact checks.
+
+With four equal weights, four copies of the smallest float32 subnormal give zero
+in native arithmetic and one subnormal after widening. The sequence of weighted
+terms `2²⁴, 1, −2²⁴, 0` similarly gives zero versus one. These examples explain
+why a fixed ulp limit can fail near zero. See also the
+[seven-class measurement](samseg-data-term-benchmark.md#cuda-forward-precision).
 
 ## Error checking of CUDA API calls (internal)
 - CUDA API calls other than launches are checked like launches and raise the same

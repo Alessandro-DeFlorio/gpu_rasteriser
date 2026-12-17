@@ -3,7 +3,8 @@
 Status: accepted for Phase 2 (2026-12-15). The zero-gradient shortcut is provisional.
 This extends [ADR 0009](0009-op-inventory-and-rasterize-api.md) and
 [ADR 0010](0010-dimension-generic-rasteriser.md). It covers the generic CPU path.
-CUDA reduction precision and performance choices remain open.
+[ADR 0017](0017-cuda-interpolation.md) records the subsequent CUDA precision and
+validation decisions and the host overlap checks on both backends.
 
 ## Interface
 

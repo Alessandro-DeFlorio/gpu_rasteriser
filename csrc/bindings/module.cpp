@@ -419,7 +419,6 @@ void bind_interpolate(nb::module_& m) {
       "interpolate",
       [](Ids simplex_id, Input bary, Simplices simplices, Values values, int channel_axis,
          Grid<T, Dev> field, std::uintptr_t stream) {
-        typename Backend::Scope scope(simplex_id, bary, simplices, values, field);
         with_samples(
             simplex_id, simplices, static_cast<int64_t>(values.shape(0)), channel_axis,
             [&]<std::size_t D>(const tetvox::ConnectivityView<D>& connectivity, int64_t samples,
@@ -428,11 +427,12 @@ void bind_interpolate(nb::module_& m) {
                                    "bary must have shape (*simplex_id.shape, D)");
               require_sample_shape(simplex_id, field, values.shape(1), layout,
                                    "field shape disagrees with simplex_id, values or channel_axis");
+              typename Backend::Scope scope(simplex_id, bary, simplices, values, field);
               Backend::interpolate(simplex_id.data(), bary.data(), connectivity, values.data(),
                                    samples, static_cast<int64_t>(values.shape(1)), layout,
                                    field.data(), stream);
+              scope.restore();
             });
-        scope.restore();
       },
       nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
       nb::arg("simplices").noconvert(), nb::arg("values").noconvert(), nb::arg("channel_axis"),

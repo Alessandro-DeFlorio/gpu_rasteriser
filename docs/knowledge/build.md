@@ -82,6 +82,73 @@ Verified on the dev machine (2026-11-23):
 - (Verified 2026-11-23) `add_subdirectory(<tetvox>)` from a CUDA project works through the
   `tetvox::tetvox` alias. The parent's `CMAKE_CUDA_ARCHITECTURES` takes precedence.
 
+## CUDA interpolation checks
+
+Verified 2026-12-17 for Phase 3A. From the repository root in `tetvox-dev` with
+the editable install, run the focused tests and all gates with
+
+```bash
+python -m pytest -q -rs tests/test_interpolation_cpu.py tests/test_interpolation_cuda.py
+scripts/check.sh -rs
+python scripts/kernel_stats.py build/cpp/core/CMakeFiles/tetvox_core.dir/csrc/src/interpolation_cuda.cu.o
+for tool in memcheck initcheck synccheck; do
+  /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 build/cpp/example/tetvox_example
+done
+/usr/local/cuda/bin/compute-sanitizer --tool memcheck --error-exitcode 10 \
+  python -m pytest -q -rs tests/test_interpolation_cuda.py
+```
+
+The full check passed both installed consumers, all 30 K3 cases at both batch sizes,
+the Python examples and 602 tests. Three tests require a second GPU and skipped.
+Compute Sanitizer reported zero errors for the installed CUDA consumer. A separate
+C++ probe using the installed headers exercised both backends, both dtypes and
+1D–3D, including invalid counts, layout, byte-size limits and overlap before writes.
+The [serial build procedure](#phase-2a-baseline) without CUDA or OpenMP passed the
+installed CPU consumer and all 414 applicable Python tests (omit the `-k` filter).
+
+To reproduce the [forward measurements](rasteriser-cuda.md#forward-interpolation)
+and compiler register and spill diagnostics, use a separate build directory.
+
+```bash
+cmake -S . -B build/phase3a -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTETVOX_BUILD_BENCHMARKS=ON -DCMAKE_CUDA_FLAGS="-Xptxas=-v"
+cmake --build build/phase3a --target interpolation
+OMP_NUM_THREADS=14 build/phase3a/benchmarks/interpolation
+```
+
+The synthetic cases always run. The optional adult atlas uses a full 44-channel
+field, about 2.33 GiB on device in float64 plus two fields on the host for comparison.
+The release build also produces this executable under `build/cpp/core/benchmarks/`
+when running the project checks. Timings are separate from the checks.
+
+### Phase 3A review
+
+The independent review of `12c7f72` approved the implementation with two corrections.
+The [binding](../../csrc/bindings/module.cpp) now validates the sample dimensions,
+layout and shapes before constructing the device guard. A rejected call used to
+be able to select another device when the previous one had no primary context
+([ADR 0012, amendment 2](../decisions/0012-cuda-backend-contract.md)).
+The installed [CUDA header](../../csrc/include/tetvox/cuda.hpp) now lists
+`interpolate` among the calls that enqueue work without waiting.
+
+The reviewer also checked an unaligned one-byte overlap, ranges near `UINTPTR_MAX`,
+empty calls with null pointers, invalid counts and overflowing byte sizes.
+Python probes covered huge empty extents, adjacent and empty output ranges,
+overlap with integer connectivity, nonfinite values, mixed pinned host and CUDA
+arrays, and explicit stream 0 inside a non-default torch stream. These were
+one-off checks. The permanent [multi-GPU test](../../tests/test_interpolation_cuda.py)
+passes a wrong-shaped output on another device to detect a device check before
+shape validation. It also checks the device error with a correctly shaped output.
+
+After both corrections, the full and serial suites repeated the counts above.
+All three sanitizer tools reported zero errors on the installed consumer. Python
+memcheck reported zero errors with 74 passes and one two-GPU skip. The single GPU
+available here leaves device switching and the new validation-order assertion
+unverified on hardware. CMake repeated its existing conda `libgomp.so.1` search-path
+warning for the benchmarks. Both targets built and the K3 comparison passed.
+The kernels were unchanged. The [register counts](rasteriser-cuda.md#forward-interpolation)
+matched the earlier build. See the [Phase 3B handoff](../briefs/I3B-cuda-interpolation-backward.md).
+
 ## CPU interpolation checks
 
 ### Fused CPU costs

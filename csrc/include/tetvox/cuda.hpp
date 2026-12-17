@@ -8,8 +8,9 @@
 // If needed, check count_claims on the setup before launching either op.
 //
 // All pointers and the trailing stream must belong to the caller's current CUDA device.
-// locate, rasterize and count_claims queue work without waiting for the stream. setup_simplices
-// and barycentrics wait for validation before queuing writes. count_skipped waits for its result.
+// locate, rasterize, count_claims and interpolate queue work without waiting for the stream.
+// setup_simplices and barycentrics wait for validation before queuing writes.
+// count_skipped waits for its result.
 // Read outputs on the same stream or synchronise before using them elsewhere.
 //
 // Temporaries use cudaMallocAsync on the stream. K3 needs just an 8-byte work counter. After a

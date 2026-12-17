@@ -3,7 +3,7 @@
 Every agent session reads this file first and updates it last. Status: `todo` / `doing` / `done` /
 `blocked(<why>)`.
 
-## Resume here (2026-12-16)
+## Resume here (2026-12-17)
 
 Branch `differentiable-interpolation`. The current priority is **speed for a complete
 cost and position gradient**, while keeping a general route for other objectives.
@@ -17,15 +17,21 @@ Measure from updated positions to the final gradient, including validation and s
 - **Read before changing numerics.** [ADR 0016](decisions/0016-cpu-accumulation.md)
   records the explicit evidence floor, rejection rules and C++ cost interface.
   The [measurements](knowledge/samseg-data-term-benchmark.md#native-cpu-operation)
-  separate arithmetic precision from input rounding. The real float32 input had 67
-  zero active mixtures without a floor. A speed comparison cannot settle the objective.
-- **Next session.** Review [R6 decisions D1–D5](research/R6-external-differentiable-mesh-libs.md#decision-list)
-  with the owner before Phase 3A. These cover precision, FMA, validation, aliasing and
-  accuracy checks. Then start CUDA forward interpolation in both layouts. The
-  [reduced GPU experiment](knowledge/samseg-data-term-benchmark.md#gpu-timings)
-  consumes an existing raster. Whether to bring that SAMSEG route forward and whether
-  to fuse CUDA rasterisation remain open. No CUDA op 12 or Torch autograd has shipped.
-- **Verify.** [Build and test notes](knowledge/build.md#fused-cpu-costs) work without
+  separate arithmetic precision from input rounding. On the real float32 input, widened
+  interpolation gave 67 zero active mixtures without a floor and
+  [native CUDA gave 70](knowledge/samseg-data-term-benchmark.md#cuda-forward-precision).
+- **Phase 3 contract settled.** Owner settled R6 decisions D1–D5 in
+  [ADR 0017](decisions/0017-cuda-interpolation.md) (D1 = C native `T` math in Ops 7/9 +
+  `Temporary<double>` L2 atomics in Ops 8/10/11; D2 = A `DFMA`; D3 = B async CUDA ops
+  7–11 without device index pre-passes; D4 = A host `check_disjoint` on CPU and CUDA;
+  D5 = A layered test guards; D6–D8 deferred to Phase 3D / Phase 5 profiling) and set
+  the delivery order to **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5
+  profiling) → Phase 4 (PyTorch autograd)**.
+- **Next step.** Read the [Phase 3B handoff](briefs/I3B-cuda-interpolation-backward.md).
+  Add independent CUDA `interpolate_vjp_values` and `interpolate_vjp_bary` (ops 8–9).
+  Follow the reviewed binding order from op 7. Validate shapes before selecting a device.
+  CUDA ops 10–12 and Torch autograd belong to later phases.
+- **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
 
@@ -255,34 +261,44 @@ Measure from updated positions to the final gradient, including validation and s
   passed 518 tests with two multi-GPU skips. A separate serial CPU build passed the
   installed C++ consumer and 50 focused Python tests.
 
-## In progress
-Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`.
-On 2026-12-16 the owner moved CUDA interpolation ahead of Torch autograd. The CPU
-pilot already exercised explicit gradients with GD and Adam. Measuring the same paths
-on CUDA will inform what the Torch wrapper needs to save and reuse.
+- 2026-12-17 Phase 3A in `12c7f72` on `differentiable-interpolation`. Native CUDA forward
+  interpolation is available from C++ and Python for D = 1–3, float32 and float64,
+  both field layouts. CPU ops 7–11 and CUDA op 7 reject overlapping outputs.
+  The [forward benchmark](knowledge/rasteriser-cuda.md#forward-interpolation) measured
+  18.66 ms channels last and 6.87 ms channels first on the 44-channel adult atlas in float32. Maximum
+  absolute error against CPU was 1.192e−7. [Checks](knowledge/build.md#cuda-interpolation-checks)
+  passed 602 tests with three multi-GPU skips and 414 tests in the serial CPU build.
+  [Review](knowledge/build.md#phase-3a-review) moved device selection after shape
+  validation and updated the CUDA header. All sanitizer runs reported zero errors.
 
-The [R6 report](research/R6-external-differentiable-mesh-libs.md) arrived on 2026-12-16 as a
-draft. The owner has not yet reviewed it or answered its decisions D1–D8, and D1–D5 are needed
-before Phase 3A. The [SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) of the same
-day bears on D1 (precision) and on the order of Phases 3 and 6; see the open questions.
+## In progress
+Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`, and CPU op 12 landed in
+`86b7ef5`. On 2026-12-17 the owner settled R6 decisions D1–D5 in
+[ADR 0017](decisions/0017-cuda-interpolation.md) (deferring D6–D8 to profiling) and ordered
+delivery as **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5 profiling) →
+Phase 4 (PyTorch autograd)**. Phase 3A is complete.
 
 ## Next
-- todo — Phase 3. Add native CUDA interpolation and gradients in C++ and Python.
-  Start with [R6](research/briefs/R6-external-differentiable-mesh-libs.md) to compare
-  kernel designs, reduction accuracy and memory costs. Keep the CPU double accumulation
-  baseline ([ADR 0015](decisions/0015-cpu-interpolation.md)) and check each CUDA op
+- doing — Phase 3. Add native CUDA interpolation and gradients in C++ and Python per
+  [ADR 0017](decisions/0017-cuda-interpolation.md) (native `T` math in Ops 7/9,
+  `Temporary<double>` L2 atomics in Ops 8/10/11, async without device index pre-passes,
+  host `check_disjoint` on both backends, layered accuracy guards). Check each CUDA op
   against CPU and the independent NumPy reference.
-  - **3A.** Forward interpolation (op 7). Support both channel layouts. Assess whether
-    [`interpolate_channel`](../csrc/include/tetvox/interpolation.hpp) needs a selectable
-    accumulator type for CUDA.
-  - **3B.** Independent gradients for vertex values and stored weights (ops 8–9).
-  - **3C.** Simplex moments and vertex position gradients (ops 10–11). For scatters,
-    combine per warp and simplex first, then measure block reductions (ADR 0010 D3).
-    Check the zero-gradient shortcut on sparse and dense inputs.
+  - **[3B](briefs/I3B-cuda-interpolation-backward.md).** Independent gradients for vertex
+    values and stored weights (ops 8–9).
+  - **3C.** Simplex moments and vertex position gradients (ops 10–11).
   - **3D.** Integrate and verify the full chain. Repeat the disk and adult atlas pilots
     using detached GPU arrays and explicit gradients. Compare fixed and moving meshes,
-    per-op and full-step timings, numerical errors and peak memory.
-- todo — Phase 4. Add optional Torch autograd over CPU and CUDA. Exercise the
+    per-op and full-step timings, numerical errors and peak memory; rebuild R6
+    microbenchmarks and evaluate D6–D8 (including `SubWarpCoop16` for `f32` Op 7).
+- todo — Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
+  Profile complete evaluations on CPU and CUDA using R5 (explicit reuse, masks,
+  mask-aware rasterisation, derivative selection, vertex/field layouts, D6–D8) and
+  compare specialised CUDA SAMSEG costs on a stored raster against fused rasterisation
+  (`accumulate<Cost>` on CUDA). Evaluate reuse across objectives and revisit a curvature
+  policy when needed (R2 addendum A4).
+- todo — Phase 4. Add optional Torch autograd over CPU and CUDA (moved after Phase 5/6 so
+  underlying CUDA ops, layouts and fast paths are settled by profiling first). Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
   Adam, affine pullbacks and constrained transforms defined in Python. Evaluate the need
   for a convenience sampling call before finalising the Torch interface. Keep setup
@@ -290,11 +306,6 @@ day bears on D1 (precision) and on the order of Phases 3 and 6; see the open que
   disk pilot, halving invalid updates left 54–80 of 100 accepted steps unchanged on the
   snapped lattice without regularisation. Test how callers detect stalled trials and
   retry without advancing Adam state. The edge penalty prevented folds in this pilot.
-- todo — Phase 5. Profile complete evaluations on CPU and CUDA using R5 below. Include
-  explicit reuse, masks, derivative selection and both vertex and field layout choices.
-- todo — Phase 6. Compare specialised costs on a stored raster with internal rasterisation
-  on CUDA. CPU gradient-only `accumulate<Cost>` is available. Evaluate reuse across
-  several objectives and revisit a curvature policy when needed (R2 addendum A4).
 - todo — Deformation prior as a separate per-tet op (3D only until analysed, ADR 0010), including
   the fold check (R2 addendum A2). Decide whether it reads the snapped geometry of `SimplexSetup`
   (ADR 0009).
@@ -313,9 +324,10 @@ day bears on D1 (precision) and on the order of Phases 3 and 6; see the open que
 
 ## Experiments (benchmarks that settle open choices)
 - [R6 — CUDA interpolation and gradient reductions](research/briefs/R6-external-differentiable-mesh-libs.md).
-  The [draft report](research/R6-external-differentiable-mesh-libs.md) of 2026-12-16 awaits
-  owner review. Its microbenchmark harness was not kept, so Phase 3D must rebuild the
-  measurements it relies on.
+  The [draft report](research/R6-external-differentiable-mesh-libs.md) informed ADR 0017.
+  Phase 3A preserves the [forward comparison](../benchmarks/interpolation.cu).
+  R6 §2.3 corrects a factor-of-ten error in the op 8 throughput estimate.
+  Rebuild the remaining microbenchmarks for Phase 3D before relying on their timings.
 - [R5 — Interpolation efficiency](research/briefs/R5-interpolation-efficiency.md). Compare
   mask placement, reuse and validation, selective and combined gradients, and generic,
   reduced and fused cost evaluation. Possible speedups remain open pending measurements.
@@ -330,7 +342,8 @@ day bears on D1 (precision) and on the order of Phases 3 and 6; see the open que
   (R2 addendum A5). Measured for the SAMSEG reduced kernel on one mesh: float32 and double
   moment atomics gave the same gradient error (set by snapping) and differ by 0.25 ms
   ([benchmark](knowledge/samseg-data-term-benchmark.md#against-an-independent-float64-referee)).
-  R6 measured the two-level variant as slower than direct double atomics. Not yet decided.
+  R6 measured the two-level variant as slower than direct double atomics. ADR 0017
+  selects double atomics for generic CUDA reductions. The reduced cost policy remains open.
 - Tet-parallel vs voxel-parallel accumulation.
 - (R1) Snapping precision k ∈ {8…16}: ownership and cost on the start and final meshes of
   `data/samseg_runs/`, on positions interpolated between them, and with random jitter.
@@ -341,12 +354,12 @@ day bears on D1 (precision) and on the order of Phases 3 and 6; see the open que
 
 ## Open questions
 - From the [SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) (2026-12-16), for the
-  owner:
-  1. Bring the reduced CUDA SAMSEG cost (now Phase 6) forward? Only that route met the bar of being
-     at least as fast as the CUDA prototype; the generic chain of Phase 3 did not in double or
-     at 44 classes.
-  2. Precision of a reduced cost kernel: all-double (ADR 0015, R6 D1), or float32 per-voxel
-     arithmetic with double atomics, which measured as accurate here and 28 % faster.
+  owner (for Phase 5/6):
+  1. Settled 2026-12-17: run Phase 3 (generic CUDA ops 7–11) first, then Phase 5/6
+     (CUDA SAMSEG cost + R5 profiling) ahead of Phase 4 (PyTorch autograd).
+  2. Precision of a reduced cost kernel: all-double vs float32 per-voxel arithmetic with
+     double atomics (consistent with [ADR 0017](decisions/0017-cuda-interpolation.md) D1,
+     measured as accurate here and 28 % faster).
   3. Evidence floor: the CUDA prototype adds `FLT_EPSILON` to the mixture, the CPU prototype
      `DBL_EPSILON`, the tetvox NumPy cost nothing. The cost moves by 3.4 % between the extremes
      on the real snapshot, and the floor caps the gradient where the mixture is almost zero.

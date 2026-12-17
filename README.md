@@ -6,8 +6,8 @@ centre in the domain has one owning simplex and a set of barycentric coordinates
 piecewise-linear interpolator whose output is differentiable with respect to vertex positions and
 vertex values.
 
-Native CPU and CUDA operations cover rasterisation. The CPU also supports interpolation
-and gradients for vertex values, stored weights and vertex positions in 1D, 2D and 3D. The
+Native CPU and CUDA operations cover rasterisation and forward interpolation in 1D, 2D and 3D.
+The CPU also supports gradients for vertex values, stored weights and vertex positions. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses
 the native CPU operations in float64 to interpolate one field and compute position and value
 gradients for both SAMSEG and half-squared error. See the
@@ -52,7 +52,7 @@ Include `<tetvox/cuda.hpp>` for `tetvox::cuda::*`. Each op takes the same argume
 `tetvox::cpu` counterpart plus a trailing `cudaStream_t`. Select the device that owns the buffers
 and stream before calling. See the [C++ example](examples/cpp/main.cpp).
 
-`locate`, `rasterize` and `count_claims` queue work without waiting. `setup_simplices` and
+`locate`, `rasterize`, `count_claims` and `interpolate` queue work without waiting. `setup_simplices` and
 `barycentrics` wait for validation before queuing writes. `count_skipped` waits for its result.
 Use outputs on the same stream or synchronise first. After a synchronisation, the first temporary
 allocation cost about 0.115 ms of host time on our GPU. tetvox leaves the default pool unchanged.
@@ -83,7 +83,7 @@ For torch inputs and outputs, use tensors with `is_neg() == False`. The kernels 
 storage and cannot apply a lazy negative flag. Use `tensor.resolve_neg()` for inputs and
 pass a regular writable tensor for `out=`.
 
-### Interpolate on CPU
+### Interpolate on CPU or CUDA
 
 For fixed geometry, reuse the owner IDs and weights as the vertex values change.
 
@@ -97,12 +97,23 @@ Use `channel_axis=0` for `(C, *G)`. The barycentric array always has shape `(*G,
 G can have one through D axes, including a slice or a vector of selected samples.
 Use C-contiguous arrays and make any slice copies explicitly. Match the dtype of
 `values` to `bary` (float32 or float64). With mixed CPU inputs, allocation follows
-`values`. Keep `out` disjoint from the inputs.
+`values`. Interpolation and its four gradient operations reject any byte overlap
+between `out` and a nonempty input, including setup arrays.
+
+**CUDA index precondition.** Use IDs and weights from the same raster, keep its
+connectivity intact and supply one value row per vertex. For custom samples,
+ensure `-1 <= simplex_id < len(simplices)` and `0 <= simplices < len(values)`
+elementwise. CPU interpolation checks these ranges. CUDA interpolation trusts them
+to stay asynchronous, so an invalid index can read outside an array. With prepared
+inputs and `out=`, you can capture and replay the interpolation in a CUDA graph.
 
 Unowned samples give zero. Use `simplex_id >= 0` to distinguish them from owned
-samples whose interpolated value is zero. The CPU reconstructs the first weight in
-the input dtype without clamping and computes each weighted sum in double precision.
-See the [rounding measurements](docs/knowledge/snapping-and-interpolation-error.md#4-rounding-of-the-dtype).
+samples whose interpolated value is zero. Both backends reconstruct the first weight
+in the input dtype without clamping. The CPU computes weighted sums in double precision.
+CUDA uses the input dtype and allows fused multiply-adds. For cancellation or very
+small contributions, use float64 throughout. See the [accuracy and timing results](docs/knowledge/rasteriser-cuda.md#forward-interpolation).
+
+### Compute gradients on CPU
 
 Given a loss gradient `grad_field` in the same layout and dtype as `field`, request
 either derivative independently. Use the same values that produced the field.

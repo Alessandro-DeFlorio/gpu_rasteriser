@@ -267,6 +267,34 @@ Use the `native` and `fused` routes of [bench_cpu.py](../../benchmarks/samseg_da
 with `OMP_NUM_THREADS=14 OPENBLAS_NUM_THREADS=1`. Run with `--channels 44` for the
 synthetic comparison.
 
+### CUDA forward precision
+
+On 2026-12-17 the public Phase 3A CUDA `interpolate` reproduced the experimental
+native float32 field on the seven-class snapshot. The following comparison isolates
+op 7. Both runs use the same float32 inputs, owners and weights, the benchmark's
+additive `FLT_EPSILON`, and the same widened cost and backward kernels.
+
+| Change from widened op 7 | Cost difference | Position gradient relative L2 | Maximum absolute gradient difference |
+|---|---:|---:|---:|
+| Public CUDA op 7, channels last | −0.000739 | 1.343e−8 | 2.441e−4 |
+
+With the floor removed **for the diagnostic only**, the double-precision dot product
+of each field row with its likelihoods gave 67 zero active mixtures after widening
+and 70 after native interpolation. None were negative. The three changed mixtures
+were 3.26e−50 to 6.20e−48 before the change. Tiny contributions can round to zero
+in a float32 weighted sum. Both routes already have zeros without a floor.
+These results measure one snapshot and leave the objective to the caller.
+
+To reproduce using the [GPU driver](../../benchmarks/samseg_data_term/bench_gpu.py)
+after its build step, create `data = Data(None)` and `tv = Tetvox(data, False)`,
+call `tv.dense()`, then evaluate `tv.route(tv.generic_stages("f64"))()`. Save a copy
+of the gradient before reusing the buffers. In a second copy of the stages, replace
+only the `"interpolate"` callback with
+`lambda: tetvox.interpolate(tv.ids, tv.bary, data.simplices, data.alphas, out=tv.field)`.
+Evaluate the modified route. For either field count zeros in
+`(tv.field.double() * data.likelihoods.double()).sum(-1)` where
+`(tv.ids >= 0) & data.mask.bool()`.
+
 ## Accuracy
 
 ### The experiment kernels reproduce tetvox's CPU ops

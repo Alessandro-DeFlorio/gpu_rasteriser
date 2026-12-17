@@ -274,6 +274,9 @@ def test_multi_gpu() -> None:
                 tetvox.interpolate(*inputs[:3], other[-1])
             empty.assert_not_called()
         out = to_gpu(np.full((3, 1), 7, np.float32), "cuda:0")
+        # A wrong shape must fail before Scope even checks the arrays' device IDs.
+        with pytest.raises(ValueError, match="field shape"):
+            tetvox.interpolate(*inputs, out=out[:2])
         with pytest.raises(ValueError, match="different CUDA devices"):
             tetvox.interpolate(*inputs, out=out)
         np.testing.assert_array_equal(to_host(out), 7)

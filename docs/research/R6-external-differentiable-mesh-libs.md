@@ -3,6 +3,11 @@
 Status: draft
 Brief: `briefs/R6-external-differentiable-mesh-libs.md`
 
+**Phase 3A review, 2026-12-17.** [ADR 0017](../decisions/0017-cuda-interpolation.md)
+records the owner's decisions after this draft. Use its arithmetic and validation
+rules for implementation. The review corrected the derived atomic throughput
+estimates in §§2.3, 2.5, 2.6 and 5.2. The original measurements are unchanged.
+
 Tags: **[V]** verified (read directly in the cited primary source at its pinned commit, or in the
 current `tetvox` tree at `a6a04a4`), **[M]** measured by an isolated CUDA C++ microbenchmark written
 for this report and run on the development RTX PRO 1000 Blackwell Generation Laptop GPU (`sm_120`;
@@ -47,9 +52,9 @@ keeping `csrc/include/tetvox/interpolation.hpp` as the single shared math source
 1. **Preserve ADR 0015's `double`-widened arithmetic across all five CUDA ops in Phase 3A–3C, and
    formally supersede ADR 0005 / ADR 0010 D3's *"float32 inside a block, float64 across blocks"*
    rule for Phase 3 correctness.** On the development consumer Blackwell GPU (`sm_120`), SM FP64 FMA
-   throughput is 1:55.1 of FP32 (`222.4` vs `12,247.3 GFLOP/s`), **but** hardware L2 `atomicAdd` on
-   `double` runs at `3.64 Gatom/s` — only `1.87×` slower than `float` (`6.79 Gatom/s`) because L2
-   atomic units bypass the SM's 1:64 FP64 ALU throttle **[M]**. Rounding products, vertex
+   throughput is 1:55.1 of FP32 (`222.4` vs `12,247.3 GFLOP/s`). The separate §2.1
+   microbenchmark measured `atomicAdd` at `3.64 Gatom/s` for `double` and `6.79 Gatom/s`
+   for `float` **[M]**. Rounding products, vertex
    differences, or intra-warp partial sums to `float32` breaks ADR 0015's exact precision invariants
    ($(1+\varepsilon)^2 - (1+2\varepsilon) = \varepsilon^2$, $(2^{24}-(-1)) - 2^{24} = 1$) **[V]**
    and slows or degrades real atlas scatters, whereas direct L2 `double` atomic accumulation into a
@@ -350,9 +355,13 @@ on `181 × 217 × 181` adult atlas (`M = 7,109,137`, `N = 54,598`) **[M]**:**
    than 14-core CPU's `1303–1476 ms`):** For `ChannelLayout::last`, mapping `idx = s * C + c` gives
    100% unit-stride coalesced reads of the `1.165 GiB` `grad_field` tensor **and** spreads the 32
    threads of a warp across 32 *distinct* channel offsets `v_j * C + c` inside the L2-resident
-   `18.33 MiB` `Temporary<double>` buffer! At `1.232 × 10⁹` `double` atomics divided by `3.64 Gatom/s`
-   peak L2 FP64 atomic throughput (`33.8 ms`), `SampleChannel_FP64` (`34.63 ms`) runs at **97.6% of
-   hardware L2 FP64 atomic throughput** without touching the SM's 1:64 FP64 addition pipe **[M, I]**!
+   `18.33 MiB` `Temporary<double>` buffer.
+   **Throughput correction [I, analytical].** Before skips there are at most
+   `6,998,400 × 44 × 4 = 1,231,718,400` updates. At the §2.1 microbenchmark rate of
+   `3.64 Gatom/s` these would take **338.4 ms**. The earlier `33.8 ms` estimate was
+   off by a factor of ten. The reported `34.625 ms` **[M]** is a whole-op timing.
+   The issued update count and a comparable peak rate were not established, so the
+   earlier claim of 97.6% utilisation is withdrawn.
    By contrast, SM-side warp-owner `double` reductions (`136.82 ms`) and shared-memory run merging
    (`61.39 ms`) move `double` additions onto the 1:64 throttled SM FP64 pipe (or add barrier/strided
    overhead) and run `1.77×–3.95×` slower **[M]**.
@@ -471,9 +480,9 @@ measured that 128-thread block reductions cut unique owner groups by only `2.8%`
   `WarpOwner_FP32Local_FP64Global` (`5.537 ms`), while being only **`0.20 ms` (4.3%) slower** than
   unsafe `Direct_FP32_Global` (`4.711 ms`) and matching CPU `simplex_moments` **bit for bit (`0`
   mismatches across all `4,067,916` outputs)** **[M]**!
-- **Why?** The `31.04 MiB` `double` moment array fits in `sm_120`'s `32 MiB` L2 cache (`83.98M`
-  atomics / `3.64 Gatom/s` ≈ `23 ms` theoretical worst-case, reduced further to `4.91 ms` by zero-grad
-  skips and L2 cache-line coalescing across the 12 contiguous `double`s of each tet!). When warp
+- **Why?** The `31.04 MiB` `double` moment array fits in `sm_120`'s `32 MiB` L2 cache.
+  At most `83,980,800` updates are needed before skips. The §2.1 microbenchmark does
+  not bound this kernel's runtime or explain the measured `4.91 ms`. When warp
   lanes instead shuffle and add `12` `double`s on the SM (`WarpOwner_FP64Local`), they pay `24+` 32-bit
   shuffles plus serial/tree `DADD`s on the 1:64 SM FP64 pipe for a mere `2.15×` atomic reduction
   (`54.1%` of groups are singletons!) **[M, I]**.
@@ -528,8 +537,9 @@ stream)` — no cached topology object exists in `SimplexSetup` or `Connectivity
 cached CSR!) by `2.9×–3.2×` **[M, I]**:**
 1. In `SimplexScatter`, each `ok` simplex computes `simplex_inverse` ($D^2 = 9$ `double` multiplies
    from `normals` and `bary_scale`) **once** and reuses $A^{-1}$ across all $D + 1 = 4$ corners,
-   issuing at most `12` `double` atomics into a tiny **`1.25 MiB`** buffer (`N · 3 · 8 B`) that stays
-   100% hot in L2 (`4.07M` atomics / `3.64 Gatom/s` → `< 0.4 ms` total!) **[M, I]**.
+   issuing at most `12` `double` atomics into a **`1.25 MiB`** buffer (`N · 3 · 8 B`).
+   The buffer fits in L2. Applying the §2.1 rate to the full `4.07M` potential updates
+   gives `1.12 ms`. Actual update counts depend on skips **[I, analytical]**.
 2. In `VertexGather_CSR`, each vertex gathers over its `24.84` average (`76` max, causing severe
    intra-warp loop-length divergence!) incident `(simplex, corner)` entries and either **recomputes
    `simplex_inverse` `4×` (`1.36M` times instead of `339k`)** with random gathers from `53.3 MiB` of
@@ -918,8 +928,8 @@ and includes L2 evictions of `Temporary<double>` RMW traffic **[I, analytical es
 **Structural separation of fixed-mesh scatter vs moving-mesh field + cost (and implications for sparse
 values, compaction, and Phase 5/6 fusion) **[M, I]**:**
 1. **Fixed-mesh value scatter (`Op 8`):** Dominated on CPU (`1303–1476 ms`) by OpenMP `double` atomic
-   contention across 14 cores; on GPU (`34.63 ms` at `C = 44`), it is bounded by **`1.232 Billion` L2
-   FP64 atomic updates** (`1.232e9 / 3.64e9 = 33.8 ms`) plus reading `1.165 GiB` of `grad_field`
+   contention across 14 cores. The GPU run (`34.63 ms` at `C = 44`) has up to **1.232 billion
+   FP64 atomic updates** before skips (§2.3) and a `1.165 GiB` `grad_field`
    **[M, I]**. Notice that in SAMSEG, each tetrahedron has only a small subset of non-zero tissue
    priors (`~4–8` non-zero classes out of `44`, `docs/knowledge/atlas-format.md`)! Both sparse class
    tables and class compaction (`C = 44 → 8..16`, reducing `Op 8` from `34.63 ms` to `6.78–14.52 ms`
@@ -1025,7 +1035,7 @@ harnesses under `/tmp/r6_bench/` (removed after verification; repository tree un
 | | Warp-owner `__match_any_sync` (`double` or `float` local) | Cuts atomics `2.15×` on C-order grids. | Moves `DADD` onto 1:64 SM FP64 pipe (`136.8 ms`), or loses `(1+eps)^2` precision in `f32` (`95.6 ms`) **[M]**. | Reject for Op 8. |
 | | CUB RadixSort + CSR gather (`FloatFloat`/`double`) | Deterministic, atomic-free (`1.16 ms` sort) **[M]**. | `109–440 MiB` sort scratch; rebuilds every step when mesh moves **[M, I]**. | Defer to R5 fixed-mesh multi-step study. |
 | **Op 9 (`vjp_bary`)** | **1-thread-per-sample (`double` diffs/sums) + small-`M` `Coop32` fallback** | `36.02 ms` on `7.11M × 44` (both layouts), `0` bit mismatches, deterministic; `Coop32` gives `2.41×` speedup at `M=1024, C=8192` (`1.12 ms`) **[M]**. | Compute-bound on 1:64 SM FP64 pipe on consumer GPUs **[M]**. | **Ship in Phase 3B.** |
-| **Op 10 (`moments`)** | **1-thread-per-sample direct `Temporary<double>` atomic** | **`4.91 ms` C-order / `4.70 ms` unordered**, `0` bit mismatches, `34` regs, `0` smem; offloads FP64 adds to `3.64 Gatom/s` L2 units **[M]**. | Serialises at L2 slice under extreme `131k → 1` single-tet contention (`1.46 ms` vs `0.25 ms`) **[M]**. | **Ship in Phase 3C.** |
+| **Op 10 (`moments`)** | **1-thread-per-sample direct `Temporary<double>` atomic** | **`4.91 ms` C-order / `4.70 ms` unordered**, `0` bit mismatches, `34` regs, `0` smem **[M]**. | Serialises at L2 slice under extreme `131k → 1` single-tet contention (`1.46 ms` vs `0.25 ms`) **[M]**. | **Ship in Phase 3C.** |
 | | Warp-owner `__match_any_sync` (`f32` local / `f64` global, ADR 0010 D3) | `5.8×` faster on `131k → 1` hotspot (`0.24 ms`) **[M]**. | Breaks ADR 0015 `(1+eps)^2` invariant; slower on atlas (`5.54 ms`); useless unordered (`1.003×`) **[M]**. | Supersede `f32`-local rule; keep `f64`-local (`popc >= 8`) for R5 coarse meshes. |
 | | 128-thread block shared-memory reduction | Cross-warp merging. | Cuts atomics by only **`2.8%`** (`2.21×` vs `2.15×`) while adding `12+ KiB` smem & barriers **[M]**. | Reject. |
 | **Op 11 (`vertex_grad`)** | **1-thread-per-simplex scatter (`Temporary<double>`, zero-skip)** | **`0.33–0.42 ms`**, computes $A^{-1}$ once/tet, `1.25 MiB` scratch, `0` bit mismatches, stateless **[M]**. | Non-deterministic atomic addition order across tets ($\le \gamma_{76}^{(64)}$) **[I]**. | **Ship in Phase 3C.** |
