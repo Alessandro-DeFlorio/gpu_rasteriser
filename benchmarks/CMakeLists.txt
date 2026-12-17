@@ -10,7 +10,7 @@ string(REPLACE "\\" "\\\\" repository_path "${PROJECT_SOURCE_DIR}")
 string(REPLACE "\"" "\\\"" repository_path "${repository_path}")
 configure_file(repository.hpp.in repository.hpp @ONLY)
 
-foreach(benchmark IN ITEMS k3_launchers interpolation)
+foreach(benchmark IN ITEMS k3_launchers interpolation interpolation_candidates)
   add_executable(${benchmark} ${benchmark}.cu)
   target_include_directories(${benchmark} PRIVATE "${PROJECT_SOURCE_DIR}/csrc/src" "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(${benchmark} PRIVATE tetvox_core ZLIB::ZLIB)
