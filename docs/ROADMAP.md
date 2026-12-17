@@ -27,10 +27,12 @@ Measure from updated positions to the final gradient, including validation and s
   D5 = A layered test guards; D6–D8 deferred to Phase 3D / Phase 5 profiling) and set
   the delivery order to **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5
   profiling) → Phase 4 (PyTorch autograd)**.
-- **Phase 3B implemented.** CUDA `interpolate_vjp_values` and `interpolate_vjp_bary`
-  (ops 8–9) follow ADR 0017 and its Phase 3B decisions. See the
-  [kernels, timings and accuracy](knowledge/rasteriser-cuda.md#interpolation-gradients)
-  and the [checks](knowledge/build.md#phase-3b-checks). Review is pending.
+- **Phase 3B complete in `97b7dcc`.** CUDA `interpolate_vjp_values` and
+  `interpolate_vjp_bary` (ops 8–9) follow ADR 0017 and its Phase 3B decisions. See the
+  [kernels, timings and accuracy](knowledge/rasteriser-cuda.md#interpolation-gradients),
+  the [checks](knowledge/build.md#phase-3b-checks) and the
+  [review](knowledge/build.md#phase-3b-review), which approved it and left five
+  observations for the owner.
 - **Next step.** Read the [Phase 3C handoff](briefs/I3C-cuda-geometry-backward.md).
   Add CUDA `simplex_moments` and `vertex_grad` (ops 10–11). The brief lists the
   questions to put to the owner before coding. CUDA op 12 and Torch autograd belong
@@ -286,14 +288,17 @@ Measure from updated positions to the final gradient, including validation and s
   maximum absolute error of 2.384e−7. The aggregate test guards of op 8 are derived from
   the elementwise interval. [Checks](knowledge/build.md#phase-3b-checks) passed 716
   tests with six multi-GPU skips and 414 tests in the serial CPU build. All sanitizer
-  runs reported zero errors.
+  runs reported zero errors. Committed as `97b7dcc`.
+  [Review](knowledge/build.md#phase-3b-review) approved the code unchanged. It repeated
+  the checks, compared 600 random cases with the CPU and found that float64 partial
+  sums near `DBL_MAX` overflow in an order-dependent way in op 8.
 
 ## In progress
 Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`, and CPU op 12 landed in
 `86b7ef5`. On 2026-12-17 the owner settled R6 decisions D1–D5 in
 [ADR 0017](decisions/0017-cuda-interpolation.md) (deferring D6–D8 to profiling) and ordered
 delivery as **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5 profiling) →
-Phase 4 (PyTorch autograd)**. Phase 3A is complete. Phase 3B is implemented and awaits review.
+Phase 4 (PyTorch autograd)**. Phases 3A and 3B are complete. Phase 3C is next.
 
 ## Next
 - doing — Phase 3. Add native CUDA interpolation and gradients in C++ and Python per
@@ -302,7 +307,7 @@ Phase 4 (PyTorch autograd)**. Phase 3A is complete. Phase 3B is implemented and 
   host `check_disjoint` on both backends, layered accuracy guards). Check each CUDA op
   against CPU and the independent NumPy reference.
   - **[3B](briefs/I3B-cuda-interpolation-backward.md).** Independent gradients for vertex
-    values and stored weights (ops 8–9). Implemented, review pending.
+    values and stored weights (ops 8–9). Done in `97b7dcc`, reviewed.
   - **[3C](briefs/I3C-cuda-geometry-backward.md).** Simplex moments and vertex position
     gradients (ops 10–11).
   - **3D.** Integrate and verify the full chain. Repeat the disk and adult atlas pilots
@@ -390,6 +395,11 @@ Phase 4 (PyTorch autograd)**. Phase 3A is complete. Phase 3B is implemented and 
      explicit evidence floor and clearing moments on rejection, before extending it to CUDA.
   5. Mask-aware rasterisation (R5 §A): half the image is masked out and rasterising is half of
      the reduced evaluation.
+- From the [Phase 3B review](knowledge/build.md#phase-3b-review) (2026-12-17), for the
+  owner before Phase 3C: with float64 terms near `DBL_MAX`, a partial sum of CUDA op 8
+  can overflow in one addition order and not in another, so CPU and CUDA can disagree
+  on an infinity or NaN. No ADR states what the scatter ops return there, and no test
+  covers that range.
 - Revisit ADR 0015's provisional backward shortcut for an exactly zero upstream vector.
   Check both its effect on nonfinite data and its performance at different sparsities in R5.
 - `SimplexMesh.values` is required, so a mesh without data uses shape `(N, 0)`. Make it optional if

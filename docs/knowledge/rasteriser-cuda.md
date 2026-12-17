@@ -746,9 +746,15 @@ shown in float32. For float64 the table gives the larger of the two.
   reference. Then e is that value's own rounding error and the relative L2 limit equals
   the measured value. Every float32 result here was the correctly rounded reference and
   identical across launches. The adult cosine sits at its limit for the same reason.
-  The comparisons are monotone in floating point (`dd ≤ ee` sums termwise larger
-  squares in the same order), so equality passes. Any wrong element moves a float32
-  result by at least an ulp and fails the elementwise interval first.
+  The L2 comparison is monotone in floating point (`dd ≤ ee` sums termwise larger
+  squares in the same order), so equality passes. The cosine comparison is not. In
+  exact arithmetic `sin² θ` lies below `‖e‖² / ‖ref‖²` by
+  `(ref · d + ‖d‖²)² / (‖ref‖² ‖result‖²)` when `‖d‖ = ‖e‖`. Over all 480 float32
+  evaluations of the test module the smallest such margin was 5.3e−5 of the limit
+  (median 3.8e−2), against rounding near 10⁻¹⁵, so the test cannot fail on these
+  fixtures. A fixture whose error is orthogonal to its reference would lose the margin.
+  Any wrong element moves a float32 result by at least an ulp and fails the elementwise
+  interval first.
 - **Float64 limits have a margin of about 30 to 650** in relative L2 on these
   fixtures. Phase 3D can tighten them from this table.
 - On the adult fixture every touched row with a nonzero reference is above its floor
@@ -759,6 +765,16 @@ shown in float32. For float64 the table gives the larger of the two.
   The one cancelling across 8,192 channels gave a native float32 op 9 error of 0.155
   (2.5e−10 in float64), inside its bound, which scales with the cancelled magnitude.
   Neither can carry a relative guard.
+- **Overflow of partial sums depends on the addition order** (review, 2026-12-17). With
+  float64 weights near `DBL_MAX`, the terms of one op 8 output element can sum to a
+  finite value while a partial sum overflows. The CPU adds in sample order and the
+  CUDA atomics in any order, so one backend can return a finite value where the other
+  returns an infinity or NaN. A randomised comparison of 600 cases met this. Elements
+  whose finite terms have an absolute sum below `DBL_MAX / 4` cannot overflow in any
+  order. On those 561,470 elements both backends agreed on every infinity and NaN, and
+  the finite ones stayed inside the interval. The other 6,562 elements were not
+  compared. Float32 inputs cannot reach this, because their products are summed in
+  double. No ADR states what op 8 returns when a partial sum overflows.
 
 `check_vjps` in the test module returns these metrics. Call it from a scratch script
 on the fixtures to refresh the table.

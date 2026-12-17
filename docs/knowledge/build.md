@@ -208,6 +208,54 @@ OMP_NUM_THREADS=14 build/phase3b/benchmarks/interpolation
   the forward comparison, two more float64 fields. See the
   [results](rasteriser-cuda.md#gradient-measurements) and registers.
 
+### Phase 3B review
+
+The independent review on 2026-12-17 approved the kernels, host checks, bindings,
+wrappers and tests of `97b7dcc` against ADRs 0015 and 0017 without changing them. That
+commit includes the reviewer's three edits: the update count reworded in the
+[benchmark](../../benchmarks/interpolation.cu), the comparison with the R6 timings
+and one corrected figure in the Phase 3C brief. No existing CPU expectation was
+weakened. The reviewer repeated these checks.
+
+- **Gates.** `scripts/check.sh -rs` passed both installed consumers and 716 tests with
+  the six two-GPU skips.
+- **CPU bytes.** SHA-256 digests of CPU ops 7–9 on 156 outputs (1D–3D grids, both
+  dtypes and layouts, C in 0, 1, 7 and 44, and 65,536 adult atlas samples) with
+  `OMP_NUM_THREADS=1`, taken at `db62a11` before the implementation and again after
+  it. All 156 were identical.
+- **Randomised comparison.** 600 random cases over 1D–3D, both dtypes and layouts
+  compared CUDA ops 8–9 with the CPU and the NumPy oracle, with zeros, −0.0, NaN,
+  infinities and weights near overflow sprinkled in. All passed once the elements
+  open to the
+  [order-dependent overflow](rasteriser-cuda.md#gradient-accuracy-checks) of float64
+  partial sums were left out. That overflow follows from the unordered additions of
+  ADR 0017 D1. No ADR states what op 8 returns there.
+- **Sanitizer.** memcheck, initcheck and synccheck reported zero errors on the
+  installed CUDA consumer. Python memcheck over both CUDA interpolation test files
+  reported zero errors with 188 passes and four two-GPU skips.
+- **Serial build.** The isolated build without CUDA or OpenMP passed 414 tests with
+  308 skips.
+- **Registers and timings.** `scripts/kernel_stats.py` and the benchmark reproduced
+  the [recorded values](rasteriser-cuda.md#gradient-measurements), the timings within
+  about 2 %.
+
+The mutations and the installed C++ probe above were not repeated. Five observations
+remain open and none blocks Phase 3C.
+
+- Ops 8 and 9 are slower channels last than the R6 figures, and op 8 is twice as slow
+  channels first. Phase 3D profiles both.
+- The float32 aggregate limits equal the measured values by construction. The
+  [cosine comparison](rasteriser-cuda.md#gradient-accuracy-checks) keeps a margin of
+  5.3e−5 of its limit on the fixtures.
+- Op 8 tests N C against the launch limit in float64 too, although only float32
+  launches the narrowing kernel. An output of that size (above 2 TB) fits no current
+  GPU, so the extra rejection is unreachable.
+- One GPU was available. Device switching and the validation order across devices
+  remain unverified on hardware for ops 8–9.
+- With float64 weights near `DBL_MAX`, CPU and CUDA op 8 can disagree on an infinity
+  or NaN where a partial sum overflows. The owner has not decided whether the contract
+  should state this.
+
 ## CPU interpolation checks
 
 ### Fused CPU costs

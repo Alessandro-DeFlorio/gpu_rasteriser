@@ -1,8 +1,8 @@
 # Phase 3C handoff — CUDA geometry gradients
 
 Prepared 2026-12-17 on `differentiable-interpolation`, after Phase 3B (CUDA ops 8–9,
-implemented after `db62a11`; see the [roadmap](../ROADMAP.md#resume-here-2026-12-17)
-for its commit and review state). **Next implement only CUDA ops 10 and 11**:
+`97b7dcc`, which passed [independent review](../knowledge/build.md#phase-3b-review)).
+**Next implement only CUDA ops 10 and 11**:
 `simplex_moments` and `vertex_grad`. CUDA op 12, full-chain verification and profiling
 (3D), the CUDA SAMSEG cost (5/6) and Torch autograd (4) come later.
 
@@ -90,6 +90,13 @@ ADR 0017 before writing code. Each note says what Phase 3B did in the same situa
 6. **FMA and the inverse.** D2 allows contraction in the double inverse on the device.
    If the elementwise interval of `check_positions` does not cover the contracted
    inverse on some fixture, stop and report the measured excess. Do not widen a bound.
+7. **Overflow of partial sums.** The Phase 3B review found that float64 terms near
+   `DBL_MAX` can make a partial sum of op 8 overflow in one addition order and not in
+   another, so CPU and CUDA can disagree on an infinity or NaN
+   ([measured](../knowledge/rasteriser-cuda.md#gradient-accuracy-checks)). Ops 10–11
+   add with the same unordered atomics. Decide whether the contract states that such
+   elements are unspecified, and whether tests should avoid or cover them. Phase 3B
+   has no test in that range.
 
 ## Implementation path
 
