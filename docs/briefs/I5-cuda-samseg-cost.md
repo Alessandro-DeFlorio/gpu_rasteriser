@@ -1,12 +1,13 @@
 # Brief I5 — Fast CUDA SAMSEG data term
 
 Prepared 2026-12-21 for the `implementer` agent. Branch **`cuda-samseg-cost`**, created from
-`main` after Phases 2–3 were merged. Two phases, each ending at a review gate:
+`main` after Phases 2–3 were merged. Three phases, each ending at a review gate:
 
 - **5A** builds the candidate kernels side by side in the benchmark, profiles them and
-  recommends one. No library code changes.
+  recommends one. No library code changes. Done in `57af7c7`.
+- **5A.1** settles what the review of 5A left open about the strategy. No library code changes.
 - **5B** ships the chosen one as CUDA `accumulate_samseg`. Start it only when the owner has
-  settled the [open questions of ADR 0018](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a-gate).
+  settled the [open questions of ADR 0018](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate).
 
 ## Goal
 
@@ -141,7 +142,87 @@ skipped simplices before launching. Measure that extra wait.
 
 Then stop. The launching session reviews, reports to the owner and commits.
 
+## Phase 5A.1 — follow-up before the strategy decision
+
+5A recommended the fused traversal F3. An external review confirmed its results and found gaps
+that can change that choice. The names R, R_fast, F1_row, F3 and `Held` are those of the
+[5A results](../knowledge/samseg-data-term-benchmark.md#the-candidates). Work only in
+`benchmarks/samseg_data_term/` and `docs/`. `csrc/`, `src/` and `tests/` stay unchanged.
+
+### State at handoff
+
+- F3 returns 0 instead of `+inf` on an empty grid with a skipped simplex. Confirmed.
+  `accumulate_fused` does not launch the kernel when the grid has no voxels. ADR 0018, decision 4,
+  and the CPU operation return `+inf` and zero moments.
+- `is_fast_operand` overflows `int64_t` for values above `INT64_MAX − 2⁴⁷`, which is undefined
+  behaviour. The review says valid setups stay below that. Its range is also asymmetric.
+- F3 uses 167 registers in float32 (the notes say 157, which is `F3_h0`) and 254 of 255 in
+  float64, with no spills.
+- The review saw moments vary between launches in float64, for R and F3. The 5A notes measured
+  float32 only.
+- The review ran `accuracy` on `coarse6`, `coarse48`, `snapshot7_nomask`,
+  `snapshot7_emptymask` and `adult44` (gradient relative L2 at most 6.6e−8), and
+  `compute-sanitizer` memcheck and synccheck on F3 without errors. These are not in the notes.
+- Class sweep on the snapshot with synthetic classes, laptop, 40 interleaved rounds, median ms of
+  a complete evaluation (launching session, 2026-12-21). `F3_h0` never holds alphas:
+
+| Classes | F3 | F3_h0 | R_fast | R | F1_row |
+|---:|---:|---:|---:|---:|---:|
+| 7 | 7.67 | 8.59 | 8.64 | 9.74 | 11.38 |
+| 8 | 7.74 | 8.15 | 8.63 | 9.82 | 11.22 |
+| 9 | 9.19 | 8.88 | 8.88 | 10.18 | 11.55 |
+| 12 | 9.62 | 9.30 | 9.11 | 10.32 | 12.00 |
+| 16 | 10.88 | 10.62 | 10.03 | 11.23 | 12.10 |
+
+### Do
+
+1. **Fix first**, so that every timing uses the corrected code: the empty-grid result, and a range
+   test in unsigned arithmetic with the symmetric bound `|v| < 2⁴⁷`. Add both cases to the
+   driver's checks.
+2. **Solver check in the repository.** Extend `verify` with random rows compared bit for bit with
+   `row_span` on the device and on the host, covering 1D–3D, the fallback path, quotients and boxes
+   next to 2¹⁹, and operands next to ±2⁴⁷ and the `int64_t` limits. `scratch/i5/solver_stress.cpp`
+   is a starting point. Phase 5B will turn it into a test.
+3. **Channels first.** Give the candidates a compile-time likelihood layout: `(C, X, Y, Z)` as in
+   the CPU operation. Alphas stay `(N, C)`. Time R, R_fast, F3 and F3_h0 in both layouts on the
+   snapshot (7 real classes, 8 and 44 synthetic) and the adult template (8 and 44), in float32.
+   If F3 loses channels first at 7 or 8 classes, find out why with an ablation, and try the
+   cheap remedies the profile points to.
+4. **More than eight classes.** Compare F3 with its present run-time branch, F3_h0, and caches of
+   12 and 16 classes, at 7, 8, 9, 12, 16, 24, 32 and 44 classes, against R_fast. Channels last.
+   A choice between kernels by class count happens at launch, not inside the kernel.
+5. **Float64.** Caches of 8, 4 and 0 classes on the 7-class snapshot, in both layouts. Report
+   registers, spills and resident blocks.
+6. **Correctness of what remains.** `accuracy` in both layouts on every case, the 20-launch
+   spread in both dtypes, `properties`, and memcheck and synccheck on the recommended kernels.
+7. **Other GPUs.** Items 3 and 4 once on a V100 and an A100, adult template only, under the
+   [Triton rules](../knowledge/build.md#cluster-checks-triton). Never copy the snapshot or
+   anything derived from its image. If the cluster is unreachable, say so and carry on.
+
+Same protocol as 5A: interleaved random order, warm-up, at least 50 rounds for any number that
+goes into a table, only rows of one session compared. Nothing else may run on the GPU during a
+timing.
+
+### Deliver at the gate
+
+- Corrected notes: the 167 and 254 registers, the crossover at nine classes, repeatability per
+  dtype, the review's extra checks, and a section with the new tables, including what lost.
+- A recommendation for each question in the
+  [open table of ADR 0018](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate), with
+  numbers. Do not edit its decisions.
+- The updated ROADMAP status and open question. `scripts/check.sh` passes.
+
+Then stop. The launching session reviews, reports to the owner and commits.
+
 ## Phase 5B — ship the chosen kernel
+
+Findings of the 5A review to carry over, besides ADR 0018 decisions 7–12:
+
+- An empty grid still returns `+inf` when a simplex is skipped. Test it.
+- 5A and 5A.1 cover 3D only. In 1D each segment has one box row, and pass 2 of F3 walks from the
+  start of a row to each lane's share. Without a mask that offset can be added directly.
+- The float64 kernel has almost no free registers. Check the compiler report for spills in every
+  instantiation.
 
 1. Declare `cuda::accumulate_samseg` in [cuda.hpp](../../csrc/include/tetvox/cuda.hpp) with its preconditions
    and implement it for float and double, D = 1–3 and both channel layouts, with an optional

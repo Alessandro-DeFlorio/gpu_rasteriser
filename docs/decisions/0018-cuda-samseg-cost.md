@@ -1,7 +1,7 @@
 # 0018 — CUDA SAMSEG cost contract (Phase 5)
 
-Status: accepted (2026-12-21). The execution strategy stays open until the owner has seen
-the [Phase 5A measurements](../briefs/I5-cuda-samseg-cost.md#phase-5a--candidates-and-profiling).
+Status: accepted (2026-12-21), with decisions 7–12 added at the Phase 5A gate the same day. The
+execution strategy stays open [until the Phase 5A.1 gate](#open-until-the-phase-5a1-gate).
 
 Extends the fused CPU operation of [ADR 0016](0016-cpu-accumulation.md) (accepted the same
 day) to CUDA. The owner's bar is that one evaluation of the SAMSEG data term, cost and
@@ -43,13 +43,37 @@ rasterisers](../knowledge/samseg-data-term-benchmark.md).
   [ADR 0013](0013-k3-launcher.md)).
 - π₀ is reconstructed in `T` as in [ADR 0015](0015-cpu-interpolation.md).
 
-## Open until the Phase 5A gate
+## Decided at the Phase 5A gate (2026-12-21)
 
-The owner decides these from the measurements and the implementer's recommendation.
+The owner accepted these from the
+[5A measurements](../knowledge/samseg-data-term-benchmark.md#cuda-candidates-for-accumulate_samseg-phase-5a-measured-2026-12-21).
+
+7. **Mixture, logarithm and division in `T`.** With a floor that float32 represents, the
+   gradient differs from the CPU by 5.9e−8 relative L2. A double mixture gives 1.8e−8 and costs
+   about 3 ms more per evaluation on the laptop.
+8. **Connectivity indices are not checked on the device.** Documented precondition, as for ops
+   7–11.
+9. **Float32 test bounds** are derived elementwise intervals, as in ADR 0017 (D5).
+10. **A positive floor that converts to zero in `T`** (1e−300 with float32) raises
+    `std::invalid_argument` in the CUDA operation. The CPU operation computes in double and keeps
+    accepting it, so this is a documented difference between the backends.
+11. **The fast row solver** ([`fast_row_span.hpp`](../../benchmarks/samseg_data_term/fast_row_span.hpp))
+    may enter the library as a private header for the new kernel, with an exhaustive comparison
+    against `row_span` in the tests. Moving `rasterize` and `locate` to it is a separate item.
+12. **The returned cost may vary between launches** in its last digits (1.7e−8 of 3.8e6 in
+    float32), because lanes add their sums in varying order. Moments are atomic sums and follow
+    ADR 0017: do not promise that they repeat bit for bit.
+
+## Open until the Phase 5A.1 gate
+
+An external review of 5A found that the fused traversal F3 falls behind the raster route from
+nine classes on the laptop, not only at 44, and that channels first was never timed.
+[Phase 5A.1](../briefs/I5-cuda-samseg-cost.md#phase-5a1--follow-up-before-the-strategy-decision)
+measures both. Both local shared-GMM files merge to eight classes.
 
 | Question | Current recommendation |
 |---|---|
-| Strategy and its compile-time constants | The fastest complete evaluation on the real snapshot that does not lose at 44 classes. The simpler one when they tie |
-| Are the mixture, its logarithm and the division also in `T`? A positive floor below the smallest float32 would then act as zero | Yes, unless the low-evidence measurements show a loss |
-| Are connectivity indices checked on the device? | No. Documented precondition as for ops 7–11, since `setup_simplices` has already checked them |
-| Float32 test bounds against the widened CPU result | Derived elementwise intervals as in ADR 0017 (D5) |
+| Strategy | F3 alone, unless it loses clearly with channels first at seven or eight classes |
+| Handling of more than eight classes | A kernel compiled without the alpha cache |
+| Alphas held in registers in float64 | Fewer than eight classes if that frees registers without losing time |
+| A finite floor that overflows `T` (1e39 with float32) becomes infinite and rejects every trial, where the CPU returns a finite cost | The same error as decision 10 |
