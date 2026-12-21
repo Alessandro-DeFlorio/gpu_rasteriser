@@ -13,7 +13,10 @@ with ADR 0015's double arithmetic; at 44 classes it is 3–4× slower. On the CP
 is three quarters of the original generic evaluation. In a [follow-up](#cpu-follow-up), combining the
 channel computations on the existing raster beat the CPU prototype in float64. Accumulating
 moments during rasterisation took 39 ms. The [native CPU operation](#native-cpu-operation)
-now exposes this path in C++ and Python.
+now exposes this path in C++ and Python. Phase 5A then compared
+[complete CUDA candidates](#cuda-candidates-for-accumulate_samseg-phase-5a-measured-2026-12-21)
+for the same operation: a fused traversal takes 6.7 ms against 8.9 ms for the reduced route
+and 12.0 ms for the prototype.
 
 Tags: **[M]** measured here, **[V]** verified by reading the cited source, **[I]** inferred.
 Every number in the timing and accuracy tables is measured; "What this means for the plan" is
@@ -377,6 +380,316 @@ The 20 voxels are holes inside the mesh. The others lie within two voxels of the
 or of the grid border, where the two snapping grids (1/256 and 2⁻¹⁴ voxel) can place the hull
 differently **[I]**. The cause of the holes was not isolated.
 
+## CUDA candidates for `accumulate_samseg` (Phase 5A, measured 2026-12-21)
+
+[Brief I5](../briefs/I5-cuda-samseg-cost.md), Phase 5A, for the open questions of
+[ADR 0018](../decisions/0018-cuda-samseg-cost.md). Everything here is benchmark code under
+[`benchmarks/samseg_data_term/`](../../benchmarks/samseg_data_term/) (`candidates.cu`,
+`candidates_common.cuh`, `fused.cuh`, `fast_row_span.hpp`, drivers `candidates.py` and
+`bench_candidates.py`). The library was not changed.
+
+**Result.** A fused traversal (F3 below) is the fastest complete evaluation on the real snapshot:
+6.7 ms against 8.9 ms for the reduced kernel on the shipped raster (R) and 12.0 ms for the
+CUDA prototype in the same session **[M]**. On the adult template it takes 7.9 ms against 12.2 ms
+on the laptop, 4.7 against 7.5 ms on a V100 and 3.5 against 6.3 ms on an A100 **[M]**. At 44
+synthetic classes it is 10–14 % slower than R on the laptop, 2 % slower on the A100 and 27 %
+faster on the V100 **[M]**. Against R_fast, the better raster route, it is 15–21 % slower on the
+laptop, 9 % slower on the A100 and 25 % faster on the V100. Two things carry most of the gain and
+neither is the fusion as such: a row solver without 64-bit divisions (exact, 1.2 ms of the
+3.3 ms traversal), and keeping every warp full in the per-voxel code. A naive fusion, with the
+cost as K3's row procedure, is slower than R.
+
+### Complete evaluations
+
+One evaluation is: public `setup_simplices` from the current positions; the candidate (rejection
+of skipped simplices, data term, moments `(S, 4, 3)` in `T`, cost as a host `double` with the
+evidence test of ADR 0018); public `vertex_grad`; wait. Every operation allocates its own
+temporaries from the default pool. Candidates are interleaved in a new random order each
+round, after 1.5 s of warm-up, 50 rounds. Separate runs on the laptop differ by up to 15 %
+with the clock state of the GPU, so only numbers from one table row compare **[M]**.
+
+Laptop (RTX PRO 1000 Blackwell, `sm_120`), float32, floor `FLT_EPSILON`, median / p95 ms **[M]**:
+
+| Case | R | R_fast | M_fast | F1_row | F2_sync | F3 | prototype |
+|---|---|---|---|---|---|---|---|
+| **Real snapshot, 7 classes** | 8.86 / 9.55 | 7.50 / 8.37 | 7.93 / 8.63 | 10.14 / 11.19 | 18.79 / 20.76 | **6.75 / 7.50** | 11.95 / 13.45 |
+| Snapshot, 44 synthetic classes | 20.41 / 23.03 | 19.13 / 22.97 | 19.40 / 23.05 | **17.68 / 19.48** | 23.65 / 25.86 | 23.23 / 25.56 | 24.45 / 28.07 |
+| Snapshot, 7 classes, no mask | 10.45 / 11.64 | 9.11 / 10.52 | 9.26 / 10.57 | 11.83 / 14.23 | 18.17 / 21.69 | **6.67 / 7.72** | |
+| Snapshot, 7 classes, empty mask | 5.72 / 6.64 | 4.63 / 5.46 | 4.40 / 5.24 | **3.58 / 4.15** | 7.10 / 8.73 | 3.75 / 4.40 | |
+| Adult template grid, 7 classes | 12.21 / 14.35 | 11.09 / 12.40 | 11.13 / 13.12 | 15.70 / 18.46 | 23.32 / 28.47 | **7.94 / 9.11** | |
+| Adult template grid, 44 classes | 32.27 / 38.92 | 30.81 / 34.17 | 31.42 / 35.02 | **29.28 / 31.85** | 31.65 / 36.02 | 35.40 / 39.93 | |
+| 6 tetrahedra on 256³, 7 classes | 99.36 / 99.49 | 98.88 / 99.03 | 98.97 / 99.12 | 64.31 / 64.43 | 50.17 / 50.27 | **25.49 / 25.53** | |
+| 48 tetrahedra on 256³, 7 classes | 58.31 / 59.55 | 57.86 / 58.91 | 57.81 / 59.14 | 14.63 / 14.87 | 9.37 / 9.60 | **6.21 / 6.28** | |
+
+`setup_simplices` and `vertex_grad` alone take 1.01 ms of each snapshot row. The adult and
+coarse cases have no mask and synthetic likelihoods; the coarse cases are the two meshes of the
+K3 benchmark. The old protocol (`bench_gpu.py`, sequential, reusing buffers) still gives 8.73 ms
+for the first experiment's reduced route and 13.0 ms for the prototype **[M]**.
+
+Other complete evaluations on the real snapshot, same session **[M]**:
+
+| Variant | ms | What it shows |
+|---|---|---|
+| R without the skip check | 8.47 / 9.66 | The wait before the raster costs R 0.39 ms |
+| R_fast, mixture, log and division in double | 11.71 / 13.24 | +4.2 ms |
+| F3, mixture, log and division in double | 10.11 / 11.19 | +3.2 ms |
+| F (F3 up to 8 classes, F1_row beyond) | 6.89 / 7.39 | Same kernel as F3 here |
+| R, float64 inputs | 14.70 / 17.72 | |
+| R_fast, float64 inputs | 13.22 / 16.17 | |
+| F3, float64 inputs | 11.32 / 13.95 | |
+
+Peak of the default pool over complete evaluations, one process per candidate **[M]**: 143.4 MiB
+for R, R_fast and M (112 MiB raster, 31 MiB double sums), 31.0 MiB for every fused candidate,
+1.2 MiB for setup and gradient alone. Allocating the raster takes 0.12 ms on the laptop and
+0.41 ms on the V100 (stage events).
+
+### The candidates
+
+- **R.** The shipped `rasterize` into temporaries, then one thread per voxel with twelve double
+  atomics per selected voxel. Rejects skipped simplices first, with a wait.
+- **R_fast.** R with the [fast row solver](#an-exact-row-solver-without-64-bit-divisions) and
+  without clearing the weights (the voxel kernel reads them only where it finds an owner).
+- **M, M_fast.** R_fast whose raster reads the mask and stores nothing outside it.
+- **F1.** K3 unchanged, with the cost as its row procedure: per-voxel atomics (`F1`, `F1_fast`),
+  or twelve register sums per row flushed with twelve atomics at the end of the row (`F1_row`).
+- **F2.** Persistent lanes: a lane claims rows of the batch from a shared counter, keeps the sums
+  of its current simplex in registers and flushes when it moves to another simplex. `F2_sync`
+  adds a warp vote before the per-voxel code.
+- **F3.** Each batch in two passes that both keep the warps full. Pass 1: every lane solves an
+  equal run of consecutive rows and stores per row its first selected voxel and the number of
+  selected voxels (shared memory). Pass 2: the selected voxels of the round are numbered in row
+  order and dealt in equal consecutive shares, so every lane runs the per-voxel code the same
+  number of times, behind a warp barrier. A lane keeps the sums of its current simplex in
+  registers, and up to `held_channels = 8` classes also the four alpha rows.
+- **F.** F3 up to eight classes, F1_row beyond. Built because F3 loses at 44 classes on the
+  laptop; it loses on the V100 and the A100 (F1_row's column), where F3 alone is better.
+
+All fused candidates detect a skipped simplex while counting rows and add `+inf` to the cost,
+so there is no separate pass and no wait. They store nothing per voxel.
+
+### Where R spends its time
+
+Device time between stream events, real snapshot, median of 30 profiled calls interleaved
+with the other candidates **[M]**:
+
+| Stage | R | R_fast | M_fast | F1_row | F3 |
+|---|---|---|---|---|---|
+| Skip check and its wait | 0.11 | 0.11 | 0.11 | | |
+| Allocate the raster | 0.12 | 0.12 | 0.12 | | |
+| Raster (with clears) or fused traversal | 3.48 | 2.44 | 2.67 | 8.20 | 5.10 |
+| Zero the double sums and cost slots | 0.10 | 0.10 | 0.11 | 0.15 | 0.15 |
+| Voxel kernel | 3.01 | 3.00 | 3.00 | | |
+| Narrow the sums to `T` | 0.13 | 0.13 | 0.13 | 0.13 | 0.13 |
+| Read the cost | 0.02 | 0.02 | 0.02 | 0.02 | 0.02 |
+
+At 44 classes the voxel kernel of R takes 14.3 ms and the traversal of F3 21.4 ms, of F1_row
+16.1 ms. On the adult template R spends 4.04 + 6.14 ms and F3 6.49 ms.
+
+**The K3 traversal** on the snapshot, ablated cumulatively (caller buffers, interleaved, 60
+rounds, median ms) **[M]**: row counts and scan 0.18; the row loop and its search 0.40;
+`load_record` 0.69; row indices 0.78; **`row_span` 2.81**; id stores 3.03; weights 3.31. The
+four exact divisions per row are 2.0 ms, 61 % of `locate` and a quarter of the whole evaluation.
+With the fast solver the same stage takes 1.59 ms. The traversal solves 8,163,987 rows, of which
+2,430,530 (30 %) hold an owned voxel; 5,029,023 voxels are owned and 3,688,637 selected.
+
+**The voxel kernel** (3.0 ms), by removing parts (sequential runs, ±0.3 ms) **[M]**: the 44.3 M
+double atomics about 1.5 ms; the twelve double products about 0.8 ms; six of the seven classes
+0.25 ms. The remainder is the mixture, the logarithm, three divisions and the warp cost sum.
+
+### An exact row solver without 64-bit divisions
+
+`row_span` solves each face with one `int64` division. `fast_row_span.hpp` estimates the
+quotient in float32 from a reciprocal, takes its floor and corrects it with one `int64`
+multiplication and one conditional step each way, without branches. Quotients beyond 2¹⁹ in
+magnitude saturate (they lie outside any box the fast path accepts); boxes of 2¹⁹ voxels or more
+along the row, and plane values or normals of 2⁴⁷ or more, fall back to `row_span`. The integer
+to float conversions use two exact 32-bit halves, because a conversion from `int64` runs at the
+rate of double arithmetic on this GPU. The same split gives `static_cast<float>(t_j)` for the
+weights with identical bits.
+
+A device kernel compares every row with `row_span`, and every walked weight with
+`barycentric`, bit for bit. Mismatches **[M]**: 0 on the snapshot (8.2 M rows, 5.0 M voxels), the
+adult template, 6 and 48 tetrahedra on 256³, three jittered snapshots (±0.3 voxel, 235–294
+inverted tetrahedra each) and the snapshot scaled by 0.25 and 3; 0 on the V100 and the A100
+for the adult and coarse meshes. The fallback path was not reached by any of these meshes.
+
+The review therefore compared the two solvers on the CPU, on 120 million random rows in 1D–3D
+with normals up to 2⁴⁶, plane values up to 2⁵⁰ and boxes up to 2²¹ voxels. 7.2 million of them
+took the fallback path. There were no mismatches, and the undefined-behaviour sanitizer reported
+nothing **[M]**. The integer to float conversion and the quotient, tried separately on up to 50
+million values each including those next to their limits, had no mismatches either. That program
+is local (`scratch/i5/solver_stress.cpp`); Phase 5B needs an equivalent test if it ships the
+solver.
+
+It is benchmark code. Using it in the library's `rasterize` and `locate` would change no
+result and remove about 1.2 of their 3.3 ms on the snapshot (at most 0.3 ms on the V100);
+that is a separate decision for the owner.
+
+### What limits each candidate
+
+- **R and R_fast:** the atomics (twelve per selected voxel), the double products in warps
+  that are half idle, and the raster's stores and clears. On coarse meshes the atomics of all
+  threads hit a few dozen addresses: 99 ms for 6 tetrahedra.
+- **M:** reading the mask in the raster costs more than the stores it saves (2.67 against
+  2.44 ms), and the voxel kernel is unchanged. It wins only with an empty mask, and not against F1_row.
+- **F1:** in K3 a warp steps through the voxel code as often as its longest row needs. The
+  data term alone took 14.5 ms with per-voxel atomics and `row_span`, 11.8 ms with the fast
+  solver and 8.4 ms with per-row register sums, when R took 7.1 and R_fast 6.7 ms **[M]**. Its
+  alpha loads coincide within a warp (the lanes are on the same simplex), which is why it is
+  the fastest at 44 classes on the laptop.
+- **F2:** nothing makes the lanes of a warp meet at the per-voxel code. Counted in the kernel,
+  that code ran 517,320 times for 3,688,637 voxels: 7 of 32 lanes (5.5 on the V100). With a
+  warp vote it ran 279,200 times (13 lanes), but the lanes then wait for the slowest search, and
+  the row code ran 1.7 M times instead of 0.76 M. 30 % of the rows are filled, so a lane solves
+  2.2 rows per selected voxel.
+- **F3:** the per-voxel code ran 127,297 times (29 of 32 lanes) and the row code 265,379 times
+  (30.8 lanes) **[M]**. 1,018,996 flushes, 12.2 M atomics. What remains, from ablations inside the
+  kernel in one session (data term 6.12 ms, R_fast 6.92 ms, R 8.03 ms) **[M]**: pass 1 about
+  2.0 ms; walking the shares in pass 2 (row starts, mask) 1.3 ms; likelihood loads and the
+  contraction 0.5 ms; mixture, logarithm, divisions and weights 1.1 ms; the twelve double sums
+  and the flushes 0.85 ms; fixed work outside the kernel 0.4 ms. Every lane is on another
+  simplex, so loads do not coincide: with the alphas read from memory per voxel (28 loads) the
+  data term took 6.91 ms. That is the loss at 44 classes, where the rows cannot be held in
+  registers. The kernel uses 157 registers against 80 for K3 **[M]**, so about three blocks fit
+  per multiprocessor against six **[I]**.
+
+Sizes of F3, data term on the snapshot in the same session **[M]**: 16 rows per lane and round
+6.12 ms, 8 rows 6.66, 32 rows 7.80; batches of 128 simplices 6.38, 256 simplices 6.68; 64 threads
+per block 6.07 (within the noise of 128), 256 threads 9.54. The shipped K3 sizes (128 threads,
+64 simplices) stay. With `row_span` in place of the fast solver F3 took 9.10 ms, more than R:
+on the laptop F3 needs the solver to win.
+
+### V100 and A100
+
+One GPU each on Triton, `-arch=native`, adult template and coarse mesh only (no subject data
+left the workstation), same driver, 50 rounds, median / p95 ms **[M]**:
+
+| GPU, case | R | R_fast | M_fast | F1_row | F2_sync | F3 |
+|---|---|---|---|---|---|---|
+| V100, adult, 7 classes | 7.55 / 8.25 | 7.24 / 8.07 | 7.29 / 7.81 | 6.40 / 6.69 | 15.71 / 16.07 | **4.69 / 4.78** |
+| V100, adult, 44 classes | 13.12 / 13.84 | 12.88 / 13.59 | 12.93 / 13.43 | 14.71 / 15.27 | 19.86 / 20.24 | **9.62 / 10.01** |
+| V100, 48 tetrahedra on 256³ | 56.93 / 58.14 | 56.74 / 57.13 | 56.89 / 57.86 | 13.87 / 14.38 | 12.62 / 12.95 | **5.05 / 5.29** |
+| A100, adult, 7 classes | 6.30 / 15.29 | 5.77 / 8.90 | 5.80 / 12.30 | 5.99 / 8.98 | 11.64 / 12.98 | **3.50 / 4.48** |
+| A100, adult, 44 classes | 7.48 / 14.56 | **7.05 / 17.77** | 7.09 / 15.65 | 15.39 / 17.26 | 15.42 / 17.59 | 7.66 / 9.90 |
+| A100, 48 tetrahedra on 256³ | 86.53 / 94.95 | 86.62 / 101.20 | 86.45 / 97.28 | 22.16 / 22.94 | 13.35 / 16.03 | **5.32 / 6.59** |
+
+The A100 node was shared and its p95 values are noisy; the medians were stable across the three
+cases.
+
+V100 stages on the adult template, 7 classes **[M]**: R skip check 0.22, raster allocation 0.41,
+raster 2.64, voxel kernel 2.88 ms; R_fast raster 2.30 ms; F3 traversal 3.50 ms; F1_row 5.22 ms.
+At 44 classes the voxel kernel of R takes 8.45 ms and F3's traversal 8.63 ms, so F3 wins there
+by what it saves on the raster. R_fast's raster (fast solver, weights not cleared) is 0.3 ms
+shorter than R's on the V100, against 1.0 ms on the laptop. A100 stages, 7 classes: R raster 1.58 and voxel kernel 3.27 ms, R_fast raster
+1.13 ms, F3 traversal 2.72 ms; at 44 classes R's voxel kernel 4.54 ms and F3's traversal 6.90 ms,
+which is the tie in the table.
+
+### Accuracy
+
+Against CPU `accumulate_samseg` on identical inputs, then `vertex_grad` **[M]**. Every float32
+candidate gives the same figures to the digits shown: they do the same per-voxel arithmetic.
+
+| Case | cost − CPU | Moments rel. L2 | Moments max abs | Gradient rel. L2 | Gradient max abs |
+|---|---|---|---|---|---|
+| Snapshot, 7 classes, float32 | +9.9e−3 of 3,808,991.9 | 5.4e−8 | 2.0e−3 | 5.9e−8 | 2.0e−3 |
+| Same, mixture in double | +5.2e−4 | 4.4e−8 | 9.8e−4 | 1.8e−8 | 2.4e−4 |
+| Snapshot, 44 synthetic classes, float32 | +9.6e−3 of 3,384,947.8 | 8.0e−8 | 7.6e−6 | 6.8e−8 | 3.8e−6 |
+| Adult template, 7 classes, float32 (V100) | +2.5e−2 of 6,799,073.6 | 3.5e−7 | 1.1e−4 | 9.3e−8 | 5.8e−6 |
+| Snapshot, 7 classes, float64 (R, R_fast, F3) | −3e−9 | ≤ 9.2e−17 | ≤ 1.6e−12 | ≤ 1.4e−16 | ≤ 3.6e−12 |
+
+The first experiment's reduced kernel had a gradient error of 9.0e−8 against the same reference.
+
+**Twenty launches** on the snapshot **[M]**: R, R_fast and M return the same cost and the same
+float32 moments every time. The fused candidates return the same moments and a cost that varies
+by at most 1.7e−8 (4e−15 relative): lanes add their cost sums to the slots in varying order.
+
+**Rejection** **[M]**: with one inverted tetrahedron every candidate returns `+inf` and zero moments.
+
+**Two claims per voxel** (every tetrahedron listed twice, the case ADR 0014 excludes) **[M]**:
+F3 returns exactly twice the cost and gives both copies the moments of the single mesh, in all
+twenty launches. R returns the single cost and gives all moments to one copy; on this GPU it
+was the second copy every time, but nothing guarantees which store lands last.
+
+**Low evidence** **[M]**. Without a floor the CPU operation itself returns `+inf` on the real
+snapshot: some selected voxels have a mixture of exactly zero. Scaling the likelihoods down in
+float32 and varying the floor (cost; gradient relative L2 against the CPU):
+
+| Likelihood scale | Floor | CPU cost | Mixture in float32 | Mixture in double |
+|---|---|---|---|---|
+| 1 | `FLT_EPSILON` | 3.808992e6 | same; 5.9e−8 | same; 1.8e−8 |
+| 1e−20, 1e−30, 1e−38 | `FLT_EPSILON` | 5.880567e7 | same; ≤ 4.4e−8 | same; ≤ 4.2e−8 |
+| 1e−42 (subnormal inputs) | `FLT_EPSILON` | 5.880567e7 | same; 2.3e−4 | same; 2.3e−4 |
+| 1 | 1e−45 | 3.937348e6 | 3.937323e6; 3.4e−6 | 3.937348e6; 4.5e−6 |
+| 1e−30 | 1e−45 | 2.587011e8 | 2.587003e8; 5.0e−5 | 2.587011e8; 1.2e−5 |
+| 1e−38 | 1e−45 | 3.265598e8 | 3.265572e8; 4.6e−2 | 3.265598e8; 2.1e−4 |
+| 1 | 1e−300 | 3.964315e6 | `+inf` | 3.979046e6; 1.2e−3 |
+| 1e−30 | 1e−300 | 2.596288e8 | `+inf` | 2.601786e8; 0.18 |
+| any | 0 | `+inf` | `+inf` | `+inf` |
+
+With a floor that float32 represents as a normal number, the float32 mixture is as accurate as
+the double one. A positive floor below the float32 range acts as zero, as ADR 0018 expected,
+and the trial is rejected. The double mixture does not rescue that case: the corner
+likelihoods are contracted in float32 either way (decision 2), and their underflow alone moves
+the gradient by 1e−3 to 0.75.
+
+### What the measurements say about the GPU
+
+Microbenchmarks on the laptop GPU, all lanes active, time per lane and operation **[M]**:
+float FMA 0.20 ps; `int64` add 0.5, multiply 1.6; float division 2.9; `logf` 4.5; `int64`
+division 6.6–10.4 with small operands and 23.9 with operands of 2⁴⁰–2⁵⁰; double add or FMA 10.9
+(55 times the float FMA); conversions between `int64`, float and double about 10; double division
+110; double `log` 337; a global double `atomicAdd` 40.
+
+- **Cost is per warp instruction, not per lane [M].** The same loop took the same time with 32,
+  8 or 1 active lanes per warp. Code that runs with few active lanes costs as if all were.
+- **A global double `atomicAdd` is the exception [M]:** 58 ps for a single active lane. It is
+  the cheapest way to add doubles from sparse lanes.
+- **Lanes do not meet on their own [M].** After divergent loops the hardware runs the following
+  block for whichever lanes arrive (F2). A `__syncwarp()` or `__ballot_sync` makes them meet.
+- **Loads that coincide across a warp are cheap; loads that differ are not [M]** (F3 with the
+  alphas loaded per voxel: 6.91 against 6.12 ms; F3 against F1_row at 44 classes).
+- **More resident blocks through spills did not help [M].** Forcing F3 to 4, 5, 6, 8 and 12
+  blocks per multiprocessor with `__launch_bounds__` gave 7.44, 7.56, 8.27, 9.06 and 13.7 ms
+  against 7.2–7.3 ms at three blocks (an experiment since removed from the source).
+- On the V100 and the A100 double arithmetic and `int64` division are not the bottleneck: on
+  the adult template at 44 classes R's voxel kernel takes 8.5 and 4.5 ms there, and R_fast's
+  raster is 0.3 and 0.4 ms shorter than R's against 1.0 ms on the laptop **[M]**.
+
+### Ideas that lost, and ideas not tried
+
+Lost **[M]**: the mask-aware raster (M); naive fusion (F1); persistent lanes without and with a
+warp vote (F2); dealing F3's pass-1 rows as K3 does so that record loads coincide (6 % slower:
+a search per row and a second pass over the counts); larger batches, blocks or rounds for F3;
+spilling registers for occupancy; switching to F1_row above eight classes (F): 17.7 against
+23.2 ms at 44 classes on the laptop, but 14.7 against 9.6 ms on the V100 and 15.4 against
+7.7 ms on the A100.
+
+Not tried: `locate` followed by recomputed weights; sums in block-shared memory with no global
+atomics (a flush from a few lanes would pay for twelve double adds per warp, see the cost
+model); double-float sums in place of double registers (a change of numerics, about 0.8 ms on
+the laptop only); an alpha cache for more than eight classes; reusing the plane values of
+pass 1 in pass 2 instead of recomputing row indices with two divisions per row start;
+`ncu` (not permitted on the laptop) and `nsys`.
+
+### Independent rerun
+
+The launching session rebuilt the candidates and repeated `verify`, `accuracy snapshot7`,
+`properties`, `spread snapshot7` and the four snapshot and adult timing cases on the laptop
+(2026-12-21). Medians were within 3 % of the tables above for every candidate, and the accuracy
+figures were the same **[M]**: on the real snapshot F3 6.74, R_fast 7.53, R 8.87 and the
+prototype 12.17 ms.
+
+### Limits
+
+- One real mesh placement and image. The 44-class likelihoods and all adult-template
+  likelihoods are synthetic and uniform, so they say nothing about real conditioning.
+- The laptop throttles double arithmetic; the ranking at 44 classes differs between the laptop,
+  the V100 and the A100. The cluster ran only meshes without subject data.
+- Laptop timings drift by up to 15 % between runs. Rows of the tables are single sessions.
+- The stage splits of F3 come from ablations that let the compiler remove code, so they do not
+  add up exactly.
+- The candidates trust their inputs. The library operation will add the host checks of ADR 0017.
+
 ## What this means for the plan
 
 These are observations for the owner's decisions, recorded as open items in the ROADMAP.
@@ -390,8 +703,9 @@ These are observations for the owner's decisions, recorded as open items in the 
    the policy of a reduced cost kernel separately.
 3. **CPU integration.** Replacing the NumPy cost with a separate native cost took the
    float64 evaluation from 586–658 ms to 137–144 ms. The public fused path took 39–41 ms.
-4. **Masks.** Rasterising only where the mask is set could remove up to half of the 4.2 ms
-   raster on this image (not measured).
+4. **Masks.** Rasterising only where the mask is set was expected to remove up to half of the
+   4.2 ms raster on this image. [Measured in Phase 5A](#what-limits-each-candidate), it does
+   not: reading the mask costs more than the stores it saves.
 5. **Internal rasterisation** was tested in the [CPU follow-up](#cpu-follow-up) only.
    The reduced CUDA route already beats the CUDA prototype at seven classes in float32.
 
@@ -468,3 +782,21 @@ python arbitrate.py                          # float64 referee
 The default GPU run reads the seven-class CPU reference if present. Use
 `python bench_gpu.py --channels 44` for the synthetic workload. The timing scripts
 run separately from `scripts/check.sh`.
+
+### Phase 5A candidates
+
+```bash
+cd benchmarks/samseg_data_term
+./build.sh                          # also builds libsamseg_candidates.so; prints registers and spills
+python bench_candidates.py          # every part and case, about ten minutes
+python bench_candidates.py time snapshot7 snapshot44    # one part, some cases
+python bench_candidates.py verify adult7 coarse6 coarse48   # runs without the snapshot
+```
+
+Parts: `verify` (fast solver against `row_span`), `time`, `stages`, `counts`, `accuracy`,
+`properties` (rejection, two claims per voxel), `spread`, `evidence`, `peak`. Cases:
+`snapshot7`, `snapshot44`, `snapshot7_nomask`, `snapshot7_emptymask`, `adult7`, `adult44`,
+`coarse6`, `coarse48`. Results merge into `scratch/samseg_bench/results_candidates.json`.
+The adult and coarse cases need only `atlases/adult_template/atlas_adult.npz`, which is what
+ran on the cluster ([recipe](build.md#cluster-checks-triton)): build `_core` with CMake, copy
+it into `src/tetvox/` and put `src` on `PYTHONPATH`.

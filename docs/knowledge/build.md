@@ -873,6 +873,13 @@ when done.
   module. `nanobind` is not preinstalled; `pip install --target <tmp>/_pydeps nanobind`
   on the login node and `PYTHONPATH=<tmp>/_pydeps` lets CMake configure
   `-DTETVOX_BUILD_PYTHON=ON -DTETVOX_BUILD_BENCHMARKS=ON` natively on the compute node.
+- **Python benchmarks without an install (verified 2026-12-21, V100 and A100).** Build only
+  the module (`cmake --build <build> --target _core`, with `-DTETVOX_BUILD_BENCHMARKS=OFF`),
+  copy `<build>/_core*.so` into `src/tetvox/` of the synced tree and set
+  `PYTHONPATH=<tmp>/_pydeps:<tmp>/src`. `benchmarks/samseg_data_term/build.sh` needs
+  `CUDACXX=$(which nvcc)` there. The Phase 5A candidates ran this way on the adult template
+  ([results](samseg-data-term-benchmark.md#v100-and-a100)). Each GPU took one job of about ten
+  minutes including both builds.
 - Re-run `cmake -S . -B <build>` after syncing a changed list of targets. On
   2026-12-21 the workstation's preserved mtime on `benchmarks/CMakeLists.txt` was
   older than the existing A100 `build.ninja`. Ninja alone missed the new target.

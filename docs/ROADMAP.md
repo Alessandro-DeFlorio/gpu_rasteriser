@@ -54,11 +54,20 @@ Measure from updated positions to the final gradient, including validation and s
   skip and claim validation. The caller's squared error accounted for about 50 ms
   in each. See the [checks](knowledge/build.md#phase-3d-checks) and
   [owner-approved float64 limits](decisions/0017-cuda-interpolation.md#phase-3d-decisions-2026-12-21).
-- **Next step.** Phase 5A of the [CUDA SAMSEG brief](briefs/I5-cuda-samseg-cost.md)
-  compares a reduced kernel on the full raster, a mask-aware raster and full fusion under
-  one complete protocol, and recommends one. Phase 5B ships it as CUDA `accumulate_samseg`.
-  The owner settled the interface, precision, floor, rejection, overlap and scope in
-  [ADR 0018](decisions/0018-cuda-samseg-cost.md), which also lists what waits for the 5A gate.
+- **Phase 5A measured (2026-12-21), at its gate.** Phase 5A of the
+  [CUDA SAMSEG brief](briefs/I5-cuda-samseg-cost.md) compared a reduced kernel on the full
+  raster (R), a mask-aware raster (M) and three fused traversals under one complete protocol
+  ([results](knowledge/samseg-data-term-benchmark.md#cuda-candidates-for-accumulate_samseg-phase-5a-measured-2026-12-21)).
+  On the real snapshot a complete evaluation takes 6.7 ms with the fused traversal F3, 7.5 ms
+  with R on a faster exact row solver, 8.9 ms with R and 12.0 ms with the CUDA prototype. F3
+  also wins on the adult template on the laptop, a V100 and an A100, and needs 31 instead of
+  143 MiB of pool. At 44 synthetic classes it is slower than R on the laptop (10–14 %), about
+  equal on the A100 and faster on the V100; R on the faster solver is 15–21 % ahead of it on the
+  laptop and 9 % on the A100. The mask-aware raster and naive fusion lost.
+- **Next step.** The owner decides the
+  [open questions of the gate](#open-questions). Phase 5B then ships the chosen strategy as
+  CUDA `accumulate_samseg`. The interface, precision, floor, rejection, overlap and scope are
+  settled in [ADR 0018](decisions/0018-cuda-samseg-cost.md).
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -369,7 +378,8 @@ Measure from updated positions to the final gradient, including validation and s
 
 ## In progress
 
-Phase 5A on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)). Phase 4 (PyTorch
+Phase 5A on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is measured and
+waits for the owner's decisions at its gate; Phase 5B has not started. Phase 4 (PyTorch
 autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
 
 ## Next
@@ -435,7 +445,11 @@ autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
 - (R1) K3 vs K4: deferred. It needs a real per-evaluation trajectory, which we get for free once
   tetvox runs inside the owner's rebuilt pipeline. The owner's current POC is being rebuilt and is
   not to be modified. Existing data suggest K3 is enough (`samseg-runs.md`).
-- (R1) int64 division speed on GPUs other than the dev laptop.
+- (R1) int64 division speed on GPUs other than the dev laptop. Partly answered in Phase 5A:
+  on the laptop the four divisions of `row_span` are 2.0 of the 3.3 ms of the K3 traversal on
+  the SAMSEG snapshot; on a V100 and an A100 a raster without them (and without clearing the
+  weights) was 0.3–0.4 ms shorter
+  ([measurements](knowledge/samseg-data-term-benchmark.md#where-r-spends-its-time)).
 
 ## Open questions
 - From the [SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) (2026-12-16), for the
@@ -452,7 +466,39 @@ autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
   4. Settled 2026-12-21: the [fused CPU contract](decisions/0016-cpu-accumulation.md) is
      accepted.
   5. Mask-aware rasterisation (R5 §A): half the image is masked out and rasterising is half of
-     the reduced evaluation. A candidate in Phase 5A.
+     the reduced evaluation. Measured in Phase 5A: it loses, because reading the mask in the
+     raster costs more than the stores it saves.
+- From [Phase 5A](knowledge/samseg-data-term-benchmark.md#cuda-candidates-for-accumulate_samseg-phase-5a-measured-2026-12-21)
+  (2026-12-21), for the owner, before Phase 5B. The first four are the open table of
+  [ADR 0018](decisions/0018-cuda-samseg-cost.md); the implementer's recommendation follows
+  each.
+  1. **Strategy.** F3 alone (fastest on the real snapshot and on the adult template on all
+     three GPUs; at 44 synthetic classes 15–21 % behind R on the fast row solver on the laptop
+     and 9 % on the A100, which breaks the "does not lose at 44 classes" rule of ADR 0018), R on
+     the fast row solver (never behind R, 11–65 % behind F3 at seven classes), or two paths chosen by
+     the class count. Recommended: F3 alone, with K3's 128 threads and 64 simplices per batch,
+     16 rows per lane and round and alphas held in registers up to 8 classes, all internal
+     compile-time constants.
+  2. **Mixture, logarithm and division in `T`.** Recommended: yes. With a floor that float32
+     represents, the gradient error is 5.9e−8 against 1.8e−8 with a double mixture, which costs
+     3.2 ms more per evaluation on the laptop.
+  3. **Connectivity indices checked on the device.** Recommended: no. A check needs a pass and
+     a wait before any write; the equivalent wait for the skip check costs R 0.39 ms.
+  4. **Float32 test bounds.** Recommended: derived elementwise intervals as in ADR 0017 (D5).
+     Measured against the CPU on real data: cost 3e−9 relative, moments 5e−8 to 4e−7 and
+     gradient 6e−8 to 9e−8 relative L2.
+  5. **A positive floor that rounds to zero in `T`** (1e−300 with float32). It acts as zero and
+     the trial is rejected where the CPU returns a finite cost. Reject such a floor with
+     `std::invalid_argument`, or document it? Recommended: reject.
+  6. **The fast row solver.** F3 depends on it on the laptop (with `row_span` its data term
+     took 9.1 ms against 6.1 ms, when R took 8.0 ms). It returned the same span as `row_span` on every row tried,
+     including 120 million random ones that also covered its fallback path.
+     May Phase 5B add it to the library as a private header for the new kernel, and should
+     `rasterize` and `locate` use it later (about 1.2 of 3.3 ms on the snapshot)? Recommended:
+     yes for 5B, with an exhaustive comparison in the tests; the shipped ops as a separate item.
+  7. **Cost sum of a fused traversal.** Lanes add their sums to 1,024 slots in varying order,
+     so the returned cost varied by up to 1.7e−8 (4e−15 relative) between launches; the
+     float32 moments did not vary. Recommended: accept, as ADR 0017 accepts for atomics.
 - Settled 2026-12-21 in
   [ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21):
   the three ops 7–9 kernel-tuning choices (op 9 float32 channels-last 4-lane reduction,

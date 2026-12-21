@@ -433,6 +433,21 @@ largest t_j over the row's clipped range is negative for some face. It owns the 
   the register count acts through the number of resident blocks, and that the saved divisions
   bring little because a warp runs the division code as long as one of its 32 rows needs it.
 
+### Cost of the exact row solve (Phase 5A, 2026-12-21)
+
+Measured while profiling the SAMSEG candidates
+([details](samseg-data-term-benchmark.md#where-r-spends-its-time)). On the real SAMSEG
+snapshot (8.2 M rows) the K3 traversal up to the weights takes 3.31 ms on the laptop, of which
+`row_span` alone takes 2.0 ms: its four `int64` divisions per row cost 7–24 ps per lane each
+depending on the operand size. A benchmark-only solver that estimates each quotient in
+float32 and corrects it exactly
+([`fast_row_span.hpp`](../../benchmarks/samseg_data_term/fast_row_span.hpp)) returned the same
+span for every row of every mesh tried and brought the solve stage from 2.81 to 1.59 ms. It
+is not in the library; whether `rasterize` and `locate` should use it is an open question in
+the ROADMAP. Two general facts from the same profiling: on this GPU a kernel pays per warp
+instruction whatever the number of active lanes, and lanes that diverged do not meet again at
+a later block unless a warp barrier makes them.
+
 ### Threads per block of the one-thread-per-index kernels
 Adult atlas, float32, Python API with CUDA events, 60 calls, medians in ms, two builds of each
 value (`scratch/i1/tpb_timings.py`, not committed):
