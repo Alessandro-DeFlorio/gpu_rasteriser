@@ -1,7 +1,8 @@
-# The CUDA backend (2026-12-17)
+# The CUDA backend (2026-12-21)
 
-The six raster ops, [forward interpolation](#forward-interpolation) and its
-[value and barycentric gradients](#interpolation-gradients) in `tetvox/cuda.hpp`
+The six raster ops, [forward interpolation](#forward-interpolation), its
+[value and barycentric gradients](#interpolation-gradients) and the
+[geometry gradients](#geometry-gradients) in `tetvox/cuda.hpp`
 run on the current device and caller-supplied stream.
 `cuda.cu` and `cpu.cpp` use the same per-element procedures in `tetvox/raster.hpp`.
 The Python wrappers in `src/tetvox/raster.py` and `src/tetvox/interpolation.py` call the CUDA overloads in
@@ -15,7 +16,7 @@ ADR 0013 selects the K3 launcher and records the performance trade-offs.
   count launches nothing. More than 2³¹ − 1 blocks (about 2.7·10¹¹ items) raises
   `std::runtime_error`. The K3 row count has no such limit. `check_launch_size` holds this
   test. An op that queues a memset before its launches calls it first for every launch
-  size, so that a failure leaves the output untouched (op 8, ADR 0017).
+  size, so that a failure leaves the output untouched (ops 8, 10 and 11, ADR 0017).
 - **Whole warps.** `detail::for_each_thread` launches `for_each_thread_kernel<Body>` with the
   same block size and limit, and calls the body on every thread of the blocks that cover
   the count, also past it. The body tests its own range. A body that uses warp collectives
@@ -93,6 +94,7 @@ cannot prevent the race. The prior and its choice of snapped or original geometr
 | `count_claims` | no | — |
 | `interpolate` | no | host metadata and overlap checks only |
 | `interpolate_vjp_values`, `interpolate_vjp_bary` | no | host metadata and overlap checks only |
+| `simplex_moments`, `vertex_grad` | no | host metadata and overlap checks only |
 
 An empty grid needs no work. With an empty mesh, `locate`, `rasterize` and `count_claims`
 still clear the grid. Read outputs on the same stream or synchronise before using them on
@@ -802,7 +804,8 @@ shown in float32. For float64 the table gives the larger of the two.
   order. On those 561,470 elements both backends agreed on every infinity and NaN, and
   the finite ones stayed inside the interval. The other 6,562 elements were not
   compared. Float32 inputs cannot reach this, because their products are summed in
-  double. No ADR states what op 8 returns when a partial sum overflows.
+  double. [ADR 0017](../decisions/0017-cuda-interpolation.md#phase-3c-decisions-2026-12-21)
+  settled this case on 2026-12-21.
 
 `check_vjps` in the test module returns these metrics. Call it from a scratch script
 on the fixtures to refresh the table.
@@ -1130,6 +1133,180 @@ have a zero-byte stack frame, and ptxas reported no spill stores or loads.
 | `VjpBaryLanes`, channels last, one thread | 40, 40, 48 | 44, 48, 56 |
 | `VjpBaryLanes`, channels last, 4 lanes (`for_each_thread_kernel`) | 36, 40, 48 | not built |
 | `VjpBaryLanes`, channels first | 40, 40, 48 | 40, 48, 48 |
+
+## Geometry gradients
+
+Phase 3C (2026-12-21) adds `tetvox::cuda::simplex_moments` (op 10) and
+`tetvox::cuda::vertex_grad` (op 11) and enables both Python wrappers on CUDA.
+The [contract](../decisions/0017-cuda-interpolation.md#phase-3c-decisions-2026-12-21)
+requires matching setup, connectivity and samples. CUDA trusts every owner to be −1 or
+an in-range index of an ok simplex and every vertex index to be in [0, N), even in
+skipped rows. The CPU retains its validation passes. Both backends share count, byte
+size and output overlap checks, including all seven setup arrays. Neither CUDA operation
+reads device data on the host. Both support graph capture with supplied outputs.
+
+- **Op 10** runs one thread per sample. `ScatterMoments` returns before reading weights
+  for owner −1 or an entirely zero `grad_bary`. It reconstructs π₀ in the input dtype
+  and issues (D + 1) D direct double atomic additions per remaining sample, including
+  individually zero components. The setup supplies the simplex count to the host.
+- **Op 11** runs one thread per simplex. `ScatterPositions` skips non-ok records before
+  accessing their geometry or moments. It constructs the double inverse from the D
+  non-base normals and the barycentric scale once per ok record. Each nonzero corner
+  contributes D atomic additions of `−moment @ inverse` to its vertex. An all-zero
+  corner masks nonfinite geometry. The inverse is computed before testing any corner.
+- **Storage and launches.** `scatter_geometry` checks both launch counts before empty
+  shortcuts, allocation or writes, for either dtype. Its first count is M or S, and
+  its second is the number of output elements, S (D + 1) D or N D. With zero inputs it
+  clears a nonempty output directly. Otherwise it clears double sums and runs the scatter.
+  Float64 sums directly into the output. Float32 uses a stream-ordered double temporary
+  and the existing `NarrowSums` kernel. At S = 338,993 and N = 54,598 the two adult
+  temporaries are 32,543,328 and 1,310,352 bytes (31.04 and 1.25 MiB).
+- Parallel addition order can affect any scatter. For float64 ops 8, 10 and 11,
+  elements whose finite terms have an absolute sum at least `DBL_MAX` are unspecified
+  across reduction orders. This is separate from masking explicit NaNs and infinities.
+
+### Geometry measurements
+
+[Benchmark](../../benchmarks/interpolation.cu) on the RTX PRO 1000 Blackwell laptop,
+nvcc 13.5, `sm_120`, Release, 14 CPU threads. The field layout labels identify the
+upstream gradient used by CUDA op 9. The same dense buffer has different interpretations
+in the two layouts. Op 10 uses the checked CUDA op 9 result. A frozen copy of the
+checked op 10 result feeds op 11, so each comparison uses identical inputs on CPU and
+CUDA and each timing has a fixed update count. The two public geometry calls run in
+shuffled order per layout, with at least five warm-ups over at least one second and
+60 measured CUDA event rounds. Internal allocation, zeroing, narrowing and free are
+included. Setup, caller storage, copies, comparisons and counting are outside the events.
+
+**Adult template, 44 channels, 7,109,137 samples.** Updates count active owned
+samples × 12 or nonzero corner rows of ok tetrahedra × 3. The maximum possible op 10
+count from ownership alone is 83,980,800. Zero `grad_bary` vectors explain the lower
+issued counts.
+
+| Op | Storage | Op 9 layout | Median / p95 (ms) | Max absolute error | Relative L2 | Updates |
+|---|---|---|---:|---:|---:|---:|
+| 10 | float32 | last | 5.115 / 6.515 | 0.000e+00 | 0.000e+00 | 74,215,860 |
+| 11 | float32 | last | 0.481 / 0.646 | 0.000e+00 | 0.000e+00 | 3,963,651 |
+| 10 | float32 | first | 5.141 / 6.333 | 0.000e+00 | 0.000e+00 | 74,217,960 |
+| 11 | float32 | first | 0.480 / 0.620 | 0.000e+00 | 0.000e+00 | 3,963,735 |
+| 10 | float64 | last | 5.301 / 6.383 | 3.553e-15 | 1.360e-16 | 75,315,828 |
+| 11 | float64 | last | 0.412 / 0.498 | 3.553e-15 | 2.423e-16 | 3,971,070 |
+| 10 | float64 | first | 5.241 / 6.579 | 6.217e-15 | 1.365e-16 | 75,315,828 |
+| 11 | float64 | first | 0.406 / 0.523 | 4.441e-15 | 2.453e-16 | 3,971,070 |
+
+**Synthetic jittered 64³ Kuhn grid.** Op 10 issued 3,145,728 updates and op 11
+issued 294,912 in every case. Times are median / p95 in ms. Errors are the larger
+of the two layouts. Each operation's errors compare against CPU on the same input,
+so they exclude the upstream op's error.
+
+| C | Op | Storage | Last | First | Max absolute error | Relative L2 |
+|---:|---|---|---:|---:|---:|---:|
+| 1 | 10 | float32 | 0.242 / 0.245 | 0.243 / 0.245 | 0.000e+0 | 0.000e+0 |
+| 1 | 11 | float32 | 0.123 / 0.127 | 0.123 / 0.125 | 0.000e+0 | 0.000e+0 |
+| 1 | 10 | float64 | 0.159 / 0.160 | 0.160 / 0.162 | 1.776e-15 | 1.462e-16 |
+| 1 | 11 | float64 | 0.029 / 0.030 | 0.029 / 0.030 | 1.332e-15 | 2.349e-16 |
+| 7 | 10 | float32 | 0.245 / 0.247 | 0.244 / 0.247 | 0.000e+0 | 0.000e+0 |
+| 7 | 11 | float32 | 0.123 / 0.126 | 0.123 / 0.126 | 0.000e+0 | 0.000e+0 |
+| 7 | 10 | float64 | 0.159 / 0.162 | 0.160 / 0.163 | 3.553e-15 | 1.481e-16 |
+| 7 | 11 | float64 | 0.029 / 0.030 | 0.029 / 0.030 | 2.665e-15 | 2.372e-16 |
+| 44 | 10 | float32 | 0.253 / 0.257 | 0.254 / 0.257 | 0.000e+0 | 0.000e+0 |
+| 44 | 11 | float32 | 0.125 / 0.129 | 0.125 / 0.128 | 0.000e+0 | 0.000e+0 |
+| 44 | 10 | float64 | 0.171 / 0.175 | 0.177 / 0.182 | 8.882e-15 | 1.504e-16 |
+| 44 | 11 | float64 | 0.031 / 0.032 | 0.033 / 0.033 | 8.882e-15 | 2.350e-16 |
+
+**Registers per thread** in 1D / 2D / 3D. All 52 interpolation kernels had zero
+stack frame and spill bytes. `cuobjdump -sass` showed 2 / 12 / 36 DFMA instructions
+in the three `ScatterPositions` kernels for each dtype. All fixtures passed the
+unchanged elementwise intervals. See the [build checks](build.md#phase-3c-checks).
+
+| Body | float32 | float64 |
+|---|---|---|
+| `ScatterMoments` | 17 / 20 / 22 | 16 / 20 / 24 |
+| `ScatterPositions` | 16 / 30 / 40 | 16 / 32 / 40 |
+| `NarrowSums` | 10 | unused |
+
+### Geometry accuracy checks
+
+The [geometry tests](../../tests/test_interpolation_geometry_cuda.py) reuse the
+[CPU oracles](../../tests/test_interpolation_geometry_cpu.py). The input to each op
+is held fixed across 20 launches. Each launch must be finite on finite fixtures,
+overwrite the output and lie within the original double Higham interval cast once
+to the output dtype. Op 10 uses γ_(k + 1) for k owned samples. Op 11 uses
+γ_(D k + 2) for k incident ok corners, with absolute products summed before
+dot-product cancellation. Unused rows and other exact zeros get a separate byte check.
+
+[Phase 3B aggregate guards](#gradient-accuracy-checks) apply to D-component corner
+rows for op 10 and vertex rows for op 11. The table gives the last launch's guards,
+with limits in parentheses, and the maximum elementwise spread and absolute error
+over all launches against the unrounded NumPy reference. L1 loss is one minus the
+minimum ratio above the noise floor, limited to 1e−5. Cosine gap is one minus cosine.
+Bits denote the public storage dtype. All measurements used one CPU thread.
+
+Grid is the 2³ Kuhn grid with 44 channels. Slab, slice and gather select `[1:4]`,
+`[2]` and four flattened samples with a repeated index on the jittered grid.
+Adult uses 8,192 sampled IDs. Fan-in uses 8,192 segments incident on vertex zero.
+
+| Fixture | Bits | Op | Rows above floor | L1 loss | Relative L2 | Cosine gap | Signed bias | Spread | Max error |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Grid | 32 | 10 | 140 | 3.768e-8 | 2.574e-8 (2.574e-8) | 3.175e-16 (3.312e-16) | 1.843e-9 (2.246e-8) | 0 | 1.442e-6 |
+| Grid | 32 | 11 | 27 | 3.869e-8 | 2.750e-8 (2.750e-8) | 3.642e-16 (3.782e-16) | -4.512e-10 (2.267e-8) | 0 | 4.676e-7 |
+| Slab | 32 | 10 | 103 | 4.003e-8 | 2.234e-8 (2.234e-8) | 2.482e-16 (2.494e-16) | -1.434e-9 (1.912e-8) | 0 | 7.092e-8 |
+| Slab | 32 | 11 | 19 | 3.689e-8 | 2.462e-8 (2.462e-8) | 2.750e-16 (3.031e-16) | -6.957e-9 (2.171e-8) | 0 | 7.476e-8 |
+| Slice | 32 | 10 | 50 | 3.163e-8 | 2.051e-8 (2.051e-8) | 1.891e-16 (2.104e-16) | -7.475e-11 (1.857e-8) | 0 | 3.049e-8 |
+| Slice | 32 | 11 | 13 | 4.149e-8 | 3.253e-8 (3.253e-8) | 3.353e-16 (5.291e-16) | 3.827e-9 (2.791e-8) | 0 | 4.319e-8 |
+| Gather | 32 | 10 | 3 | 1.075e-8 | 4.051e-9 (4.051e-9) | 8.158e-18 (8.205e-18) | -2.495e-9 (3.701e-9) | 0 | 8.675e-9 |
+| Gather | 32 | 11 | 3 | 3.188e-8 | 3.409e-8 (3.409e-8) | 5.024e-16 (5.812e-16) | 1.225e-8 (3.389e-8) | 0 | 4.436e-8 |
+| Adult | 32 | 10 | 23460 | 4.043e-6 | 2.546e-8 (2.546e-8) | 3.231e-16 (3.240e-16) | -7.591e-11 (2.165e-8) | 0 | 5.861e-8 |
+| Adult | 32 | 11 | 15406 | 5.500e-8 | 2.500e-8 (2.500e-8) | 3.125e-16 (3.126e-16) | -7.415e-11 (2.146e-8) | 0 | 2.799e-8 |
+| Fan-in | 32 | 10 | 16384 | 5.898e-8 | 2.527e-8 (2.527e-8) | 3.193e-16 (3.193e-16) | 0 (2.140e-8) | 0 | 4.516e-4 |
+| Fan-in | 32 | 11 | 8192 | 4.966e-8 | 2.445e-8 (2.445e-8) | 2.989e-16 (2.990e-16) | 1.097e-17 (2.055e-8) | 6.908e-10 | 1.035e-4 |
+| Grid | 64 | 10 | 140 | 3.331e-16 | 6.895e-17 (2.427e-15) | 2.078e-33 (2.945e-30) | -2.113e-19 (2.120e-15) | 7.105e-15 | 7.105e-15 |
+| Grid | 64 | 11 | 27 | 3.331e-16 | 1.418e-16 (4.246e-14) | 1.002e-32 (9.014e-28) | 2.322e-17 (3.030e-14) | 0 | 3.553e-15 |
+| Slab | 64 | 10 | 103 | 0 | 0 (2.356e-15) | 0 (2.775e-30) | 0 (1.859e-15) | 2.220e-16 | 2.220e-16 |
+| Slab | 64 | 11 | 19 | 4.441e-16 | 1.806e-16 (3.073e-14) | 1.623e-32 (4.722e-28) | 9.495e-17 (2.686e-14) | 4.441e-16 | 4.441e-16 |
+| Slice | 64 | 10 | 50 | 0 | 0 (1.689e-15) | 0 (1.427e-30) | 0 (1.416e-15) | 0 | 0 |
+| Slice | 64 | 11 | 13 | 1.110e-16 | 5.694e-17 (2.513e-14) | 1.560e-33 (3.159e-28) | -2.146e-17 (1.902e-14) | 0 | 1.110e-16 |
+| Gather | 64 | 10 | 3 | 0 | 0 (4.646e-16) | 0 (1.079e-31) | 0 (5.082e-16) | 0 | 0 |
+| Gather | 64 | 11 | 3 | 0 | 0 (4.631e-15) | 0 (1.072e-29) | 0 (4.536e-15) | 0 | 0 |
+| Adult | 64 | 10 | 24069 | 1.077e-14 | 4.901e-19 (4.490e-16) | 1.201e-37 (1.008e-31) | 2.073e-21 (4.449e-16) | 6.939e-18 | 6.939e-18 |
+| Adult | 64 | 11 | 15553 | 4.441e-16 | 2.461e-17 (3.101e-14) | 3.028e-34 (4.807e-28) | 1.446e-19 (3.219e-14) | 1.110e-16 | 1.110e-16 |
+| Fan-in | 64 | 10 | 16384 | 0 | 0 (4.440e-16) | 0 (9.857e-32) | 0 (4.407e-16) | 0 | 0 |
+| Fan-in | 64 | 11 | 8192 | 0 | 4.631e-15 (1.151e-10) | 1.072e-29 (6.628e-21) | 7.303e-17 (1.816e-12) | 4.954e-10 | 5.813e-10 |
+
+Float32 bounds often coincide with the measured relative L2 because both endpoints
+round to the same float. In the single-segment cancellation case the reference has
+too little signal for the relative guards. The interval still applies. Op 10's
+maximum errors were 1.44e−9 and 7.37e−10 in float32 and float64, with spreads
+1.81e−9 and 8.44e−10. For op 11 on the shared vertex the float64 relative L2 limit
+is much looser than on the grid. Retain the cancellation fixtures when evaluating
+tighter limits in Phase 3D.
+
+### Phase 3C cluster measurements
+
+The [independent review](build.md#phase-3c-review) measured the adult atlas
+(7,109,137 samples, 44 channels last) on Tesla V100-PCIE-32GB and A100-SXM4-80GB.
+Timings are median / p95 in ms. The two `rel_l2` columns compare each op with CPU
+on identical inputs. Both builds used 16–24 registers for `ScatterMoments`, 16–40
+for `ScatterPositions` and 12 for `NarrowSums`, with zero stack and spill bytes.
+
+| Op | Storage | V100 ms | A100 ms | V100 `rel_l2` | A100 `rel_l2` |
+|---|---|---:|---:|---:|---:|
+| `forward` | float32 | 4.526 / 4.528 | 1.822 / 1.825 | 3.395e-8 | 3.395e-8 |
+| `vjp_values` | float32 | 24.602 / 24.668 | 18.564 / 19.333 | 0 | 0 |
+| `vjp_bary` | float32 | 2.764 / 2.778 | 1.364 / 1.366 | 4.926e-8 | 4.926e-8 |
+| `simplex_moments` | float32 | 3.118 / 3.199 | 3.176 / 3.703 | 0 | 0 |
+| `vertex_grad` | float32 | 0.279 / 0.284 | 0.222 / 0.895 | 0 | 0 |
+| `simplex_moments` | float64 | 2.973 / 2.983 | 3.110 / 3.123 | 1.393e-16 | 1.535e-16 |
+| `vertex_grad` | float64 | 0.219 / 0.224 | 0.111 / 0.113 | 2.456e-16 | 2.483e-16 |
+
+On the 64³ synthetic grid, float32 scatters took 0.13–0.25 ms at the median and
+0.90–3.85 ms at p95. Float64 p95 stayed close to the median (0.017–0.095 ms).
+Only float32 needs a temporary double buffer. The effect of memory pool releases
+at synchronisation remains unmeasured.
+
+Float64 `vjp_bary` medians for channels last versus first were 4.91 versus
+2.36 ms on A100 and 32.45 versus 4.96 ms on V100. Float64 `forward` on V100
+took 30.94 versus 8.24 ms. Account for layout and GPU when interpreting the
+laptop tuning results.
 
 ## Error checking of CUDA API calls (internal)
 - CUDA API calls other than launches are checked like launches and raise the same

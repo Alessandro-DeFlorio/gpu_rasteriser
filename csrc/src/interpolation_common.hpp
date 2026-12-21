@@ -224,4 +224,45 @@ VjpBarySample<T, D, Accum> make_vjp_bary(const int32_t* simplex_id,
   return {simplex_id, connectivity.simplices, values, grad_field, num_channels, sample, grad_bary};
 }
 
+// Ops 10 and 11 return the checked number of output elements. The double sums must fit
+// even for float output and empty reductions. Only the CPU validates the
+// index and owner-status preconditions by reading the arrays.
+template <Real T, std::size_t D>
+int64_t check_simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex_id,
+                              const T* bary, const T* grad_bary, int64_t num_samples,
+                              const T* moments) {
+  const int64_t count = setup.num_simplices;
+  if (count < 0 || count > INT32_MAX) {
+    throw std::invalid_argument("num_simplices must lie in [0, 2^31 - 1]");
+  }
+  if (num_samples < 0) {
+    throw std::invalid_argument("num_samples must be nonnegative");
+  }
+  constexpr int64_t width = (D + 1) * D;
+  check_size<double>(count, width);
+  const ByteRange out{moments, count, width};
+  check_disjoint(out,
+                 {{simplex_id, num_samples}, {bary, num_samples, D}, {grad_bary, num_samples, D}});
+  check_disjoint(out, setup);
+  return count * width;
+}
+
+template <Real T, std::size_t D>
+int64_t check_vertex_grad(const SimplexSetupView<T, D>& setup,
+                          const ConnectivityView<D>& connectivity, const T* moments,
+                          const T* grad_positions) {
+  const int64_t n = connectivity.num_vertices;
+  const int64_t count = connectivity.num_simplices;
+  check_connectivity_counts(n, count);
+  if (setup.num_simplices != count) {
+    throw std::invalid_argument("setup and simplices disagree on the number of simplices");
+  }
+  constexpr int64_t width = (D + 1) * D;
+  check_size<double>(n, D);
+  const ByteRange out{grad_positions, n, D};
+  check_disjoint(out, {{connectivity.simplices, count, D + 1}, {moments, count, width}});
+  check_disjoint(out, setup);
+  return n * static_cast<int64_t>(D);
+}
+
 }  // namespace tetvox::detail

@@ -1,6 +1,9 @@
 # 0017 — CUDA differentiable interpolation contract (Phase 3)
 
-Status: accepted (2026-12-17). Records owner decisions on
+Status: accepted (2026-12-17). CUDA ops 7–11 implemented through Phase 3C
+(2026-12-21). Ops 10–11 passed [independent review](../knowledge/build.md#phase-3c-review).
+
+Records owner decisions on
 [R6 D1–D5](../research/R6-external-differentiable-mesh-libs.md#decision-list) before
 Phase 3A. Amends [ADR 0005](0005-scope-and-contracts.md) /
 [ADR 0010](0010-dimension-generic-rasteriser.md) (D3 reduction precision),
@@ -9,8 +12,11 @@ and [ADR 0015](0015-cpu-interpolation.md) (CUDA arithmetic, validation and outpu
 
 Phase 3A implements CUDA op 7 and host overlap checks on CPU ops 7–11.
 Phase 3B implements CUDA ops 8–9 under the [decisions below](#phase-3b-decisions-2026-12-17)
-([results](../knowledge/rasteriser-cuda.md#interpolation-gradients)).
-CUDA ops 10–11 are scheduled for Phase 3C.
+([results](../knowledge/rasteriser-cuda.md#interpolation-gradients)); ops 7–9 were then tuned
+and confirmed under the [ops 7–9 tuning decisions](#ops-79-tuning-decisions-2026-12-21).
+Phase 3C implements CUDA ops 10–11 under the
+[Phase 3C decisions](#phase-3c-decisions-2026-12-21)
+([results](../knowledge/rasteriser-cuda.md#geometry-gradients), 2026-12-21).
 
 ## Decisions
 
@@ -117,6 +123,62 @@ unchanged.
   $2.7 \times 10^{11}$ items per launch.
 - **Initial op 8 mapping.** The thread index follows `grad_field` memory order in both
   layouts, as in R6 §2.3. Other mappings belong to D8.
+
+## Ops 7–9 tuning decisions (2026-12-21)
+
+Owner confirmations on the post-3B thread-mapping tuning (`82ec7c0`;
+[details](../knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79)).
+
+- **Float32 CUDA op 9 channels-last (`C ≥ 16`) reduction order.** Accepted as built.
+  Four warp lanes compute interleaved partial sums combined in a fixed shuffle tree
+  `(s₀ + s₂) + (s₁ + s₃)`. Launches remain bit-for-bit deterministic; last-bit and
+  `+0.0`/`−0.0` differences against `ChannelLayout::first` or single-thread sums are
+  accepted within the existing Higham error bound in exchange for the 4.2× speedup
+  (21.5 → 5.1 ms on the 44-channel adult atlas).
+- **Dispatch thresholds and lane counts.** Keep the channel thresholds (`8` for float32
+  op 7, `12` for float64 op 7, `16` for float32 op 9) and lane counts (`4`, `2`) as
+  internal compile-time constants rather than build or run-time options. They may be
+  re-tuned internally if cross-GPU profiling justifies it.
+- **No dispatch on sample count `M`.** Keep lane selection independent of `M` (aside
+  from the single-launch grid-size fallback), so op 9's rounding bits do not depend on
+  the sample count. Revisit only if a real small-`M` / large-`C` workload warrants it.
+
+## Phase 3C decisions (2026-12-21)
+
+Owner answers given before implementing CUDA ops 10–11 (`simplex_moments` and
+`vertex_grad`). They refine D5 and clarify scatter overflow across ops 8, 10 and 11;
+D1–D4 are unchanged.
+
+- **Aggregate test guards for ops 10–11.** Extend the Phase 3B derived-guard rule to
+  ops 10 and 11 with no new constants: reuse `aggregate_guards` with the elementwise
+  Higham intervals of `check_moments` and `check_positions` (including L1 noise floor,
+  relative L2, cosine, signed bias and 20-launch spread), and record measured values in
+  `docs/knowledge/` so Phase 3D can tighten float64 limits from data.
+- **Launch-size checks.** Match op 8: check both launch sizes on the host before any
+  memset or kernel launch (unconditionally for both float32 and float64), throwing
+  `std::runtime_error` with `out` untouched. Check `M` and `S (D + 1) D` for op 10, and
+  `S` and `N D` for op 11.
+- **Op 11 zero-skip strategy.** Ship per-corner zero checks only (matching CPU op 11,
+  no whole-simplex pre-check before geometry inversion). Leave any candidate comparison
+  to Phase 3D.
+- **Benchmark.** Extend [benchmarks/interpolation.cu](../../benchmarks/interpolation.cu)
+  with the shipped public ops 10–11, chaining realistic inputs from the existing
+  workload (`grad_bary` from op 9 on the same upstream gradient → op 10 → op 11),
+  timing each op individually and reporting errors against CPU and issued atomic-update
+  counts.
+- **Installed C++ consumer.** Extend [examples/cpp/main.cpp](../../examples/cpp/main.cpp)
+  to compare CUDA ops 10–11 against CPU in 1D–3D within the existing `kTol`.
+- **FMA contraction in op 11's double inverse.** Keep `--fmad=true` (D2) and do not
+  silently widen test bounds. If any fixture exceeds `check_positions`'s elementwise
+  interval due to DFMA, stop and report the measured excess before changing any bound.
+- **Float64 partial-sum overflow near `DBL_MAX` (ops 8, 10, 11).** For float64 scatter
+  ops using unordered `atomicAdd(double)`, any output element whose finite terms can
+  overflow `DBL_MAX` in some addition order (i.e. absolute sum of finite terms
+  $\ge \mathrm{DBL\_MAX}$) is **unspecified** across reduction orders: CPU and CUDA may
+  disagree between finite, `Inf` and `NaN`. Finite terms with bounded absolute sum
+  remain strictly covered. Keep existing tests for explicit `Inf`/`NaN` inputs (masking
+  and propagation), and avoid asserting CPU/CUDA parity in the near-`DBL_MAX`
+  overflow-cancellation regime.
 
 ## Deferred tuning (Phase 3D / Phase 5)
 - R6 decisions **D6–D8** (small-`M`/large-`C` warp-cooperative Op 9, thresholded warp

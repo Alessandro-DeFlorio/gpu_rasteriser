@@ -1,16 +1,17 @@
 """Interpolation and its gradients, with the fused CPU cost accumulation.
 
-`interpolate`, `interpolate_vjp_values` and `interpolate_vjp_bary` run on CPU or CUDA.
-`simplex_moments`, `vertex_grad` and `accumulate_samseg` run on CPU only.
+Interpolation and all four gradients run on CPU or CUDA. The fused operation
+`accumulate_samseg` runs on CPU only.
 
 The gradients hold ownership fixed. An unowned sample or an entirely zero upstream
 vector contributes zero even with nonfinite data. Otherwise every channel participates
 in ordinary floating-point arithmetic, including individually zero components.
 
-The three CUDA calls are asynchronous and need all arrays on one device. They trust
-simplex_id in [-1, S) and simplices in [0, N). Invalid device indices are unchecked and
-may read or write out of bounds. Order and keep inputs and a supplied out alive until
-the stream finishes.
+The CUDA calls are asynchronous and need all arrays on one device. They trust
+simplex_id in [-1, S) and simplices in [0, N). In simplex_moments every nonnegative owner
+must name an OK simplex. Invalid device indices are unchecked and may read or write out of
+bounds. Order and keep inputs and a supplied out alive until the stream finishes. Float64
+scatter results are unspecified if finite terms can overflow in some addition order.
 """
 
 import sys
@@ -310,15 +311,18 @@ def simplex_moments(
         bary: (*G, D) stored weights, float32 or float64 like setup.
         grad_bary: (*G, D) upstream gradients in the same dtype.
         out: writable, disjoint (S, D + 1, D) output. All arrays must be C-contiguous.
-        stream: ignored on CPU.
+        stream: CUDA stream handle, defaulting to the current torch stream for torch
+            CUDA grad_bary and stream 0 otherwise. Ignored on CPU.
 
     Returns:
-        The overwritten out or a new array like grad_bary (NumPy or detached CPU torch).
-        Other CPU DLPack arrays can pass out. Empty and skipped simplex rows are zero.
+        The overwritten out or a new array like grad_bary (NumPy or detached torch).
+        Other DLPack arrays can pass out. Empty and skipped simplex rows are zero.
 
-    Rejects owners naming skipped records even for zero gradients. Unowned samples and
+    CPU rejects owners naming skipped records even for zero gradients. Unowned samples and
     entirely zero gradients contribute nothing. Reconstructs pi_0 in storage precision
-    and sums in double. Parallel summation can affect the last bits.
+    and widens both factors before multiplying and summing in double. Parallel summation
+    can affect the last bits. CUDA is asynchronous under the module's owner precondition
+    and uses a temporary of S * (D + 1) * D doubles for nonempty float32 reductions.
     """
     arrays = _arrays(setup)
     _reject_grad("setup", *arrays)
@@ -326,7 +330,15 @@ def simplex_moments(
     _reject_grad("bary", bary)
     _reject_grad("grad_bary", grad_bary)
     if out is None:
-        _require_cpu("simplex_moments", *arrays, simplex_id, bary, grad_bary)
+        _check_allocation(
+            "simplex_moments",
+            -1,
+            *arrays,
+            simplex_id,
+            bary,
+            grad_bary,
+            cuda_enabled=_core.cuda_enabled,
+        )
         shape = _geometry_shape(setup)
         dim = shape[-1]
         if not 1 <= len(simplex_id.shape) <= dim:
@@ -334,6 +346,7 @@ def simplex_moments(
         if bary.shape != (*simplex_id.shape, dim) or grad_bary.shape != bary.shape:
             raise ValueError("bary and grad_bary must have shape (*simplex_id.shape, D)")
         out = _empty(grad_bary, shape)
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.simplex_moments(*arrays, simplex_id, bary, grad_bary, out, _stream(grad_bary, stream))
@@ -421,22 +434,26 @@ def vertex_grad(
         moments: (S, D + 1, D) corner moments, float32 or float64 like setup.
         num_vertices: N including unused vertices. Required even with out.
         out: writable, disjoint (N, D) output. All arrays must be C-contiguous.
-        stream: ignored on CPU.
+        stream: CUDA stream handle, defaulting to the current torch stream for torch
+            CUDA moments and stream 0 otherwise. Ignored on CPU.
 
     Returns:
-        The overwritten out or a new array like moments (NumPy or detached CPU torch).
-        Other CPU DLPack arrays can pass out. Unused vertex rows are zero.
+        The overwritten out or a new array like moments (NumPy or detached torch).
+        Other DLPack arrays can pass out. Unused vertex rows are zero.
 
     Each active corner contributes -A^-T m. Skipped simplices and entirely zero corner
     rows contribute nothing. Products and sums use double precision. Parallel summation
-    can affect the last bits.
+    can affect the last bits. CUDA is asynchronous under the module's index precondition
+    and uses a temporary of N * D doubles for nonempty float32 reductions.
     """
     arrays = _arrays(setup)
     _reject_grad("setup", *arrays)
     _reject_grad("simplices", simplices)
     _reject_grad("moments", moments)
     if out is None:
-        _require_cpu("vertex_grad", *arrays, simplices, moments)
+        _check_allocation(
+            "vertex_grad", -1, *arrays, simplices, moments, cuda_enabled=_core.cuda_enabled
+        )
         shape = _geometry_shape(setup)
         dim = shape[-1]
         if num_vertices < 0:
@@ -448,6 +465,7 @@ def vertex_grad(
         if simplices.shape != shape[:2] or moments.shape != shape:
             raise ValueError("simplices and moments must agree with setup on num_simplices and D")
         out = _empty(moments, (num_vertices, dim))
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     _core.vertex_grad(*arrays, simplices, moments, num_vertices, out, _stream(moments, stream))

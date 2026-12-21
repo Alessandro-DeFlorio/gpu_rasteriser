@@ -7,8 +7,7 @@ piecewise-linear interpolator whose output is differentiable with respect to ver
 vertex values.
 
 Native CPU and CUDA operations cover rasterisation, forward interpolation and its gradients
-for vertex values and stored weights in 1D, 2D and 3D. The CPU also supports gradients for
-vertex positions. The
+for vertex values, stored weights and vertex positions in 1D, 2D and 3D. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses
 the native CPU operations in float64 to interpolate one field and compute position and value
 gradients for both SAMSEG and half-squared error. See the
@@ -53,8 +52,8 @@ Include `<tetvox/cuda.hpp>` for `tetvox::cuda::*`. Each op takes the same argume
 `tetvox::cpu` counterpart plus a trailing `cudaStream_t`. Select the device that owns the buffers
 and stream before calling. See the [C++ example](examples/cpp/main.cpp).
 
-`locate`, `rasterize`, `count_claims`, `interpolate`, `interpolate_vjp_values` and
-`interpolate_vjp_bary` queue work without waiting. `setup_simplices` and
+`locate`, `rasterize`, `count_claims`, `interpolate` and all four interpolation gradients
+queue work without waiting. `setup_simplices` and
 `barycentrics` wait for validation before queuing writes. `count_skipped` waits for its result.
 Use outputs on the same stream or synchronise first. After a synchronisation, the first temporary
 allocation cost about 0.115 ms of host time on our GPU. tetvox leaves the default pool unchanged.
@@ -142,9 +141,8 @@ multiply-adds, as it does the field, and repeats it bit for bit. The CPU widens 
 double first. See the [accuracy and timing results](docs/knowledge/rasteriser-cuda.md#interpolation-gradients).
 
 To differentiate positions, pass `grad_bary` through the two geometry operations
-using the setup and connectivity that produced the raster. They run on CPU only, so
-copy a CUDA `grad_bary` and its raster to the host first. You can omit
-`interpolate_vjp_values` when only positions change.
+using the setup and connectivity that produced the raster. Keep all arrays on the same
+device. You can omit `interpolate_vjp_values` when only positions change.
 
 ```python
 moments = tetvox.simplex_moments(setup, simplex_id, bary, grad_bary)  # (S, D + 1, D)
@@ -154,12 +152,23 @@ grad_positions = tetvox.vertex_grad(
 ```
 
 The derivative holds ownership fixed at the snapped geometry. At a shared face
-it uses the selected simplex's slope. `simplex_moments` rejects owners naming
-skipped simplices even for zero gradients. `vertex_grad` ignores skipped records
-and writes zeros for unused vertices. Both calls overwrite `out=` or allocate
-like `grad_bary` and `moments`, respectively. Pass `num_vertices` even with `out=`.
-See the [accuracy and memory measurements](docs/knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
-for the effects of parallel reduction and float32 scratch storage.
+it uses the selected simplex's slope. `simplex_moments` ignores unowned samples and
+entirely zero gradients. `vertex_grad` ignores skipped records and entirely zero
+corner rows, and writes zeros for unused vertices. Both calls overwrite `out=` or
+allocate like `grad_bary` and `moments`, respectively. Pass `num_vertices` even with `out=`.
+
+**CUDA preconditions.** Both operations are asynchronous. For `simplex_moments`,
+each ID must be −1 or name an in-range simplex with status `OK`, even for zero
+gradients. For `vertex_grad`, every index must lie in `[0, num_vertices)`, including
+on skipped rows. CPU checks these conditions. CUDA trusts them, so invalid indices
+can cause out-of-bounds writes.
+
+Both operations widen products and sums to double. CUDA uses double atomics and, for
+nonempty float32 reductions, a temporary of S × (D + 1) × D or N × D doubles, respectively.
+Parallel additions can change the last bits. For float64 scatters, including
+`interpolate_vjp_values`, a result is unspecified if the finite terms can overflow
+in some addition order. See the [CPU measurements](docs/knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
+and [CUDA measurements](docs/knowledge/rasteriser-cuda.md#geometry-gradients).
 
 ### Fit positions with the fused CPU SAMSEG cost
 

@@ -3,7 +3,7 @@
 Every agent session reads this file first and updates it last. Status: `todo` / `doing` / `done` /
 `blocked(<why>)`.
 
-## Resume here (2026-12-17)
+## Resume here (2026-12-21)
 
 Branch `differentiable-interpolation`. The current priority is **speed for a complete
 cost and position gradient**, while keeping a general route for other objectives.
@@ -33,17 +33,23 @@ Measure from updated positions to the final gradient, including validation and s
   the [checks](knowledge/build.md#phase-3b-checks) and the
   [review](knowledge/build.md#phase-3b-review), which approved it and left five
   observations for the owner.
-- **Ops 7–9 tuned after Phase 3B.** A kernel pass changed thread mappings only: no
-  API, ADR or CPU change. On the 44-channel adult atlas in float32, op 7 channels last
-  went from 18.6 to 4.9 ms and op 9 from 21.5 to 5.1 ms, and op 8 channels first from
-  90.5 to 42.6 ms, level with channels last. See the
+- **Ops 7–9 tuned after Phase 3B (`82ec7c0`).** A kernel pass changed thread mappings
+  only: no API, ADR or CPU change. On the 44-channel adult atlas in float32, op 7
+  channels last went from 18.6 to 4.9 ms and op 9 from 21.5 to 5.1 ms, and op 8
+  channels first from 90.5 to 42.6 ms, level with channels last. See the
   [mappings, thresholds and timings](knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79)
-  and the [checks](knowledge/build.md#ops-79-kernel-tuning-checks). Three choices made
-  there await the owner under [open questions](#open-questions).
-- **Next step.** Read the [Phase 3C handoff](briefs/I3C-cuda-geometry-backward.md).
-  Add CUDA `simplex_moments` and `vertex_grad` (ops 10–11). The brief lists the
-  questions to put to the owner before coding. CUDA op 12 and Torch autograd belong
-  to later phases.
+  and the [checks](knowledge/build.md#ops-79-kernel-tuning-checks). Owner confirmed all
+  three tuning choices on 2026-12-21
+  ([ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21)).
+- **Phase 3C complete and reviewed.** CUDA `simplex_moments` and
+  `vertex_grad` (ops 10–11) follow the 2026-12-21
+  [owner decisions](decisions/0017-cuda-interpolation.md#phase-3c-decisions-2026-12-21).
+  See [geometry results](knowledge/rasteriser-cuda.md#geometry-gradients) and
+  [independent review](knowledge/build.md#phase-3c-review). All ten multi-GPU
+  tests passed on two V100s.
+- **Next step.** Follow the
+  [Phase 3D handoff](briefs/I3D-cuda-integration.md) to verify and profile the complete
+  CUDA chain. CUDA op 12 and Torch autograd belong to later phases.
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -317,13 +323,31 @@ Measure from updated positions to the final gradient, including validation and s
     two-GPU skips. Five mutations each failed tests, and every sanitizer run reported
     zero errors.
 
+- 2026-12-21 [Phase 3C](briefs/I3C-cuda-geometry-backward.md) on
+  `differentiable-interpolation` after `82ec7c0`. CUDA `simplex_moments` and
+  `vertex_grad` complete the generic CUDA ops 7–11 in C++ and Python. CPU checks
+  are shared and both digests across 377 outputs were unchanged. The CUDA scatters use direct
+  double atomics, one thread per sample or simplex and per-corner zero checks in
+  op 11. DFMA stayed inside the original intervals on every fixture.
+  - [Adult atlas](knowledge/rasteriser-cuda.md#geometry-measurements), 44 channels
+    last, op 10 / op 11 medians in ms, float32 5.115 / 0.481 and float64
+    5.301 / 0.412. Both float32 calls matched CPU exactly on identical inputs.
+    All 52 interpolation kernels had zero stack frame and spill bytes.
+  - [Verification](knowledge/build.md#phase-3c-checks) passed 903 tests with ten
+    two-GPU skips, 414 tests in the isolated serial build, both C++ consumers and
+    240 installed API probe checks. All five sanitizer runs reported zero errors.
+  - [Independent review](knowledge/build.md#phase-3c-review) passed, including
+    a separate 388-check C++ probe and all ten multi-GPU tests on two V100s.
+    [V100 and A100 results](knowledge/rasteriser-cuda.md#phase-3c-cluster-measurements)
+    include float32 scatter p95 and float64 layout differences for Phase 3D.
+
 ## In progress
 Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`, and CPU op 12 landed in
 `86b7ef5`. On 2026-12-17 the owner settled R6 decisions D1–D5 in
 [ADR 0017](decisions/0017-cuda-interpolation.md) (deferring D6–D8 to profiling) and ordered
 delivery as **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5 profiling) →
 Phase 4 (PyTorch autograd)**. Phases 3A and 3B are complete and ops 7–9 are tuned.
-Phase 3C is next.
+Phase 3C passed independent review. Phase 3D is next.
 
 ## Next
 - doing — Phase 3. Add native CUDA interpolation and gradients in C++ and Python per
@@ -334,21 +358,23 @@ Phase 3C is next.
   - **[3B](briefs/I3B-cuda-interpolation-backward.md).** Independent gradients for vertex
     values and stored weights (ops 8–9). Done in `97b7dcc`, reviewed.
   - **[3C](briefs/I3C-cuda-geometry-backward.md).** Simplex moments and vertex position
-    gradients (ops 10–11).
-  - **3D.** Integrate and verify the full chain. Repeat the disk and adult atlas pilots
-    using detached GPU arrays and explicit gradients. Compare fixed and moving meshes,
-    per-op and full-step timings, numerical errors and peak memory; rebuild R6
-    microbenchmarks and evaluate what is left of D6–D8.
+    gradients (ops 10–11). Done and reviewed.
+  - **[3D](briefs/I3D-cuda-integration.md).** Integrate and verify the full chain.
+    Repeat the disk and adult atlas pilots using detached GPU arrays and explicit gradients.
+    Compare fixed and moving meshes, per-op and full-step timings, numerical errors
+    and peak memory. Rebuild R6 microbenchmarks and evaluate what is left of D6–D8.
     - Done in the [kernel tuning](knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79):
       D8 (lanes for op 7 channels last, op 8 channels first level with channels last)
       and lanes for float32 op 9 on dense rasters.
-    - Open: D7 (op 10, with Phase 3C). The rest of D6: wide lanes for op 9 on small M
-      with many channels, where 16 lanes were 2.4 times as fast as the shipped four in
+    - Profile D7 (op 10 coalescing on coarse meshes) and sparse op 11 zero checks.
+      The rest of D6 covers wide lanes for op 9 on small M with many channels,
+      where 16 lanes were 2.4 times as fast as the shipped four in
       float32 and 2.8 times as fast as the shipped thread in float64. Op 8 channels
       last (43 ms on the atlas, the atomics themselves). Float64 op 9 (28 ms, no lane
       count won). The dispatch thresholds on other GPUs.
-    - Tighten the float64 aggregate limits of op 8 from the
-      [measured metrics](knowledge/rasteriser-cuda.md#gradient-accuracy-checks).
+    - Evaluate tighter float64 aggregate limits using the measured metrics for
+      [op 8](knowledge/rasteriser-cuda.md#gradient-accuracy-checks) and
+      [ops 10–11](knowledge/rasteriser-cuda.md#geometry-accuracy-checks).
 - todo — Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
   Profile complete evaluations on CPU and CUDA using R5 (explicit reuse, masks,
   mask-aware rasterisation, derivative selection, vertex/field layouts, the rest of
@@ -428,23 +454,11 @@ Phase 3C is next.
      explicit evidence floor and clearing moments on rejection, before extending it to CUDA.
   5. Mask-aware rasterisation (R5 §A): half the image is masked out and rasterising is half of
      the reduced evaluation.
-- From the [Phase 3B review](knowledge/build.md#phase-3b-review) (2026-12-17), for the
-  owner before Phase 3C: with float64 terms near `DBL_MAX`, a partial sum of CUDA op 8
-  can overflow in one addition order and not in another, so CPU and CUDA can disagree
-  on an infinity or NaN. No ADR states what the scatter ops return there, and no test
-  covers that range.
-- From the [kernel tuning of ops 7–9](knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79)
-  (2026-12-17), for the owner. Each is built as noted and must be confirmed or changed:
-  1. Float32 CUDA op 9 channels last from 16 channels up adds four interleaved partial
-     sums. It still repeats bit for bit, but its last bits differ from Phase 3B and from
-     channels first, and a zero result can be +0.0 where one thread gave −0.0. The
-     error bound of the tests and the measured maximum error are unchanged. The
-     alternative keeps one thread there (21.5 instead of 5.1 ms on the atlas).
-  2. The dispatch thresholds (8 and 12 channels for op 7 in float32 and float64, 16 for
-     float32 op 9) and lane counts (4 and 2) are internal compile-time constants from
-     one laptop GPU. Alternatives: build options or run-time parameters.
-  3. No dispatch on the sample count. Wide lanes help small M with many channels, but
-     the bits of op 9 would then depend on M.
+- Settled 2026-12-21 in
+  [ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21):
+  the three ops 7–9 kernel-tuning choices (op 9 float32 channels-last 4-lane reduction,
+  internal compile-time thresholds/lanes, no dispatch on `M`) and the float64
+  partial-sum overflow contract near `DBL_MAX` for scatter ops 8, 10 and 11.
 - Revisit ADR 0015's provisional backward shortcut for an exactly zero upstream vector.
   Check both its effect on nonfinite data and its performance at different sparsities in R5.
 - `SimplexMesh.values` is required, so a mesh without data uses shape `(N, 0)`. Make it optional if

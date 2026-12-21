@@ -1,7 +1,7 @@
 // Minimal consumer of the installed tetvox C++ package (ADR 0004): reports the build, then
 // rasterises a Kuhn cube in 1D, 2D and 3D. Check ownership, interpolation and gradients on
 // the CPU. In a CUDA build compare the raster, interpolate the coordinate field on device and
-// compare the value and barycentric gradients with the CPU.
+// compare all four gradients with the CPU.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -102,33 +102,37 @@ std::vector<int32_t> kuhn_simplices() {
 }
 
 #if TETVOX_CUDA_ENABLED
-// CUDA ops 8 and 9 on uploaded copies of the CPU inputs. Every element must agree with the CPU
-// result within kTol.
+// Reuse the device raster, setup and connectivity checked against the CPU below.
 template <std::size_t D>
-bool check_cuda_gradients(const tetvox::ConnectivityView<D>& connectivity,
-                          const std::vector<int32_t>& simplex_id, const std::vector<float>& bary,
+struct DeviceRaster {
+  tetvox::SimplexSetupView<float, D> setup;
+  tetvox::ConnectivityView<D> connectivity;
+  const int32_t* ids;
+  const float* bary;
+};
+
+template <std::size_t D>
+bool check_cuda_gradients(const DeviceRaster<D>& raster, int64_t voxels,
                           const std::vector<float>& values, const std::vector<float>& grad_field,
                           int64_t channels, tetvox::ChannelLayout layout,
                           const std::vector<float>& grad_values,
-                          const std::vector<float>& grad_bary) {
-  const auto voxels = static_cast<int64_t>(simplex_id.size());
-  const auto num = connectivity.num_simplices;
-  const DeviceBuffer<int32_t> ids(simplex_id);
-  const DeviceBuffer<int32_t> indices(
-      std::vector<int32_t>(connectivity.simplices, connectivity.simplices + num * (D + 1)));
-  const DeviceBuffer<float> weights(bary), vertex_values(values), upstream(grad_field);
+                          const std::vector<float>& grad_bary, const std::vector<float>& moments,
+                          const std::vector<float>& grad_positions) {
+  const DeviceBuffer<float> vertex_values(values), upstream(grad_field);
   const DeviceBuffer<float> device_values(grad_values.size()), device_bary(grad_bary.size());
-  const tetvox::ConnectivityView<D> device_connectivity{indices.get(), connectivity.num_vertices,
-                                                        num};
+  const DeviceBuffer<float> device_moments(moments.size()), device_positions(grad_positions.size());
 
   cudaStream_t stream;
   check(cudaStreamCreate(&stream));
-  tetvox::cuda::interpolate_vjp_values(ids.get(), weights.get(), device_connectivity,
-                                       upstream.get(), voxels, channels, layout,
-                                       device_values.get(), stream);
-  tetvox::cuda::interpolate_vjp_bary(ids.get(), device_connectivity, vertex_values.get(),
+  tetvox::cuda::interpolate_vjp_values(raster.ids, raster.bary, raster.connectivity, upstream.get(),
+                                       voxels, channels, layout, device_values.get(), stream);
+  tetvox::cuda::interpolate_vjp_bary(raster.ids, raster.connectivity, vertex_values.get(),
                                      upstream.get(), voxels, channels, layout, device_bary.get(),
                                      stream);
+  tetvox::cuda::simplex_moments(raster.setup, raster.ids, raster.bary, device_bary.get(), voxels,
+                                device_moments.get(), stream);
+  tetvox::cuda::vertex_grad(raster.setup, raster.connectivity, device_moments.get(),
+                            device_positions.get(), stream);
   check(cudaStreamSynchronize(stream));
   check(cudaStreamDestroy(stream));
 
@@ -138,19 +142,27 @@ bool check_cuda_gradients(const tetvox::ConnectivityView<D>& connectivity,
   };
   const bool values_ok = close(device_values.download(), grad_values);
   const bool bary_ok = close(device_bary.download(), grad_bary);
-  std::printf("tetvox: %zuD CUDA gradients against the CPU: values %s, bary %s\n", D,
-              values_ok ? "ok" : "FAIL", bary_ok ? "ok" : "FAIL");
-  return values_ok && bary_ok;
+  const bool moments_ok = close(device_moments.download(), moments);
+  const bool positions_ok = close(device_positions.download(), grad_positions);
+  std::printf(
+      "tetvox: %zuD CUDA gradients against the CPU: values %s, bary %s, moments %s, positions %s\n",
+      D, values_ok ? "ok" : "FAIL", bary_ok ? "ok" : "FAIL", moments_ok ? "ok" : "FAIL",
+      positions_ok ? "ok" : "FAIL");
+  return values_ok && bary_ok && moments_ok && positions_ok;
 }
 #endif
 
 // An affine field with dyadic coefficients is exact at the integer corners and voxel centres.
 // Only the interpolated weights and reductions incur float rounding over side^D owned voxels.
 template <std::size_t D>
-bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
-                         const tetvox::ConnectivityView<D>& connectivity,
-                         tetvox::GridShape<D> shape, const std::vector<float>& positions,
-                         const std::vector<int32_t>& simplex_id, const std::vector<float>& bary) {
+bool check_interpolation(
+#if TETVOX_CUDA_ENABLED
+    const DeviceRaster<D>& raster,
+#endif
+    const tetvox::SimplexSetupView<float, D>& setup,
+    const tetvox::ConnectivityView<D>& connectivity, tetvox::GridShape<D> shape,
+    const std::vector<float>& positions, const std::vector<int32_t>& simplex_id,
+    const std::vector<float>& bary) {
   constexpr int64_t channels = 2;
   constexpr auto layout = tetvox::ChannelLayout::last;
   constexpr float slope[channels][3] = {{0.25f, -0.5f, 0.125f}, {-0.125f, 0.25f, 0.5f}};
@@ -192,8 +204,8 @@ bool check_interpolation(const tetvox::SimplexSetupView<float, D>& setup,
                                moments.data());
   tetvox::cpu::vertex_grad(setup, connectivity, moments.data(), grad_positions.data());
 #if TETVOX_CUDA_ENABLED
-  if (!check_cuda_gradients(connectivity, simplex_id, bary, values, grad_field, channels, layout,
-                            grad_values, grad_bary)) {
+  if (!check_cuda_gradients(raster, voxels, values, grad_field, channels, layout, grad_values,
+                            grad_bary, moments, grad_positions)) {
     return false;
   }
 #endif
@@ -396,7 +408,11 @@ bool rasterize_kuhn_cube() {
               static_cast<long long>(skipped.outside_window), static_cast<long long>(errors));
   const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices, num};
   return skipped.inverted == 0 && skipped.outside_window == 0 && errors == 0 &&
-         check_interpolation(setup, connectivity, shape, positions, simplex_id, bary);
+         check_interpolation(
+#if TETVOX_CUDA_ENABLED
+             DeviceRaster<D>{device_setup, device_connectivity, ids.get(), weights.get()},
+#endif
+             setup, connectivity, shape, positions, simplex_id, bary);
 }
 
 }  // namespace

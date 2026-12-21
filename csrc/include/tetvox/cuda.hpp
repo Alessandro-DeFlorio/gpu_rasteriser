@@ -8,18 +8,21 @@
 // If needed, check count_claims on the setup before launching either op.
 //
 // All pointers and the trailing stream must belong to the caller's current CUDA device.
-// locate, rasterize, count_claims, interpolate, interpolate_vjp_values and interpolate_vjp_bary
-// queue work without waiting for the stream.
+// locate, rasterize, count_claims, interpolate, interpolate_vjp_values, interpolate_vjp_bary,
+// simplex_moments and vertex_grad queue work without waiting for the stream.
 // setup_simplices and barycentrics wait for validation before queuing writes.
 // count_skipped waits for its result.
 // Read outputs on the same stream or synchronise before using them elsewhere.
 //
-// Interpolation index precondition (unchecked, ADR 0017). interpolate and both of its gradients
+// Interpolation index precondition (unchecked, ADR 0017). interpolate and its gradients
 // trust simplex_id in [-1, num_simplices) and every connectivity index in [0, num_vertices).
-// They read no device data on the host. An invalid index can read or write out of bounds.
+// Every nonnegative simplex_id passed to simplex_moments must name an ok record. These ops
+// read no device data on the host. An invalid index can read or write out of bounds.
+// For double scatters (interpolate_vjp_values, simplex_moments, vertex_grad), a result is
+// unspecified if its finite terms can overflow DBL_MAX in some addition order (ADR 0017).
 //
 // Temporaries use cudaMallocAsync on the stream. K3 needs just an 8-byte work counter and float
-// interpolate_vjp_values one double per output element. After a synchronisation the first
+// scatters need one double per output element. After a synchronisation the first
 // allocation costs about 0.115 ms of host time on the benchmark GPU. tetvox leaves the default
 // memory pool settings unchanged (ADR 0013).
 //
@@ -118,5 +121,27 @@ void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& 
                           const T* values, const T* grad_field, int64_t num_samples,
                           int64_t num_channels, ChannelLayout layout, T* grad_bary,
                           cudaStream_t stream);
+
+// Geometry gradients require matching setup and raster data under the index precondition
+// above. Each overwrites its output and rejects overlap with any input, including all seven
+// setup fields. Both scatter atomically in double (order may vary), directly into double
+// outputs or into a zeroed double temporary for float outputs, rounded once. Both launch
+// counts below must fit one launch each, even for double, or std::runtime_error is thrown
+// before any write.
+//
+// Sum pi_j * grad_bary into moments (num_simplices, D + 1, D). Reconstruct pi_0 in T, then
+// widen both factors. Unowned samples and entirely zero grad_bary rows contribute nothing.
+// Empty and skipped simplex rows are positive zero. Launch counts: num_samples and
+// num_simplices * (D + 1) * D.
+template <Real T, std::size_t D>
+void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex_id, const T* bary,
+                     const T* grad_bary, int64_t num_samples, T* moments, cudaStream_t stream);
+
+// Apply -A^-T to each nonzero corner row of moments in double and scatter to grad_positions
+// (num_vertices, D). Skip non-ok records. Unused vertices receive positive zero. The setup and
+// connectivity counts must agree. Launch counts: num_simplices and num_vertices * D.
+template <Real T, std::size_t D>
+void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>& connectivity,
+                 const T* moments, T* grad_positions, cudaStream_t stream);
 
 }  // namespace tetvox::cuda

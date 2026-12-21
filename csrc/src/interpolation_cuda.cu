@@ -215,6 +215,89 @@ struct NarrowSums {
   __device__ void operator()(int64_t k) const { out[k] = static_cast<float>(sums[k]); }
 };
 
+// Op 10. Only the CPU checks the owner's status. An inactive sample reads no weights.
+template <Real T, std::size_t D>
+struct ScatterMoments {
+  const int32_t* simplex_id;
+  const T* bary;
+  const T* grad_bary;
+  double* sums;
+
+  __device__ void operator()(int64_t i) const {
+    const int64_t owner = simplex_id[i];
+    if (owner == -1 || detail::zero_upstream(grad_bary, {D, 1}, i, D)) {
+      return;
+    }
+    const auto weights = reconstruct_barycentrics<T, D>(bary + i * D);
+    double* row = sums + owner * (D + 1) * D;
+    for (std::size_t j = 0; j <= D; ++j) {
+      const double weight = weights.pi[j];
+      for (std::size_t m = 0; m < D; ++m) {
+        const double u = grad_bary[i * D + m];
+        atomicAdd(row + j * D + m, weight * u);
+      }
+    }
+  }
+};
+
+// Op 11. One inverse per ok simplex, with the zero test on each corner (ADR 0017).
+template <Real T, std::size_t D>
+struct ScatterPositions {
+  const SimplexStatus* status;
+  const int64_t* normals;
+  const T* bary_scale;
+  const int32_t* simplices;
+  const T* moments;
+  double* sums;
+
+  __device__ void operator()(int64_t s) const {
+    if (status[s] != SimplexStatus::ok) {
+      return;
+    }
+    constexpr int64_t width = (D + 1) * D;
+    double inverse[D][D];
+    simplex_inverse(normals + s * width, bary_scale[s], inverse);
+    for (std::size_t j = 0; j <= D; ++j) {
+      const T* moment = moments + s * width + j * D;
+      if (detail::zero_upstream(moment, {D, 1}, 0, D)) {
+        continue;
+      }
+      double grad[D];
+      corner_position_grad(moment, inverse, grad);
+      const int64_t vertex = simplices[s * (D + 1) + j];
+      for (std::size_t d = 0; d < D; ++d) {
+        atomicAdd(sums + vertex * D + d, grad[d]);
+      }
+    }
+  }
+};
+
+// Both launch limits apply before the first write, including for double outputs (ADR 0017).
+template <Real T, class MakeBody>
+void scatter_geometry(int64_t count, T* out, int64_t size, cudaStream_t stream,
+                      const MakeBody& make_body) {
+  detail::check_launch_size(count);
+  detail::check_launch_size(size);
+  if (size == 0) {
+    return;
+  }
+  if (count == 0) {
+    detail::fill_bytes(out, size, detail::zero_byte, stream);
+    return;
+  }
+  const auto scatter = [&](double* sums) {
+    detail::fill_bytes(sums, size, detail::zero_byte, stream);
+    detail::for_each(count, make_body(sums), stream);
+  };
+  if constexpr (std::same_as<T, float>) {
+    const detail::Temporary<double> sums(size, stream);
+    scatter(sums.get());
+    detail::for_each(size, NarrowSums{sums.get(), out}, stream);
+  } else {
+    scatter(out);
+  }
+}
+
 }  // namespace
 
 template <Real T, std::size_t D>
@@ -304,6 +387,26 @@ void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& 
   }
 }
 
+template <Real T, std::size_t D>
+void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex_id, const T* bary,
+                     const T* grad_bary, int64_t num_samples, T* moments, cudaStream_t stream) {
+  const int64_t size =
+      detail::check_simplex_moments(setup, simplex_id, bary, grad_bary, num_samples, moments);
+  scatter_geometry(num_samples, moments, size, stream, [&](double* sums) {
+    return ScatterMoments<T, D>{simplex_id, bary, grad_bary, sums};
+  });
+}
+
+template <Real T, std::size_t D>
+void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>& connectivity,
+                 const T* moments, T* grad_positions, cudaStream_t stream) {
+  const int64_t size = detail::check_vertex_grad(setup, connectivity, moments, grad_positions);
+  scatter_geometry(setup.num_simplices, grad_positions, size, stream, [&](double* sums) {
+    return ScatterPositions<T, D>{setup.status,           setup.normals, setup.bary_scale,
+                                  connectivity.simplices, moments,       sums};
+  });
+}
+
 #define TETVOX_INSTANTIATE_INTERPOLATE(T, D)                                                       \
   template void interpolate<T, D>(const int32_t*, const T*, const ConnectivityView<D>&, const T*,  \
                                   int64_t, int64_t, ChannelLayout, T*, cudaStream_t);              \
@@ -312,7 +415,11 @@ void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& 
                                              cudaStream_t);                                        \
   template void interpolate_vjp_bary<T, D>(const int32_t*, const ConnectivityView<D>&, const T*,   \
                                            const T*, int64_t, int64_t, ChannelLayout, T*,          \
-                                           cudaStream_t);
+                                           cudaStream_t);                                          \
+  template void simplex_moments<T, D>(const SimplexSetupView<T, D>&, const int32_t*, const T*,     \
+                                      const T*, int64_t, T*, cudaStream_t);                        \
+  template void vertex_grad<T, D>(const SimplexSetupView<T, D>&, const ConnectivityView<D>&,       \
+                                  const T*, T*, cudaStream_t);
 TETVOX_INSTANTIATE_INTERPOLATE(float, 1)
 TETVOX_INSTANTIATE_INTERPOLATE(float, 2)
 TETVOX_INSTANTIATE_INTERPOLATE(float, 3)

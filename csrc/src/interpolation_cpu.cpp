@@ -14,8 +14,6 @@ namespace tetvox::cpu {
 namespace {
 
 using detail::ChannelStrides;
-using detail::check_disjoint;
-using detail::check_size;
 using detail::zero_upstream;
 
 void check_owners(const int32_t* simplex_id, int64_t num_samples, int64_t num_simplices,
@@ -134,22 +132,11 @@ void interpolate_vjp_bary(const int32_t* simplex_id, const ConnectivityView<D>& 
 template <Real T, std::size_t D>
 void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex_id, const T* bary,
                      const T* grad_bary, int64_t num_samples, T* moments) {
-  const int64_t count = setup.num_simplices;
-  if (count < 0 || count > INT32_MAX) {
-    throw std::invalid_argument("num_simplices must lie in [0, 2^31 - 1]");
-  }
-  if (num_samples < 0) {
-    throw std::invalid_argument("num_samples must be nonnegative");
-  }
+  const int64_t size =
+      detail::check_simplex_moments(setup, simplex_id, bary, grad_bary, num_samples, moments);
+  check_owners(simplex_id, num_samples, setup.num_simplices, setup.status);
   constexpr int64_t width = (D + 1) * D;
-  check_size<double>(count, width);
-  const detail::ByteRange out{moments, count, width};
-  check_disjoint(out,
-                 {{simplex_id, num_samples}, {bary, num_samples, D}, {grad_bary, num_samples, D}});
-  check_disjoint(out, setup);
-  check_owners(simplex_id, num_samples, count, setup.status);
-
-  scatter(num_samples, moments, count * width, [&](int64_t i, double* sums) {
+  scatter(num_samples, moments, size, [&](int64_t i, double* sums) {
     const int64_t owner = simplex_id[i];
     if (owner == -1 || zero_upstream(grad_bary, {D, 1}, i, D)) {
       return;
@@ -169,20 +156,10 @@ void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex
 template <Real T, std::size_t D>
 void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>& connectivity,
                  const T* moments, T* grad_positions) {
-  const int64_t n = connectivity.num_vertices;
-  const int64_t count = connectivity.num_simplices;
-  detail::check_connectivity_counts(n, count);
-  if (setup.num_simplices != count) {
-    throw std::invalid_argument("setup and simplices disagree on the number of simplices");
-  }
-  constexpr int64_t width = (D + 1) * D;
-  check_size<double>(n, D);
-  const detail::ByteRange out{grad_positions, n, D};
-  check_disjoint(out, {{connectivity.simplices, count, D + 1}, {moments, count, width}});
-  check_disjoint(out, setup);
+  const int64_t size = detail::check_vertex_grad(setup, connectivity, moments, grad_positions);
   detail::check_vertex_indices(connectivity);
-
-  scatter(count, grad_positions, n * static_cast<int64_t>(D), [&](int64_t s, double* sums) {
+  constexpr int64_t width = (D + 1) * D;
+  scatter(connectivity.num_simplices, grad_positions, size, [&](int64_t s, double* sums) {
     if (setup.status[s] != SimplexStatus::ok) {
       return;
     }

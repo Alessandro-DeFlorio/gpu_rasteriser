@@ -31,7 +31,11 @@ import tetvox
 Setup = tetvox.SimplexSetup[Any]
 
 
-def check_moments(setup: Setup, ids: Indices, bary: Array, grad: Array) -> None:
+# Both backends use these same unrounded references, absolute sums and term counts.
+Reduction = tuple[Array, Array, Array]
+
+
+def moments_oracle(setup: Setup, ids: Indices, bary: Array, grad: Array) -> Reduction:
     """Reconstruct in storage precision, then widen the products and reduction."""
     upstream = grad.astype(np.float64)
     expected = ref.simplex_moments(setup, ids, bary, upstream)
@@ -41,13 +45,18 @@ def check_moments(setup: Setup, ids: Indices, bary: Array, grad: Array) -> None:
     scale = np.zeros_like(expected)
     terms = ref.full_bary(bary[owned])[:, :, None] * upstream[owned][:, None, :]
     np.add.at(scale, owners, np.abs(terms))
+    return expected, scale, counts
+
+
+def check_moments(setup: Setup, ids: Indices, bary: Array, grad: Array) -> None:
+    expected, scale, counts = moments_oracle(setup, ids, bary, grad)
     for out in (None, np.full(expected.shape, np.nan, grad.dtype)):
         result = tetvox.simplex_moments(setup, ids, bary, grad, out=out, stream=0)
         assert result.dtype == grad.dtype and (out is None or result is out)
         check_reduction(result, expected, scale, counts)
 
 
-def check_positions(setup: Setup, simplices: Indices, moments: Array, n: int) -> None:
+def positions_oracle(setup: Setup, simplices: Indices, moments: Array, n: int) -> Reduction:
     """Count incident corners and sum absolute products before dot-product cancellation."""
     wide = moments.astype(np.float64)
     expected = ref.vertex_grad(setup, simplices, wide, n)
@@ -58,11 +67,16 @@ def check_positions(setup: Setup, simplices: Indices, moments: Array, n: int) ->
     scale = np.zeros_like(expected)
     np.add.at(scale, vertices, np.abs(wide[ok]) @ np.abs(inverse))
     dim = moments.shape[-1]
+    # reduction_interval adds one to the term count, giving gamma_(D k_v + 2).
+    return expected, scale, dim * counts + 1
+
+
+def check_positions(setup: Setup, simplices: Indices, moments: Array, n: int) -> None:
+    expected, scale, terms = positions_oracle(setup, simplices, moments, n)
     for out in (None, np.full(expected.shape, np.nan, moments.dtype)):
         result = tetvox.vertex_grad(setup, simplices, moments, num_vertices=n, out=out, stream=0)
         assert result.dtype == moments.dtype and (out is None or result is out)
-        # check_reduction adds one to the term count, giving gamma_(D k_v + 2).
-        check_reduction(result, expected, scale, dim * counts + 1)
+        check_reduction(result, expected, scale, terms)
 
 
 @pytest.mark.parametrize("dim", DIMS)
@@ -258,10 +272,14 @@ GeometryCase = tuple[Callable[..., Array], Setup, list[Array], Array]
 
 @pytest.fixture(params=["moments", "positions"])
 def geometry_case(request: pytest.FixtureRequest) -> GeometryCase:
+    return make_geometry_case(request.param)
+
+
+def make_geometry_case(name: str) -> GeometryCase:
     """Two segments with exactly representable results in any accumulation order."""
     simplices = np.array([[0, 1], [1, 2]], np.int32)
     setup = tetvox.setup_simplices(np.array([[0.0], [2.0], [4.0]]), simplices)
-    if request.param == "moments":
+    if name == "moments":
         ids = np.array([0, -1, 0], np.int32)
         bary = np.array([[0.25], [0], [0.75]])
         grad = np.array([[2.0], [3.0], [1.0]])
@@ -439,6 +457,14 @@ def test_geometry_cuda_rejection(geometry_case: GeometryCase) -> None:
     with pytest.raises(TypeError):
         op(setup, *args, out=gpu_out)
     np.testing.assert_array_equal(out, 7)
+    if not tetvox.cuda_enabled:
+        record = {k: torch.from_numpy(a).cuda() for k, a in setup_fields(setup).items()}
+        inputs = [torch.from_numpy(a).cuda() for a in args]
+        with patch("tetvox.interpolation._empty") as empty:
+            for dest in (None, gpu_out):
+                with pytest.raises(TypeError):
+                    op(tetvox.SimplexSetup(**record), *inputs, out=dest)
+            empty.assert_not_called()
     np.testing.assert_array_equal(gpu_out.cpu().numpy(), 7)
 
 

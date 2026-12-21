@@ -45,7 +45,7 @@ L1_RATIO_SLACK = 1e-5
 
 
 class Guards(NamedTuple):
-    """Aggregate metrics of one op 8 result, each with the limit its acceptance interval implies."""
+    """Scatter metrics and limits derived from the elementwise interval."""
 
     rows_above_floor: int
     l1_ratio: float  # Smallest over the rows above their noise floor.
@@ -552,6 +552,10 @@ def test_other_dlpack_framework(case: Case) -> None:
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_asynchronous_stream(case: Case, explicit: bool) -> None:
+    check_asynchronous_stream(case, explicit)
+
+
+def check_asynchronous_stream(case: Case, explicit: bool) -> None:
     op, inputs, expected = case
     out = op(*inputs)
     torch.as_tensor(out).fill_(7)
@@ -571,6 +575,10 @@ def test_asynchronous_stream(case: Case, explicit: bool) -> None:
 
 
 def test_explicit_writer_orders_and_records_new_output(case: Case) -> None:
+    check_explicit_writer_orders_and_records_new_output(case)
+
+
+def check_explicit_writer_orders_and_records_new_output(case: Case) -> None:
     op, inputs, expected = case
     writer, allocator = torch.cuda.Stream(), torch.cuda.Stream()
     collect_dropped_blocks()
@@ -598,6 +606,10 @@ def test_explicit_writer_orders_and_records_new_output(case: Case) -> None:
 
 
 def test_capture_and_replay(case: Case) -> None:
+    check_capture_and_replay(case)
+
+
+def check_capture_and_replay(case: Case) -> None:
     op, inputs, expected = case
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

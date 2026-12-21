@@ -120,6 +120,18 @@ struct Cpu {
     tetvox::cpu::interpolate_vjp_bary(ids, connectivity, values, grad_field, samples, channels,
                                       layout, grad_bary);
   }
+  template <class T, std::size_t D>
+  static void simplex_moments(const tetvox::SimplexSetupView<T, D>& setup, const int32_t* ids,
+                              const T* bary, const T* grad_bary, int64_t samples, T* moments,
+                              std::uintptr_t) {
+    tetvox::cpu::simplex_moments(setup, ids, bary, grad_bary, samples, moments);
+  }
+  template <class T, std::size_t D>
+  static void vertex_grad(const tetvox::SimplexSetupView<T, D>& setup,
+                          const tetvox::ConnectivityView<D>& connectivity, const T* moments,
+                          T* grad_positions, std::uintptr_t) {
+    tetvox::cpu::vertex_grad(setup, connectivity, moments, grad_positions);
+  }
 };
 
 #if TETVOX_CUDA_ENABLED
@@ -201,6 +213,18 @@ struct Cuda {
                                    std::uintptr_t stream) {
     tetvox::cuda::interpolate_vjp_bary(ids, connectivity, values, grad_field, samples, channels,
                                        layout, grad_bary, handle(stream));
+  }
+  template <class T, std::size_t D>
+  static void simplex_moments(const tetvox::SimplexSetupView<T, D>& setup, const int32_t* ids,
+                              const T* bary, const T* grad_bary, int64_t samples, T* moments,
+                              std::uintptr_t stream) {
+    tetvox::cuda::simplex_moments(setup, ids, bary, grad_bary, samples, moments, handle(stream));
+  }
+  template <class T, std::size_t D>
+  static void vertex_grad(const tetvox::SimplexSetupView<T, D>& setup,
+                          const tetvox::ConnectivityView<D>& connectivity, const T* moments,
+                          T* grad_positions, std::uintptr_t stream) {
+    tetvox::cuda::vertex_grad(setup, connectivity, moments, grad_positions, handle(stream));
   }
 };
 #endif
@@ -527,24 +551,23 @@ void bind_interpolate(nb::module_& m) {
       nb::call_guard<nb::gil_scoped_release>());
 }
 
-// Ops 10-12 have CPU overloads only.
-template <class T>
-void bind_cpu_gradients_and_cost(nb::module_& m) {
-  using Dev = nb::device::cpu;
+// Ops 10 and 11. Validate all shapes before selecting a device, as for ops 7-9.
+template <class T, class Backend>
+void bind_geometry(nb::module_& m) {
+  using Dev = typename Backend::Device;
   using I64 = const int64_t;
   using R = const T;
   using U8 = const uint8_t;
   using Ids = Grid<const int32_t, Dev>;
   using Simplices = Array<const int32_t, 2, Dev>;
   using Input = Grid<const T, Dev>;
-  using Values = Array<const T, 2, Dev>;
 
   def_op(
       m, "simplex_moments",
       [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
          BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
          Status<U8, Dev> status, Ids simplex_id, Input bary, Input grad_bary,
-         Array<T, 3, Dev> moments, std::uintptr_t /*stream*/) {
+         Array<T, 3, Dev> moments, std::uintptr_t stream) {
         with_dim(box_lo.shape(1), [&]<std::size_t D>() {
           const auto setup =
               make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
@@ -556,13 +579,58 @@ void bind_cpu_gradients_and_cost(nb::module_& m) {
           require(moments.shape(0) == status.shape(0) && moments.shape(1) == D + 1 &&
                       moments.shape(2) == D,
                   "moments must have shape (num_simplices, D + 1, D)");
-          tetvox::cpu::simplex_moments(setup, simplex_id.data(), bary.data(), grad_bary.data(),
-                                       samples, moments.data());
+          typename Backend::Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi,
+                                        status, simplex_id, bary, grad_bary, moments);
+          Backend::simplex_moments(setup, simplex_id.data(), bary.data(), grad_bary.data(), samples,
+                                   moments.data(), stream);
+          scope.restore();
         });
       },
       std::tuple<>{},
       std::make_tuple(nb::arg("simplex_id").noconvert(), nb::arg("bary").noconvert(),
                       nb::arg("grad_bary").noconvert(), nb::arg("moments").noconvert()));
+
+  def_op(
+      m, "vertex_grad",
+      [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
+         BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
+         Status<U8, Dev> status, Simplices simplices, Array<R, 3, Dev> moments,
+         int64_t num_vertices, Array<T, 2, Dev> grad_positions, std::uintptr_t stream) {
+        with_dim(box_lo.shape(1), [&]<std::size_t D>() {
+          const auto setup =
+              make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
+          require(simplices.shape(1) == D + 1, "simplices must have D + 1 columns");
+          require(moments.shape(0) == status.shape(0) && moments.shape(1) == D + 1 &&
+                      moments.shape(2) == D,
+                  "moments must have shape (num_simplices, D + 1, D)");
+          require(static_cast<int64_t>(grad_positions.shape(0)) == num_vertices &&
+                      grad_positions.shape(1) == D,
+                  "grad_positions must have shape (num_vertices, D)");
+          const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices,
+                                                         static_cast<int64_t>(simplices.shape(0))};
+          require(connectivity.num_simplices == setup.num_simplices,
+                  "setup and simplices disagree on the number of simplices");
+          typename Backend::Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi,
+                                        status, simplices, moments, grad_positions);
+          Backend::vertex_grad(setup, connectivity, moments.data(), grad_positions.data(), stream);
+          scope.restore();
+        });
+      },
+      std::tuple<>{},
+      std::make_tuple(nb::arg("simplices").noconvert(), nb::arg("moments").noconvert(),
+                      nb::arg("num_vertices"), nb::arg("grad_positions").noconvert()));
+}
+
+// Op 12 remains CPU-only.
+template <class T>
+void bind_cpu_cost(nb::module_& m) {
+  using Dev = nb::device::cpu;
+  using I64 = const int64_t;
+  using R = const T;
+  using U8 = const uint8_t;
+  using Simplices = Array<const int32_t, 2, Dev>;
+  using Input = Grid<const T, Dev>;
+  using Values = Array<const T, 2, Dev>;
 
   def_op(
       m, "accumulate_samseg",
@@ -607,31 +675,6 @@ void bind_cpu_gradients_and_cost(nb::module_& m) {
                       nb::arg("likelihoods").noconvert(), nb::arg("mask").noconvert().none(),
                       nb::arg("evidence_floor"), nb::arg("channel_axis"),
                       nb::arg("moments").noconvert()));
-
-  def_op(
-      m, "vertex_grad",
-      [](Normals<I64, Dev> normals, Offsets<I64, Dev> offsets, Fractions<R, Dev> fractions,
-         BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
-         Status<U8, Dev> status, Simplices simplices, Array<R, 3, Dev> moments,
-         int64_t num_vertices, Array<T, 2, Dev> grad_positions, std::uintptr_t /*stream*/) {
-        with_dim(box_lo.shape(1), [&]<std::size_t D>() {
-          const auto setup =
-              make_view<T, D>(normals, offsets, fractions, bary_scale, box_lo, box_hi, status);
-          require(simplices.shape(1) == D + 1, "simplices must have D + 1 columns");
-          require(moments.shape(0) == status.shape(0) && moments.shape(1) == D + 1 &&
-                      moments.shape(2) == D,
-                  "moments must have shape (num_simplices, D + 1, D)");
-          require(static_cast<int64_t>(grad_positions.shape(0)) == num_vertices &&
-                      grad_positions.shape(1) == D,
-                  "grad_positions must have shape (num_vertices, D)");
-          const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices,
-                                                         static_cast<int64_t>(simplices.shape(0))};
-          tetvox::cpu::vertex_grad(setup, connectivity, moments.data(), grad_positions.data());
-        });
-      },
-      std::tuple<>{},
-      std::make_tuple(nb::arg("simplices").noconvert(), nb::arg("moments").noconvert(),
-                      nb::arg("num_vertices"), nb::arg("grad_positions").noconvert()));
 }
 
 template <class Backend>
@@ -651,6 +694,8 @@ void bind_backend(nb::module_& m) {
   bind_ops<double, Backend>(m);
   bind_interpolate<float, Backend>(m);
   bind_interpolate<double, Backend>(m);
+  bind_geometry<float, Backend>(m);
+  bind_geometry<double, Backend>(m);
 }
 
 }  // namespace
@@ -663,8 +708,8 @@ NB_MODULE(_core, m) {
   m.def("device_count", &tetvox::device_count,
         "Number of visible CUDA devices (always 0 in a CPU-only build).");
   bind_backend<Cpu>(m);
-  bind_cpu_gradients_and_cost<float>(m);
-  bind_cpu_gradients_and_cost<double>(m);
+  bind_cpu_cost<float>(m);
+  bind_cpu_cost<double>(m);
 #if TETVOX_CUDA_ENABLED
   bind_backend<Cuda>(m);
 #endif

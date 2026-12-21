@@ -1,9 +1,9 @@
 // Time the public forward op, a float32 control with double accumulation, and the public
-// gradient ops 8 and 9. The control is the CPU loop body at one thread per sample. It differed
+// gradient ops 8-11. The control is the CPU loop body at one thread per sample. It differed
 // from the public op only in Accum until the public kernels got their own thread mappings
 // (docs/knowledge/rasteriser-cuda.md, "Kernel tuning of ops 7–9"). Setup, rasterisation, the
 // caller's allocations, transfers and comparisons are outside the event timings. The double
-// temporary that float32 op 8 allocates is inside them.
+// temporaries allocated by float32 ops 8, 10 and 11 are inside them.
 #include <algorithm>
 #include <cmath>
 #include <concepts>
@@ -36,18 +36,14 @@ constexpr uint64_t value_seed = 20261216;  // R6 seed for repeatability.
 // their Phase 3A draws. Any value does.
 constexpr uint64_t upstream_seed = 20261217;
 
-template <Real T>
-bench::Raster<T> rasterize(const bench::Mesh<T, 3>& mesh, const tetvox::GridShape<3>& shape) {
-  auto setup = bench::cpu_setup(mesh);
-  return bench::cpu_reference(setup, shape);
-}
-
 // The host raster and the device inputs that the forward and gradient measurements share.
 template <Real T>
 struct Workload {
   Workload(const bench::Mesh<T, 3>& mesh, const tetvox::GridShape<3>& shape,
            const std::vector<T>& vertex_values, int64_t num_channels)
-      : raster(rasterize(mesh, shape)),
+      : setup(bench::cpu_setup(mesh)),
+        record(setup.view()),
+        raster(bench::cpu_reference(setup, shape)),
         values(vertex_values),
         channels(num_channels),
         samples(static_cast<int64_t>(raster.simplex_id.size())),
@@ -58,6 +54,8 @@ struct Workload {
         vertices(vertex_values),
         device{simplices.get(), host.num_vertices, host.num_simplices} {}
 
+  bench::HostSetup<T, 3> setup;
+  tetvox::SimplexSetupView<T, 3> record;
   bench::Raster<T> raster;
   const std::vector<T>& values;  // (num_vertices, channels)
   int64_t channels;
@@ -102,13 +100,13 @@ Error compare(const std::vector<T>& result, const std::vector<T>& reference) {
   return {worst, std::sqrt(squared / norm)};
 }
 
-// One table row. Only op 8 issues atomic updates.
+// One table row. Ops 8, 10 and 11 issue atomic updates.
 template <Real T>
 void print_row(const Workload<T>& work, ChannelLayout layout, const char* op,
                const std::vector<double>& times, Error error,
                std::optional<int64_t> updates = std::nullopt) {
   const auto stats = bench::summarize(times);
-  std::printf("%-7s %8lld %2lld %-5s %-10s %8.3f %8.3f %10.3e %10.3e %11s\n",
+  std::printf("%-7s %8lld %2lld %-5s %-15s %8.3f %8.3f %10.3e %10.3e %11s\n",
               bench::dtype_name<T>(), static_cast<long long>(work.samples),
               static_cast<long long>(work.channels),
               layout == ChannelLayout::last ? "last" : "first", op, stats.median, stats.p95,
@@ -172,6 +170,71 @@ int64_t issued_updates(const Workload<T>& work, const std::vector<T>& upstream,
   return active * work.channels * (3 + 1);  // D + 1 corners of a tetrahedron.
 }
 
+// Feed the checked op 9 result to op 10. Keep a fixed copy of its moments for op 11
+// so every timing, CPU comparison and update count refers to exactly the same inputs.
+template <Real T>
+void measure_geometry(const Workload<T>& work, ChannelLayout layout,
+                      const DeviceArray<T>& grad_bary, cudaStream_t stream) {
+  constexpr int64_t dim = 3;  // Both benchmark meshes are tetrahedral.
+  constexpr int64_t width = (dim + 1) * dim;
+  const auto& host = work.setup;
+  const DeviceArray<int64_t> normals(host.normals), offsets(host.offsets), lo(host.box_lo),
+      hi(host.box_hi);
+  const DeviceArray<T> fractions(host.fractions), scale(host.bary_scale);
+  const DeviceArray<tetvox::SimplexStatus> status(host.status);
+  const tetvox::SimplexSetupView<T, 3> setup{status.count(),  normals.get(), offsets.get(),
+                                             fractions.get(), scale.get(),   lo.get(),
+                                             hi.get(),        status.get()};
+  const DeviceArray<T> moments(work.host.num_simplices * width);
+  const DeviceArray<T> positions(work.host.num_vertices * dim);
+  const auto reduce = [&] {
+    tetvox::cuda::simplex_moments(setup, work.ids.get(), work.bary.get(), grad_bary.get(),
+                                  work.samples, moments.get(), stream);
+  };
+  moments.poison();
+  reduce();
+  bench::check(cudaStreamSynchronize(stream));
+  const auto m = moments.download();
+  const DeviceArray<T> fixed(m);
+  const auto scatter = [&] {
+    tetvox::cuda::vertex_grad(setup, work.device, fixed.get(), positions.get(), stream);
+  };
+  positions.poison();
+  scatter();
+  bench::check(cudaStreamSynchronize(stream));
+
+  const auto grad = grad_bary.download();
+  std::vector<T> reference(m.size());
+  tetvox::cpu::simplex_moments(work.record, work.raster.simplex_id.data(), work.raster.bary.data(),
+                               grad.data(), work.samples, reference.data());
+  const auto moments_error = compare(m, reference);
+  reference.resize(positions.count());
+  tetvox::cpu::vertex_grad(work.record, work.host, m.data(), reference.data());
+  const auto positions_error = compare(positions.download(), reference);
+
+  int64_t samples = 0, corners = 0;
+  for (int64_t i = 0; i < work.samples; ++i) {
+    samples += work.raster.simplex_id[i] >= 0 &&
+               !tetvox::detail::zero_upstream(grad.data(), {dim, 1}, i, dim);
+  }
+  for (int64_t s = 0; s < work.host.num_simplices; ++s) {
+    if (host.status[s] == tetvox::SimplexStatus::ok) {
+      for (int64_t j = 0; j <= dim; ++j) {
+        corners += !tetvox::detail::zero_upstream(m.data() + s * width, {dim, 1}, j, dim);
+      }
+    }
+  }
+
+  struct Variant {
+    bool positions;
+    std::vector<double> times;
+  };
+  std::vector<Variant> cases{{false, {}}, {true, {}}};
+  time_variants(cases, [&](const Variant& v) { v.positions ? scatter() : reduce(); }, stream);
+  print_row(work, layout, "simplex_moments", cases[0].times, moments_error, samples * width);
+  print_row(work, layout, "vertex_grad", cases[1].times, positions_error, corners * dim);
+}
+
 // upstream holds samples * channels elements, read as (samples, channels) or
 // (channels, samples). The two layouts are therefore different dense fields.
 template <Real T>
@@ -225,6 +288,7 @@ void measure_gradients(const Workload<T>& work, const std::vector<T>& upstream,
                 issued_updates(work, upstream, v.layout));
     } else {
       print_row(work, v.layout, "vjp_bary", v.times, error);
+      measure_geometry(work, v.layout, grad_bary, stream);
     }
   }
 }
@@ -259,7 +323,8 @@ void run(cudaStream_t stream) {
   std::printf("%s, CUDA event ms, %d timed rounds, errors vs CPU\n", properties.name,
               bench::repetitions);
   std::printf(
-      "dtype    samples  C axis  op           median      p95    max_abs     rel_l2     updates\n");
+      "dtype    samples  C axis  op                median      p95    max_abs     rel_l2     "
+      "updates\n");
 
   const auto mesh = bench::kuhn_grid<float, 3>(cells, cell_size, jitter);
   tetvox::GridShape<3> shape;

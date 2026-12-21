@@ -253,8 +253,8 @@ remain open and none blocks Phase 3C.
 - One GPU was available. Device switching and the validation order across devices
   remain unverified on hardware for ops 8–9.
 - With float64 weights near `DBL_MAX`, CPU and CUDA op 8 can disagree on an infinity
-  or NaN where a partial sum overflows. The owner has not decided whether the contract
-  should state this.
+  or NaN where a partial sum overflows. The owner settled this in the
+  [Phase 3C decisions](../decisions/0017-cuda-interpolation.md#phase-3c-decisions-2026-12-21).
 
 ### Ops 7–9 kernel tuning checks
 
@@ -332,6 +332,111 @@ OMP_NUM_THREADS=14 build/phase3t/benchmarks/interpolation
 - **Not repeated.** The isolated serial build without CUDA or OpenMP and the installed
   C++ probe of the Phase 3B block were not run again. The pass changed no host check
   and no CPU source.
+
+### Phase 3C checks
+
+Verified 2026-12-21 at `82ec7c0` plus the Phase 3C working changes on
+`differentiable-interpolation`. Run from the repository root in `tetvox-dev`.
+Regenerate the [stub](#type-stubs) from the CUDA build. See the
+[geometry measurements](rasteriser-cuda.md#geometry-measurements) and
+[accuracy results](rasteriser-cuda.md#geometry-accuracy-checks).
+
+```bash
+for n in 1 4; do
+  OMP_DYNAMIC=FALSE OMP_NUM_THREADS="$n" python -m pytest -q -rs -x tests/test_interpolation*.py
+done
+scripts/check.sh -rs
+for tool in memcheck initcheck synccheck; do
+  /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 build/cpp/example/tetvox_example
+done
+for tool in memcheck synccheck; do
+  OMP_NUM_THREADS=1 /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 \
+    python -m pytest -q -rs -x tests/test_interpolation_geometry_cuda.py
+done
+cmake -S . -B build/phase3c -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTETVOX_BUILD_BENCHMARKS=ON -DCMAKE_CUDA_FLAGS="-Xptxas=-v"
+cmake --build build/phase3c --target interpolation
+python scripts/kernel_stats.py build/phase3c/CMakeFiles/tetvox_core.dir/csrc/src/interpolation_cuda.cu.o
+OMP_NUM_THREADS=14 build/phase3c/benchmarks/interpolation
+```
+
+- **Tests.** The interpolation suite passed 543 tests with four skips before the
+  change and 624 with eight skips after it at both thread counts. The
+  [CUDA geometry suite](../../tests/test_interpolation_geometry_cuda.py) contributed
+  81 passes and four skips. The full gate passed the stub comparison, Ruff, mypy,
+  clang-format, installed CUDA and CPU consumers, all 30 K3 cases at both batch sizes,
+  headless Python examples and 903 tests. All ten skips require two CUDA devices.
+  The [independent review](#phase-3c-review) covered those ten tests on a V100
+  pair. CMake repeated its existing conda
+  `libgomp.so.1` search-path warning for the two benchmarks.
+- **CPU bytes.** Two runs before moving host checks and two after agreed with
+  `OMP_DYNAMIC=FALSE OMP_NUM_THREADS=1`. The last run included the shared test
+  oracles. Wrap each top-level CPU geometry function during
+  `pytest.main(["-q", "-rs", "tests/test_interpolation_geometry_cpu.py"])`.
+  For every successful NumPy output `a`, immediately hash
+  `(str(a.dtype) + str(a.shape)).encode() + a.tobytes()` with SHA-256. Concatenate
+  the raw 32-byte digests in call order per op and SHA-256 that sequence. These
+  counts include the local adult atlas. All 76 CPU tests passed each time.
+  - `simplex_moments`, 191 outputs, `1989baa927736918bef787ddd426b085df362373ed53d171c17046a8026519b9`
+  - `vertex_grad`, 186 outputs, `42794317b4e98a57bf25851bfe25714d7ff1ab033ce6a6fe22818b7fcb5853bf`
+- **Sanitizers.** All five runs reported zero errors. The installed consumer compared
+  all four gradients including the CUDA op 9 → 10 → 11 sequence with CPU in 1D–3D.
+  Both Python tools passed 81 tests with four two-GPU skips, including graph capture,
+  stream ordering and allocator reuse. See the [initcheck caveat](#ops-79-kernel-tuning-checks)
+  for Python asynchrony tests that allocate stream-ordered temporaries.
+- **Serial installation.** The [isolated procedure](#phase-2a-baseline) without CUDA
+  or OpenMP passed the installed C++ consumer and 414 Python tests with 499 skips
+  (omit the `-k` filter). `python -S` confirmed the isolated module path, CUDA
+  disabled and zero devices. `ldd` showed neither CUDA nor OpenMP dependencies on
+  the extension and consumer. This run exercised rejection of all-CUDA arguments
+  in `test_geometry_cuda_rejection`.
+- **Installed C++ probe.** A temporary Debug consumer of `build/cpp/install` passed
+  240 checks across both dtypes and 1D–3D. It used real device output sentinels and
+  disjoint placeholder addresses for oversized ranges a rejected call cannot read.
+  It checked sign and count errors, disagreeing simplex counts, byte overflow
+  (including float32's double buffer), unaligned overlap with every input including
+  all seven setup fields, zeroing with null inputs and exact results on identity
+  geometry. The temporary source and build were removed. `nm -C --defined-only`
+  showed six CUDA definitions per new op in the installed archive.
+  - For L = 128 (2³¹ − 1), M = L + 1 and N = floor(L / D) + 1 raised the launch
+    error with the output untouched, also with empty output and empty input,
+    respectively. M = L succeeded with S = 0. Both oversize checks also passed
+    with S = INT32_MAX. The other two counts cannot exceed L for valid S, since
+    S (D + 1) D ≤ 12 INT32_MAX. The probe checked this inequality at compile time
+    and rejected S = INT32_MAX + 1 as an invalid count.
+- **Negative tests.** Four changes to separate temporary builds were caught.
+  Float multiplication in op 10 failed `test_float32_precision`. Dropping the
+  op 10 sample mask or the op 11 corner mask each failed all six nonfinite cases.
+  Reversing the position-gradient sign failed all six independent-moment cases.
+  Each run checked its extension path. All temporary builds were removed.
+- **Compiler and timings.** The installed and diagnostic builds gave matching
+  register counts for all new kernels. The diagnostic build reported no spills.
+  The public benchmark covered both layouts and dtypes on the 64³ synthetic grid
+  (1, 7 and 44 channels) and the 44-channel adult atlas.
+
+### Phase 3C review
+
+The independent review approved ops 10–11 with no correctness findings or blockers.
+On the RTX PRO 1000 (`sm_120`, CUDA 13.5), the reviewer reproduced the full gate
+(903 passes, ten two-GPU skips), both CPU digests above and all five clean
+Compute Sanitizer runs. The reviewer confirmed all 12 installed C++ instantiations
+and the register counts for all 52 interpolation kernels, with no stack or spills.
+
+A separate probe against the installed library passed 388 checks under memcheck
+with zero errors. It covered invalid counts, double scratch overflow, launch
+boundaries with empty and nonempty inputs, untouched sentinels on rejection,
+positive zeros with null inputs and both directions of overlap against every input,
+including all seven setup arrays.
+
+The reviewer also ran native CMake builds on Triton with CUDA 12.8 and GCC 14.3.
+The installed `tetvox_example`, `k3_launchers check` (bitwise CPU agreement) and
+the geometry suite passed on both V100 (`sm_70`) and A100 (`sm_80`).
+On two Tesla V100-PCIE-32GB devices, **all ten two-GPU tests passed** across
+`test_raster_cuda.py`, `test_interpolation_cuda.py`, `test_interpolation_vjp_cuda.py`
+and `test_interpolation_geometry_cuda.py`. This verified validation before device
+selection, cross-device rejection including setup arrays, device switching and
+restoration. The only 16 skips in that run required missing infant/MCRIB data.
+See [cluster measurements](rasteriser-cuda.md#phase-3c-cluster-measurements).
 
 ## CPU interpolation checks
 

@@ -1,7 +1,8 @@
 # Phase 3C handoff — CUDA geometry gradients
 
-Prepared 2026-12-17 on `differentiable-interpolation`, after Phase 3B (CUDA ops 8–9,
-`97b7dcc`, which passed [independent review](../knowledge/build.md#phase-3b-review)).
+Prepared 2026-12-17 on `differentiable-interpolation`, updated 2026-12-21 after
+post-3B kernel tuning (`82ec7c0`) and owner sign-off on all pre-coding decisions
+([ADR 0017](../decisions/0017-cuda-interpolation.md#phase-3c-decisions-2026-12-21)).
 **Next implement only CUDA ops 10 and 11**:
 `simplex_moments` and `vertex_grad`. CUDA op 12, full-chain verification and profiling
 (3D), the CUDA SAMSEG cost (5/6) and Torch autograd (4) come later.
@@ -60,43 +61,41 @@ This brief is self-contained. Read it, then the documents it links, before any c
   - Op 11: one thread per simplex. Skip records that are not `ok`, build the double
     inverse once, skip entirely zero corner rows, then D atomic additions per corner
     into N D doubles (1.25 MiB on the adult atlas).
-- **Phase 3B measurements for scale.** Adult atlas, 44 channels, float32: op 8 took
-  44.6 ms channels last for 1.23·10⁹ updates, op 9 21.7 ms last and 8.3 ms first.
+- **Phase 3B + tuning measurements for scale.** Adult atlas, 44 channels, float32
+  (`82ec7c0`): op 7 took 4.9 ms channels last, op 8 took 43.1 ms channels last (42.6 ms
+  channels first) for 1.23·10⁹ updates, op 9 took 5.1 ms last and 6.3 ms first.
   R6 measured about 4.9 ms for op 10 and 0.4 ms for op 11 with harnesses that no
   longer exist.
 
-## Questions for the owner before coding
+## Owner decisions (2026-12-21)
 
-Nothing below is settled by an ADR. Put them to the owner and record the answers in
-ADR 0017 before writing code. Each note says what Phase 3B did in the same situation.
+Settled before implementation and recorded in
+[ADR 0017](../decisions/0017-cuda-interpolation.md#phase-3c-decisions-2026-12-21).
+Do not reopen them.
 
-1. **Aggregate test limits for ops 10–11.** The Phase 3B decision derives the op 8
-   guards from the elementwise interval and is worded for op 8 only. Extending it
-   means reusing `aggregate_guards` with the intervals of `check_moments` and
-   `check_positions`. Float32 limits were tight on op 8 and float64 limits had a margin
-   of 30 to 650 ([measured](../knowledge/rasteriser-cuda.md#gradient-accuracy-checks)).
-2. **Launch limits.** Op 8 tests both of its launch sizes before the memset. The
-   analogue is M and S (D + 1) D for op 10, S and N D for op 11.
-3. **Op 11 zero test.** R6 compared a whole-simplex zero test before loading geometry
-   (0.418 ms dense, 0.333 ms sparse) with corner tests only (0.379, 0.376). Both give
-   the same results. Decide which ships first and whether 3C measures both or leaves
-   the comparison to 3D, as Phase 3B did for D6–D8.
-4. **Benchmark.** Phase 3B extended
-   [interpolation.cu](../../benchmarks/interpolation.cu) with the shipped public ops,
-   errors against the CPU and the issued update count. Decide the inputs for ops 10–11
-   (for example `grad_bary` from op 9 on the same upstream gradient, then its moments).
-5. **C++ consumer.** Phase 3B compares CUDA ops 8–9 with the CPU within the existing
-   `kTol` in [main.cpp](../../examples/cpp/main.cpp).
-6. **FMA and the inverse.** D2 allows contraction in the double inverse on the device.
-   If the elementwise interval of `check_positions` does not cover the contracted
-   inverse on some fixture, stop and report the measured excess. Do not widen a bound.
-7. **Overflow of partial sums.** The Phase 3B review found that float64 terms near
-   `DBL_MAX` can make a partial sum of op 8 overflow in one addition order and not in
-   another, so CPU and CUDA can disagree on an infinity or NaN
-   ([measured](../knowledge/rasteriser-cuda.md#gradient-accuracy-checks)). Ops 10–11
-   add with the same unordered atomics. Decide whether the contract states that such
-   elements are unspecified, and whether tests should avoid or cover them. Phase 3B
-   has no test in that range.
+1. **Aggregate test limits for ops 10–11.** Extend Phase 3B's derived-guard rule with
+   no new constants: reuse `aggregate_guards` with the elementwise intervals of
+   `check_moments` and `check_positions`, and record the measured values in
+   `docs/knowledge/rasteriser-cuda.md` so Phase 3D can tighten float64 limits from data.
+2. **Launch limits.** Match op 8: test both launch sizes on the host before any memset
+   or write (unconditionally for both dtypes), throwing `std::runtime_error` with `out`
+   untouched — `M` and `S (D + 1) D` for op 10, `S` and `N D` for op 11.
+3. **Op 11 zero test.** Ship per-corner zero checks only (matching CPU op 11, no
+   whole-simplex pre-check before geometry inversion). Leave any candidate comparison
+   to Phase 3D.
+4. **Benchmark.** Extend [benchmarks/interpolation.cu](../../benchmarks/interpolation.cu)
+   with the shipped public ops 10–11, feeding op 10 `grad_bary` from op 9 on the same
+   upstream gradient and op 11 the resulting `moments`, timing each op individually and
+   reporting errors against CPU and issued atomic-update counts.
+5. **C++ consumer.** Extend [examples/cpp/main.cpp](../../examples/cpp/main.cpp) to
+   compare CUDA ops 10–11 with CPU in 1D–3D within the existing `kTol`.
+6. **FMA and the inverse.** Keep `--fmad=true` (D2) and do not silently widen any test
+   bound. If the elementwise interval of `check_positions` does not cover the contracted
+   inverse on some fixture, stop and report the measured excess.
+7. **Overflow of partial sums.** Float64 scatter outputs (ops 8, 10, 11) are
+   unspecified when finite terms can overflow `DBL_MAX` in some addition order. Keep
+   explicit `Inf`/`NaN` input tests (masking and propagation) and avoid asserting
+   CPU/CUDA parity in the near-`DBL_MAX` overflow-cancellation regime.
 
 ## Implementation path
 
@@ -124,8 +123,8 @@ Let M be the flattened sample count, S the simplex count, N the vertex count.
 ## Verification
 
 Start in `tetvox-dev` at the repository root. Check `git status --short --branch` and
-run `python -m pytest -q -rs tests/test_interpolation*.py` for the baseline (437 passed
-and four two-GPU skips after Phase 3B).
+run `python -m pytest -q -rs tests/test_interpolation*.py` for the baseline (after
+`82ec7c0`, the full suite has 822 passes and six two-GPU skips).
 
 - Add a CUDA geometry test file on the pattern of the Phase 3B one: 20 launches,
   poisoned outputs, the elementwise interval on every launch, exact zeros for unowned
@@ -136,7 +135,10 @@ and four two-GPU skips after Phase 3B).
 - Reuse the stream tests: capture and replay, explicit and current streams, recycled
   storage, overlap with every setup array, device checks and detached tensors.
 - Run the [Phase 3B checks](../knowledge/build.md#phase-3b-checks): all gates, the three
-  sanitizer tools on the installed consumer, Python memcheck on the new test file, the
+  sanitizer tools (`memcheck`, `initcheck`, `synccheck`) on the installed consumer,
+  Python `memcheck` and `synccheck` on the new test file (note that `initcheck`
+  synchronises around `cudaMallocAsync` temporaries, causing asynchrony tests to fail
+  as documented in [build.md](../knowledge/build.md#ops-79-kernel-tuning-checks)), the
   isolated serial build, a temporary installed C++ probe for the host checks and launch
   limits, register and spill figures, and the benchmark.
 - One GPU is available here. Record the multi-GPU tests as unverified on hardware.
