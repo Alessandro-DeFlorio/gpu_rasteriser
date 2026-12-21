@@ -47,9 +47,15 @@ Measure from updated positions to the final gradient, including validation and s
   See [geometry results](knowledge/rasteriser-cuda.md#geometry-gradients) and
   [independent review](knowledge/build.md#phase-3c-review). All ten multi-GPU
   tests passed on two V100s.
-- **Next step.** Follow the
-  [Phase 3D handoff](briefs/I3D-cuda-integration.md) to verify and profile the complete
-  CUDA chain. CUDA op 12 and Torch autograd belong to later phases.
+- **Phase 3D complete.** The [CUDA chain](knowledge/cuda-interpolation-integration.md)
+  passed the disk and adult template checks. Full float32 atlas steps on the laptop
+  took 96.2 ms for values with a fixed raster and 84.8 ms for positions including
+  skip and claim validation. The caller's squared error accounted for about 50 ms
+  in each. See the [checks](knowledge/build.md#phase-3d-checks) and
+  [owner-approved float64 limits](decisions/0017-cuda-interpolation.md#phase-3d-decisions-2026-12-21).
+- **Next step.** Phases 5/6 compare specialised and fused CUDA SAMSEG evaluation.
+  Carry forward the generic baseline, explicit masks, validation and final waits.
+  The generic pilot establishes no CUDA evidence floor or new dispatch rule.
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -341,47 +347,33 @@ Measure from updated positions to the final gradient, including validation and s
     [V100 and A100 results](knowledge/rasteriser-cuda.md#phase-3c-cluster-measurements)
     include float32 scatter p95 and float64 layout differences for Phase 3D.
 
+- 2026-12-21 [Phase 3D](briefs/I3D-cuda-integration.md) on
+  `differentiable-interpolation` after `9b0c875`. Added [detached CUDA fits](../benchmarks/interpolation_steps.py)
+  and [chain tests](../tests/test_interpolation_chain_cuda.py). Both costs passed
+  continuous and snapped finite differences. On the full adult template the
+  float32 relative L2 errors against CPU were 4.72e−9 for values and 4.58e−8
+  for positions with zero final gradient spread in 20 launches.
+  - [R6 controls](knowledge/cuda-interpolation-integration.md#r6-candidate-comparisons)
+    measured wide-channel op 9, op 10 grouping and local loads, and sparse op 11.
+    Pool retention reduced small-grid scatter p95 on V100 and A100. These remain
+    benchmark comparisons. Compiled interpolation instructions were unchanged.
+  - [Checks](knowledge/build.md#phase-3d-checks) passed 937 tests locally and
+    the ten two-GPU cases on Triton. All sanitizer runs were clean.
+
 ## In progress
-Phase 2 is complete at `a6a04a4` on `differentiable-interpolation`, and CPU op 12 landed in
-`86b7ef5`. On 2026-12-17 the owner settled R6 decisions D1–D5 in
-[ADR 0017](decisions/0017-cuda-interpolation.md) (deferring D6–D8 to profiling) and ordered
-delivery as **Phase 3 (CUDA ops 7–11) → Phase 5/6 (CUDA SAMSEG cost + R5 profiling) →
-Phase 4 (PyTorch autograd)**. Phases 3A and 3B are complete and ops 7–9 are tuned.
-Phase 3C passed independent review. Phase 3D is next.
+
+Phase 3 is complete. The owner set the order to **Phase 5/6 (CUDA SAMSEG and R5
+profiling) → Phase 4 (PyTorch autograd)**. CPU op 12 is available in `86b7ef5`.
 
 ## Next
-- doing — Phase 3. Add native CUDA interpolation and gradients in C++ and Python per
-  [ADR 0017](decisions/0017-cuda-interpolation.md) (native `T` math in Ops 7/9,
-  `Temporary<double>` L2 atomics in Ops 8/10/11, async without device index pre-passes,
-  host `check_disjoint` on both backends, layered accuracy guards). Check each CUDA op
-  against CPU and the independent NumPy reference.
-  - **[3B](briefs/I3B-cuda-interpolation-backward.md).** Independent gradients for vertex
-    values and stored weights (ops 8–9). Done in `97b7dcc`, reviewed.
-  - **[3C](briefs/I3C-cuda-geometry-backward.md).** Simplex moments and vertex position
-    gradients (ops 10–11). Done and reviewed.
-  - **[3D](briefs/I3D-cuda-integration.md).** Integrate and verify the full chain.
-    Repeat the disk and adult atlas pilots using detached GPU arrays and explicit gradients.
-    Compare fixed and moving meshes, per-op and full-step timings, numerical errors
-    and peak memory. Rebuild R6 microbenchmarks and evaluate what is left of D6–D8.
-    - Done in the [kernel tuning](knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79):
-      D8 (lanes for op 7 channels last, op 8 channels first level with channels last)
-      and lanes for float32 op 9 on dense rasters.
-    - Profile D7 (op 10 coalescing on coarse meshes) and sparse op 11 zero checks.
-      The rest of D6 covers wide lanes for op 9 on small M with many channels,
-      where 16 lanes were 2.4 times as fast as the shipped four in
-      float32 and 2.8 times as fast as the shipped thread in float64. Op 8 channels
-      last (43 ms on the atlas, the atomics themselves). Float64 op 9 (28 ms, no lane
-      count won). The dispatch thresholds on other GPUs.
-    - Evaluate tighter float64 aggregate limits using the measured metrics for
-      [op 8](knowledge/rasteriser-cuda.md#gradient-accuracy-checks) and
-      [ops 10–11](knowledge/rasteriser-cuda.md#geometry-accuracy-checks).
 - todo — Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
   Profile complete evaluations on CPU and CUDA using R5 (explicit reuse, masks,
-  mask-aware rasterisation, derivative selection, vertex/field layouts, the rest of
-  D6–D7) and
+  mask-aware rasterisation, derivative selection and vertex/field layouts) and
   compare specialised CUDA SAMSEG costs on a stored raster against fused rasterisation
   (`accumulate<Cost>` on CUDA). Evaluate reuse across objectives and revisit a curvature
-  policy when needed (R2 addendum A4).
+  policy when needed (R2 addendum A4). Measure grouped op 10 on realistic masked
+  workloads before adopting it. Keep the op 9 tree independent of sample count
+  under ADR 0017.
 - todo — Phase 4. Add optional Torch autograd over CPU and CUDA (moved after Phase 5/6 so
   underlying CUDA ops, layouts and fast paths are settled by profiling first). Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
@@ -412,7 +404,8 @@ Phase 3C passed independent review. Phase 3D is next.
   The [draft report](research/R6-external-differentiable-mesh-libs.md) informed ADR 0017.
   Phase 3A preserves the [forward comparison](../benchmarks/interpolation.cu).
   R6 §2.3 corrects a factor-of-ten error in the op 8 throughput estimate.
-  Rebuild the remaining microbenchmarks for Phase 3D before relying on their timings.
+  Phase 3D rebuilt the [remaining controls](../benchmarks/interpolation_controls.cu)
+  and [compared them with the shipped kernels](knowledge/cuda-interpolation-integration.md#r6-candidate-comparisons).
 - [R5 — Interpolation efficiency](research/briefs/R5-interpolation-efficiency.md). Compare
   mask placement, reuse and validation, selective and combined gradients, and generic,
   reduced and fused cost evaluation. Possible speedups remain open pending measurements.

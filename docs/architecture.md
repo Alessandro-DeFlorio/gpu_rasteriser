@@ -6,7 +6,8 @@ for rasterisation ops 1–6 (ADR 0009) in 1D, 2D and 3D (ADR 0010). The CUDA bac
 persistent simplex batches (ADR 0012, 0013). Both builds provide native interpolation
 and gradients of values and positions (ops 7–11) on CPU. The CUDA backend supports
 all five operations through the same explicit interface. The tests keep an independent
-NumPy reference. Phase 3D will verify and profile the complete CUDA chain.
+NumPy reference. The [CUDA integration pilots](knowledge/cuda-interpolation-integration.md)
+exercise both branches on detached tensors with explicit gradients.
 Phase 4 will add optional Torch autograd
 after CUDA cost and performance work in Phases 5/6.
 The [fused CPU operation](decisions/0016-cpu-accumulation.md) supports position
@@ -46,7 +47,8 @@ boundary between the library and user-defined parametrisations, and the
      arrays in ops 10–11. CUDA ops 7–11 trust owner and connectivity indices on the device.
      Op 10 also requires every nonnegative owner to name an ok record
      ([ADR 0017](decisions/0017-cuda-interpolation.md)). CPU uses double products and sums.
-   - `interpolation_cuda.cu` has its own kernels for ops 7 and 9, in the input dtype.
+   - `interpolation_cuda.cu` dispatches the private bodies in `interpolation_kernels.cuh`.
+     Ops 7 and 9 compute in the input dtype.
      Each takes the layout and the lanes per sample at compile time. A thread reconstructs
      weights (op 7) and finds the vertex rows once, then processes its channels. Channels
      first, and channels last below a measured channel count, one thread serves a sample.
@@ -124,7 +126,11 @@ boundary between the library and user-defined parametrisations, and the
      [8–9](knowledge/rasteriser-cuda.md#gradient-measurements) and
      [10–11](knowledge/rasteriser-cuda.md#geometry-measurements).
      The geometry timings use the CUDA outputs of ops 9 and 10 as fixed inputs.
-     Both benchmarks use `benchmarks/measure.cuh` for reference rasters, storage and timing.
+     The optional `--retain-pool` comparison changes the release threshold for the
+     benchmark process. `interpolation_controls` compares wider op 9 reductions,
+     op 10 gradient loads and warp grouping, and a whole-simplex zero test for op 11.
+     It shares the private kernel bodies with the library. All three benchmarks use
+     `benchmarks/measure.cuh` for reference rasters, storage and timing.
    - [The SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) compares the public CPU
      operations, experimental CPU and CUDA kernels and the prototype rasterisers on local data.
      `benchmarks/samseg_data_term/build.sh` builds the experiment libraries under the ignored
@@ -235,6 +241,14 @@ The [NumPy reference](../tests/interpolation_reference.py) implements ops 7–11
 of the native interpolation code. The [reference tests](../tests/test_interpolation.py) and
 [native geometry tests](../tests/test_interpolation_geometry_cpu.py) check both paths against
 linear solves, finite differences and the [SAMSEG derivation](knowledge/samseg-math.md#differentiable-interpolation).
+
+The [CUDA chain tests](../tests/test_interpolation_chain_cuda.py) and
+[step benchmark](../benchmarks/interpolation_steps.py) share detached Torch
+[costs](../examples/python/_cuda_costs.py). The caller intersects ownership with its
+mask and writes a field gradient in the chosen layout. The sampled atlas comparison
+keeps weight reconstruction in the input dtype and widens the NumPy reference.
+Graph replay starts with prepared raster inputs. Trial geometry checks and
+the SAMSEG evidence validity check require host results and stay outside capture.
 
 ## CUDA ownership and invalid trials
 

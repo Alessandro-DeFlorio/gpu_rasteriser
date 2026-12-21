@@ -16,10 +16,11 @@ multiple losses from one raster, or gradients of the values. See
 
 Phase 3A provides [forward interpolation on CUDA](../README.md#interpolate-on-cpu-or-cuda)
 and Phase 3B its [value and barycentric gradients](../README.md#compute-gradients).
-Phase 3C adds the geometry gradients. In Phase 3D test fixed and moving meshes with
-detached device arrays and explicit gradients, keeping the cost and updates on the GPU.
-Measure the memory needed for each path before deciding what the optional Phase 4
-Torch wrapper should save for backward. The Torch examples below are **design sketches**.
+Phase 3C adds the geometry gradients. [Phase 3D](knowledge/cuda-interpolation-integration.md)
+measured fixed and moving meshes with detached device arrays, explicit gradients,
+costs and updates on the GPU. Use these memory measurements when deciding what the
+optional Phase 4 Torch wrapper should save for backward. The Torch examples below
+are **design sketches**.
 
 ## What should be easy?
 
@@ -149,9 +150,9 @@ any need to reach into private APIs. Compare vertex storage `(N,C)` versus `(C,N
 independently of voxel channel order. See [R5](research/briefs/R5-interpolation-efficiency.md)
 for the measurement plan.
 
-In Phase 3D, repeat the CPU pilot on CUDA and compare the requested gradients, loss
-trajectories, per-op timings and peak memory. Separate rasterisation, interpolation,
-the caller's cost, backward and the optimiser update. In Phase 4, run all six experiments
+The [CUDA pilot](../benchmarks/interpolation_steps.py) repeats the CPU fits and separates
+rasterisation, interpolation, the caller's cost, backward and the optimiser update.
+In Phase 4, run all six experiments
 through Torch on CPU and CUDA. The MVP succeeds when both direct and constrained fits
 work with the same interpolation API and ordinary optimiser code, with independently
 verified gradients.

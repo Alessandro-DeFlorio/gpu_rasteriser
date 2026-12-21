@@ -9,6 +9,11 @@ The Python wrappers in `src/tetvox/raster.py` and `src/tetvox/interpolation.py` 
 `csrc/bindings/module.cpp`. ADR 0012 covers device selection, validation and allocations.
 ADR 0013 selects the K3 launcher and records the performance trade-offs.
 
+See the [Phase 3D integration report](cuda-interpolation-integration.md) for whole-step
+wall and event times, full-chain error, the three-GPU pool and layout comparisons,
+fixture-specific float64 guards and R6 controls. The measurements below describe
+the individual operations at their respective implementation phases.
+
 ## How it is built
 - **One thread per index.** `detail::for_each` in `csrc/src/cuda_common.cuh` launches
   `for_each_kernel<Body>` with 128 threads per block for setup, both validation passes, skipped

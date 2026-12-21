@@ -42,6 +42,9 @@ pytestmark = pytest.mark.skipif(
 
 # ADR 0017 D5: a vertex row above its noise floor keeps an L1 ratio of at least 1 - 1e-5.
 L1_RATIO_SLACK = 1e-5
+# Additional per-launch float64 regression check for the 44-channel 3D grid and
+# the sampled adult atlas only. Phase 3D measured at most 2.15e-16 across three GPUs.
+GRID_ATLAS_L2 = 1e-15
 
 
 class Guards(NamedTuple):
@@ -123,6 +126,7 @@ def check_vjps(
     axis: int,
     *,
     signal: bool = True,
+    float64_limit: float | None = None,
 ) -> Measured:
     """Launch both ops REPEATS times and apply the layers of ADR 0017 D5.
 
@@ -175,6 +179,8 @@ def check_vjps(
         high = result if high is None else np.maximum(high, result)
         if signal:
             guards = aggregate_guards(result, expected.values, lower, upper)
+            if grad.dtype == np.float64 and float64_limit is not None:
+                assert guards.rel_l2 <= float64_limit
 
         steps = to_host(gb)
         assert steps.shape == bary.shape and steps.dtype == grad.dtype
@@ -211,7 +217,8 @@ def test_grid(dim: int, dtype: type[np.floating], axis: int, channels: int) -> N
     values = rng.uniform(-1, 1, (len(positions) + 1, channels)).astype(dtype)
     grad = rng.uniform(-1, 1, (*ids.shape, channels)).astype(dtype)
     grad[::2] = 0
-    check_vjps(ids, bary, simplices, values, grad, axis, signal=channels > 0)
+    limit = GRID_ATLAS_L2 if dim == 3 and channels == 44 else None
+    check_vjps(ids, bary, simplices, values, grad, axis, signal=channels > 0, float64_limit=limit)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -261,7 +268,13 @@ def test_adult_atlas(adult_atlas: Path, dtype: type[np.floating]) -> None:
     grad = rng.uniform(-1, 1, (ATLAS_SAMPLES, mesh.values.shape[1])).astype(dtype)
     for axis in AXES:
         check_vjps(
-            ids.ravel()[take], bary.reshape(-1, 3)[take], mesh.simplices, mesh.values, grad, axis
+            ids.ravel()[take],
+            bary.reshape(-1, 3)[take],
+            mesh.simplices,
+            mesh.values,
+            grad,
+            axis,
+            float64_limit=GRID_ATLAS_L2,
         )
 
 

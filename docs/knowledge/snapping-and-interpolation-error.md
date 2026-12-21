@@ -350,6 +350,9 @@ The [installed C++ probes](build.md#phase-2c-geometry-checks) checked the alloca
 
 ### Phase 2D integration and CPU optimisation pilot
 
+The [Phase 3D GPU repeat](cuda-interpolation-integration.md) includes the same disk
+and adult template fits, near-zero evidence and errors propagated through the chain.
+
 **[verified 2026-12-16]** The [disk example](../../examples/python/differentiable_interpolation.py)
 now runs CPU ops 7–11. Against `6dfd436` both float64 losses matched exactly and the largest
 gradient norm difference was 2.84e-14. In [snapping_error.py](../../examples/python/snapping_error.py)

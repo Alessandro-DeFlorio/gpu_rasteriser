@@ -333,6 +333,75 @@ OMP_NUM_THREADS=14 build/phase3t/benchmarks/interpolation
   C++ probe of the Phase 3B block were not run again. The pass changed no host check
   and no CPU source.
 
+### Phase 3D checks
+
+Verified 2026-12-21 on `differentiable-interpolation` after `9b0c875`.
+See the [measurements](cuda-interpolation-integration.md). From the root in
+`tetvox-dev` run
+
+```bash
+scripts/check.sh -rs
+MYPYPATH=examples/python:tests mypy benchmarks/interpolation_steps.py
+for n in 1 4; do
+  OMP_DYNAMIC=FALSE OMP_NUM_THREADS="$n" python -m pytest -q -rs -x tests/test_interpolation*.py
+done
+b=build/cpp/core/benchmarks
+for tool in memcheck initcheck synccheck; do
+  /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 build/cpp/example/tetvox_example
+  /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 "$b"/interpolation_controls check
+done
+for tool in memcheck synccheck; do
+  OMP_NUM_THREADS=1 /usr/local/cuda/bin/compute-sanitizer --tool "$tool" --error-exitcode 10 \
+    python -m pytest -q -rs -x tests/test_interpolation_chain_cuda.py tests/test_interpolation_geometry_cuda.py
+done
+export OMP_NUM_THREADS=14 OPENBLAS_NUM_THREADS=1
+python benchmarks/interpolation_steps.py
+python benchmarks/interpolation_steps.py adult
+"$b"/interpolation
+"$b"/interpolation --retain-pool
+"$b"/interpolation_controls
+```
+
+- The full gate passed stub freshness, Ruff, strict mypy, clang-format, installed
+  CPU and CUDA consumers, 30 K3 cases at both batch sizes, headless examples and
+  937 tests. Ten cases needed a second GPU. Both OpenMP runs passed 658 tests
+  with eight two-GPU skips. The [serial installation](#phase-2a-baseline) without
+  CUDA or OpenMP passed 414 tests with 533 skips, with the filter removed.
+- All the sanitizer runs above reported zero errors. The Python runs covered
+  115 passes and four skips each. Memcheck and synccheck also passed all 34 chain
+  tests after extending the smallest-normal evidence case through both gradients.
+  The controls' `check` mode compares both dtypes exactly with CPU using integer
+  values and dyadic weights, including an incomplete warp and unowned samples.
+- Locally the benchmark-only Release build used `build/phase3d` with
+  `-DTETVOX_BUILD_BENCHMARKS=ON`. With CUDA 13.5, `cuobjdump -sass` piped through `c++filt`
+  on `CMakeFiles/tetvox_core.dir/csrc/src/interpolation_cuda.cu.o` gave identical
+  output in the Phase 3C and 3D trees. Only the private kernel definitions moved.
+  CMake repeated its existing conda `libgomp.so.1` search-path warning.
+- Python pilot modes `disk`, `adult`, `audit` and `sample` run registration,
+  timed full-grid fitting, 20 fixed-input evaluations against CPU and the
+  8,192-sample comparisons against NumPy respectively. Without the adult template
+  only the disk runs. The full-volume runs used an 8 GiB laptop GPU.
+- On Triton, fresh CUDA 12.8 builds ran the public benchmark with both pool
+  settings and three repetitions of the float64 calibration fixtures on
+  V100-SXM2-16GB and A100-SXM4-80GB. Both passed the targeted integration and
+  guard selection. The V100 run preceded the final extension of the near-zero
+  evidence test. The two-GPU selection passed on a pair of V100-PCIE-32GB devices.
+  The cluster pytest environment reported twice the number of distinct tests
+  in each selection (250 for 125 and 20 for the ten two-GPU cases).
+  To select those ten cases run
+
+```bash
+python -m pytest -q -rs tests/*cuda.py -k 'multi_gpu or two_cuda_devices or another_cuda_device'
+```
+
+For the integration tests, overlap checks and fixture-specific guards use
+
+```bash
+python -m pytest -q -rs tests/test_interpolation_chain_cuda.py \
+  tests/test_interpolation_geometry_cuda.py tests/test_interpolation_vjp_cuda.py \
+  -k 'chain or test_grid or adult_atlas or cancellation_and_high_fan_in or overlapping_and_adjacent_storage'
+```
+
 ### Phase 3C checks
 
 Verified 2026-12-21 at `82ec7c0` plus the Phase 3C working changes on

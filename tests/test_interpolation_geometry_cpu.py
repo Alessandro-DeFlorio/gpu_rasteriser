@@ -494,6 +494,22 @@ def test_native_finite_differences(dim: int, cost_type: Callable[[ref.Real], Fie
     loss, grad = cost.value_and_grad(field, mask)
     assert grad is not None
     dv, df = native_backward(mesh, setup, ids, bary, grad)
+    check_continuous(mesh, ids, cost, mask, loss, dv, df)
+
+    def raster_loss(positions: ref.Real) -> float:
+        trial = tetvox.setup_simplices(positions, mesh.simplices)
+        owners, weights = tetvox.rasterize(trial, shape)
+        np.testing.assert_array_equal(owners, ids)
+        field = tetvox.interpolate(owners, weights, mesh.simplices, mesh.values)
+        return cost.value_and_grad(field, mask)[0]
+
+    check_lattice(mesh, dv, raster_loss)
+
+
+def check_continuous(
+    mesh: Mesh, ids: Indices, cost: FieldCost, mask: Array, loss: float, dv: ref.Real, df: ref.Real
+) -> None:
+    """Solve continuously at snapped positions, independent of the native inverse."""
     h = 2.0**-tetvox.DEFAULT_SNAP_BITS
     snapped = np.rint(mesh.positions / h) * h
     vertices = mesh.simplices[ids[mask]]
@@ -505,7 +521,7 @@ def test_native_finite_differences(dim: int, cost_type: Callable[[ref.Real], Fie
         edges = (v[:, 1:] - v[:, :1]).swapaxes(1, 2)
         weights = np.linalg.solve(edges, (x - v[:, 0])[..., None])[..., 0]
         assert np.all(weights > 0) and np.all(weights.sum(axis=1) < 1)
-        trial = np.zeros_like(field)
+        trial = np.zeros((*mask.shape, mesh.values.shape[1]))
         trial[mask] = np.einsum("vj,vjc->vc", ref.full_bary(weights), values[vertices])
         return cost.value_and_grad(trial, mask)[0]
 
@@ -515,13 +531,11 @@ def test_native_finite_differences(dim: int, cost_type: Callable[[ref.Real], Fie
     np.testing.assert_allclose(dv, expected_v, rtol=0, atol=FD_ATOL)
     np.testing.assert_allclose(df, expected_f, rtol=0, atol=FD_ATOL)
 
-    def raster_loss(positions: ref.Real) -> float:
-        trial = tetvox.setup_simplices(positions, mesh.simplices)
-        owners, weights = tetvox.rasterize(trial, shape)
-        np.testing.assert_array_equal(owners, ids)
-        field = tetvox.interpolate(owners, weights, mesh.simplices, mesh.values)
-        return cost.value_and_grad(field, mask)[0]
 
+def check_lattice(mesh: Mesh, dv: ref.Real, raster_loss: Callable[[ref.Real], float]) -> None:
+    """Take a one-unit step on the actual raster, with fixed ownership."""
+    h = 2.0**-tetvox.DEFAULT_SNAP_BITS
+    snapped = np.rint(mesh.positions / h) * h
     index = np.unravel_index(np.argmax(np.abs(dv)), dv.shape)
     delta = np.zeros_like(snapped)
     delta[index] = h

@@ -353,12 +353,31 @@ void run(cudaStream_t stream) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc > 2 || (argc == 2 && std::string(argv[1]) != "--retain-pool")) {
+      throw std::invalid_argument("usage: interpolation [--retain-pool]");
+    }
+    // Benchmark process only. Keep the same event synchronizations in both runs.
+    int device;
+    bench::check(cudaGetDevice(&device));
+    cudaMemPool_t pool;
+    bench::check(cudaDeviceGetDefaultMemPool(&pool, device));
+    uint64_t threshold = UINT64_MAX;
+    if (argc == 2) {
+      bench::check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+    }
+    bench::check(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+    std::printf("pool release threshold: %llu bytes\n", static_cast<unsigned long long>(threshold));
     cudaStream_t stream;
     bench::check(cudaStreamCreate(&stream));
     run(stream);
     bench::check(cudaStreamDestroy(stream));
+    uint64_t peak, reserved;
+    bench::check(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemHigh, &peak));
+    bench::check(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved));
+    std::printf("pool peak used: %llu bytes, retained: %llu bytes\n",
+                static_cast<unsigned long long>(peak), static_cast<unsigned long long>(reserved));
   } catch (const std::exception& error) {
     std::fprintf(stderr, "interpolation: %s\n", error.what());
     return 1;

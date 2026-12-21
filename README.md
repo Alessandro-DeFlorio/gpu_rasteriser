@@ -10,9 +10,11 @@ Native CPU and CUDA operations cover rasterisation, forward interpolation and it
 for vertex values, stored weights and vertex positions in 1D, 2D and 3D. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses
 the native CPU operations in float64 to interpolate one field and compute position and value
-gradients for both SAMSEG and half-squared error. See the
-[derivation](docs/knowledge/samseg-math.md#differentiable-interpolation)
-and [roadmap](docs/ROADMAP.md).
+gradients for both SAMSEG and half-squared error. The [CUDA pilot](benchmarks/interpolation_steps.py)
+uses detached Torch tensors and explicit gradients. Run
+`python benchmarks/interpolation_steps.py disk` from the checkout with CUDA Torch.
+See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation),
+[measurements](docs/knowledge/cuda-interpolation-integration.md) and [roadmap](docs/ROADMAP.md).
 
 ## Install
 

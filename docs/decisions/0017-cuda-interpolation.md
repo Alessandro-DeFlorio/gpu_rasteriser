@@ -1,7 +1,8 @@
 # 0017 — CUDA differentiable interpolation contract (Phase 3)
 
-Status: accepted (2026-12-17). CUDA ops 7–11 implemented through Phase 3C
-(2026-12-21). Ops 10–11 passed [independent review](../knowledge/build.md#phase-3c-review).
+Status: accepted (2026-12-17). CUDA ops 7–11 implemented through Phase 3C and
+[integrated in Phase 3D](../knowledge/cuda-interpolation-integration.md) (2026-12-21).
+Ops 10–11 passed [independent review](../knowledge/build.md#phase-3c-review).
 
 Records owner decisions on
 [R6 D1–D5](../research/R6-external-differentiable-mesh-libs.md#decision-list) before
@@ -180,6 +181,16 @@ D1–D4 are unchanged.
   and propagation), and avoid asserting CPU/CUDA parity in the near-`DBL_MAX`
   overflow-cancellation regime.
 
+## Phase 3D decisions (2026-12-21)
+
+The owner approved additional **per-launch float64 relative L2 regression checks**
+after reviewing the [three-GPU measurements](../knowledge/cuda-interpolation-integration.md#float64-regression-limits).
+On the 3D 44-channel grid and sampled adult atlas, use 1e−15 for ops 8, 10 and 11,
+except for 1e−17 on atlas op 10. Use 1e−13 for op 11 on the shared vertex with
+8,192 incident segments. Apply these limits only to these fixtures. Keep every
+elementwise interval, 20-launch spread check and derived aggregate guard. Near-total
+cancellation without enough signal for a relative check keeps the absolute interval.
+
 ## Deferred tuning (Phase 3D / Phase 5)
 - R6 decisions **D6–D8** (small-`M`/large-`C` warp-cooperative Op 9, thresholded warp
   coalescing in Op 10, `ChannelLayout::first` tiling in Op 8, and `SubWarpCoop16`
@@ -191,3 +202,6 @@ D1–D4 are unchanged.
   Phase 3D, with no change to this contract. See the
   [kernel tuning](../knowledge/rasteriser-cuda.md#kernel-tuning-of-ops-79). Op 8 now
   runs sample-major in both layouts. D7 and the small-`M` part of D6 remain.
+- **Status 2026-12-21.** Phase 3D [measured the remaining controls](../knowledge/cuda-interpolation-integration.md#r6-candidate-comparisons).
+  They remain benchmark variants. No change to dispatch, accumulation order, pool policy
+  or public API.

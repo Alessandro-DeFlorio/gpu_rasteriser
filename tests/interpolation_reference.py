@@ -55,7 +55,11 @@ def interpolate(
 
 
 def interpolate_vjp_values(
-    simplex_id: Indices, bary: Real, simplices: Indices, grad_field: Real, num_vertices: int
+    simplex_id: Indices,
+    bary: npt.NDArray[B],
+    simplices: Indices,
+    grad_field: Real,
+    num_vertices: int,
 ) -> Real:
     """Apply W.T to grad_field (*grid, C), including zero rows for unused vertices in (N, C)."""
     owned = simplex_id >= 0
@@ -80,7 +84,7 @@ def interpolate_vjp_bary(
 
 
 def simplex_moments(
-    setup: tetvox.SimplexSetup[np.float64], simplex_id: Indices, bary: Real, grad_bary: Real
+    setup: tetvox.SimplexSetup[B], simplex_id: Indices, bary: npt.NDArray[B], grad_bary: Real
 ) -> Real:
     """Sum pi_i * grad_bary over each simplex's samples into moments (T, D + 1, D)."""
     owned = simplex_id >= 0
@@ -91,7 +95,7 @@ def simplex_moments(
 
 
 def vertex_grad(
-    setup: tetvox.SimplexSetup[np.float64], simplices: Indices, moments: Real, num_vertices: int
+    setup: tetvox.SimplexSetup[B], simplices: Indices, moments: Real, num_vertices: int
 ) -> Real:
     """Apply -A^(-T) per simplex, then sum incident contributions at each vertex (N, D)."""
     # Skipped records have unspecified normals and scale. Never read them.

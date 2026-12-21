@@ -26,6 +26,7 @@ from test_interpolation_geometry_cpu import (
 )
 from test_interpolation_vjp_cpu import Case, reduction_interval
 from test_interpolation_vjp_cuda import (
+    GRID_ATLAS_L2,
     Guards,
     aggregate_guards,
     check_asynchronous_stream,
@@ -43,6 +44,11 @@ pytestmark = pytest.mark.skipif(
     not (tetvox.cuda_enabled and torch.cuda.is_available()),
     reason="needs a CUDA build of tetvox and a CUDA device",
 )
+
+# Phase 3D maxima across Blackwell, V100 and A100 were 5.76e-19 (atlas
+# moments) and 5.78e-15 (position gradients with 8192 incident segments).
+ATLAS_MOMENTS_L2 = 1e-17
+FAN_IN_POSITIONS_L2 = 1e-13
 
 
 class Measured(NamedTuple):
@@ -64,6 +70,7 @@ def check_scatter(
     oracle: Reduction,
     *,
     signal: bool,
+    float64_limit: float | None,
 ) -> Measured:
     """Check each launch against the CPU interval, including the final cast (ADR 0017 D5)."""
     expected, scale, terms = oracle
@@ -107,6 +114,8 @@ def check_scatter(
             guards = aggregate_guards(
                 *(a.reshape(-1, dim) for a in (actual, expected, lower, upper))
             )
+            if dtype == np.float64 and float64_limit is not None:
+                assert guards.rel_l2 <= float64_limit
     assert low is not None and high is not None
     spread = high.astype(np.float64) - low
     assert (spread <= upper.astype(np.float64) - lower).all()
@@ -115,7 +124,13 @@ def check_scatter(
 
 
 def check_moments(
-    setup: Setup, ids: Indices, bary: Array, grad: Array, *, signal: bool = True
+    setup: Setup,
+    ids: Indices,
+    bary: Array,
+    grad: Array,
+    *,
+    signal: bool = True,
+    float64_limit: float | None = None,
 ) -> Measured:
     return check_scatter(
         tetvox.simplex_moments,
@@ -123,11 +138,18 @@ def check_moments(
         [ids, bary, grad],
         moments_oracle(setup, ids, bary, grad),
         signal=signal,
+        float64_limit=float64_limit,
     )
 
 
 def check_positions(
-    setup: Setup, simplices: Indices, moments: Array, n: int, *, signal: bool = True
+    setup: Setup,
+    simplices: Indices,
+    moments: Array,
+    n: int,
+    *,
+    signal: bool = True,
+    float64_limit: float | None = None,
 ) -> Measured:
     return check_scatter(
         partial(tetvox.vertex_grad, num_vertices=n),
@@ -135,6 +157,7 @@ def check_positions(
         [simplices, moments],
         positions_oracle(setup, simplices, moments, n),
         signal=signal,
+        float64_limit=float64_limit,
     )
 
 
@@ -147,11 +170,13 @@ def check_geometry(
     n: int,
     *,
     signal: bool = True,
+    moments_limit: float | None = None,
+    positions_limit: float | None = None,
 ) -> None:
-    check_moments(setup, ids, bary, grad, signal=signal)
+    check_moments(setup, ids, bary, grad, signal=signal, float64_limit=moments_limit)
     # A fixed, public-dtype input isolates the error and spread of op 11 from op 10.
     moments = tetvox.simplex_moments(setup, ids, bary, grad)
-    check_positions(setup, simplices, moments, n, signal=signal)
+    check_positions(setup, simplices, moments, n, signal=signal, float64_limit=positions_limit)
 
 
 @pytest.mark.parametrize("dim", DIMS)
@@ -167,7 +192,18 @@ def test_grid(dim: int, dtype: type[np.floating], channels: int) -> None:
     upstream = rng.normal(size=(*ids.shape, channels)).astype(dtype)
     upstream[::2] = 0
     grad = tetvox.interpolate_vjp_bary(ids, simplices, values, upstream)
-    check_geometry(setup, ids, bary, grad, simplices, n, signal=channels > 0)
+    limit = GRID_ATLAS_L2 if dim == 3 and channels == 44 else None
+    check_geometry(
+        setup,
+        ids,
+        bary,
+        grad,
+        simplices,
+        n,
+        signal=channels > 0,
+        moments_limit=limit,
+        positions_limit=limit,
+    )
 
 
 @pytest.mark.parametrize("dim", DIMS)
@@ -213,7 +249,16 @@ def test_adult_atlas(adult_atlas: Path, dtype: type[np.floating]) -> None:
     ids, bary = ids.ravel()[take], bary.reshape(-1, 3)[take]
     upstream = rng.uniform(-1, 1, (ATLAS_SAMPLES, mesh.values.shape[1])).astype(dtype)
     grad = tetvox.interpolate_vjp_bary(ids, mesh.simplices, mesh.values, upstream)
-    check_geometry(setup, ids, bary, grad, mesh.simplices, len(mesh.positions))
+    check_geometry(
+        setup,
+        ids,
+        bary,
+        grad,
+        mesh.simplices,
+        len(mesh.positions),
+        moments_limit=ATLAS_MOMENTS_L2,
+        positions_limit=GRID_ATLAS_L2,
+    )
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -222,7 +267,16 @@ def test_cancellation_and_high_fan_in(dtype: type[np.floating], shared_vertex: b
     setup, ids, bary, simplices, values, grad = cancellation_inputs(dtype, shared_vertex)
     gb = tetvox.interpolate_vjp_bary(ids, simplices, values, grad)
     # Cancellation within one segment leaves no signal for relative guards.
-    check_geometry(setup, ids, bary, gb, simplices, len(values), signal=shared_vertex)
+    check_geometry(
+        setup,
+        ids,
+        bary,
+        gb,
+        simplices,
+        len(values),
+        signal=shared_vertex,
+        positions_limit=FAN_IN_POSITIONS_L2 if shared_vertex else None,
+    )
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -412,17 +466,19 @@ def test_overlapping_and_adjacent_storage(case: GeometryCase) -> None:
     op, setup, args, expected = case
     grad = torch.as_tensor(args[-1])
     for i, tensor in enumerate(map(torch.as_tensor, operands(setup, args))):
-        # Overlap the last bytes of each input in turn, including the one-byte status entries.
+        # Test both orders, including the one-byte status entries. Keep both views aligned.
         size = tensor.numel() * tensor.element_size()
         start = (size - 1) // expected.itemsize * expected.itemsize
-        buffer = torch.zeros(max(size, start + expected.nbytes), dtype=torch.uint8, device="cuda")
-        source = buffer[:size].view(tensor.dtype).reshape(tensor.shape).copy_(tensor)
-        alias = buffer[start : start + expected.nbytes].view(grad.dtype).reshape(expected.shape)
-        original = to_host(buffer).tobytes()
-        record, inputs = substitute(setup, args, i, source)
-        with pytest.raises(ValueError, match="overlap"):
-            op(record, *inputs, out=alias)
-        assert to_host(buffer).tobytes() == original
+        reverse = (expected.nbytes - 1) // tensor.element_size() * tensor.element_size()
+        for src, dst in ((0, start), (reverse, 0)):
+            buffer = torch.zeros(size + expected.nbytes, dtype=torch.uint8, device="cuda")
+            source = buffer[src : src + size].view(tensor.dtype).reshape(tensor.shape).copy_(tensor)
+            alias = buffer[dst : dst + expected.nbytes].view(grad.dtype).reshape(expected.shape)
+            original = to_host(buffer).tobytes()
+            record, inputs = substitute(setup, args, i, source)
+            with pytest.raises(ValueError, match="overlap"):
+                op(record, *inputs, out=alias)
+            assert to_host(buffer).tobytes() == original
     storage = torch.empty(grad.numel() + expected.size, dtype=grad.dtype, device="cuda")
     neighbour = storage[: grad.numel()].reshape(grad.shape).copy_(grad)
     out = storage[grad.numel() :].reshape(expected.shape)
