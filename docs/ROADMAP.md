@@ -5,8 +5,9 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 
 ## Resume here (2026-12-21)
 
-Branch `differentiable-interpolation`. The current priority is **speed for a complete
-cost and position gradient**, while keeping a general route for other objectives.
+Phases 2 and 3 (`differentiable-interpolation`) are merged into `main`. Phase 5/6 continues
+on `cuda-samseg-cost`. The current priority is **speed for a complete cost and position
+gradient**, while keeping a general route for other objectives.
 Measure from updated positions to the final gradient, including validation and setup.
 
 - **Available now.** CPU op 12 landed in `86b7ef5`. For fixed alphas and a moving
@@ -359,6 +360,10 @@ Measure from updated positions to the final gradient, including validation and s
     benchmark comparisons. Compiled interpolation instructions were unchanged.
   - [Checks](knowledge/build.md#phase-3d-checks) passed 937 tests locally and
     the ten two-GPU cases on Triton. All sanitizer runs were clean.
+
+- 2026-12-21 `differentiable-interpolation` (native ops 7–11 on CPU and CUDA, fused CPU
+  SAMSEG cost, ADRs 0015–0017) merged into `main` (fast-forward) and pushed.
+  `scripts/check.sh` passed 937 tests with ten two-GPU skips before the merge.
 
 ## In progress
 
