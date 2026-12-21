@@ -64,8 +64,10 @@ remains in Phase 4.
   the shipped mapping on the same inputs. Keep the accepted op 9 reduction and
   sample-count rules unless the owner approves a change.
 - Repeat the project gates and relevant sanitizer checks, report hardware skips
-  and update the knowledge files, architecture and roadmap. Hand off the CUDA
-  SAMSEG evaluation to Phases 5/6.
+  and update the knowledge files, architecture and roadmap. For cross-architecture
+  or multi-GPU checks beyond the local laptop GPU, see the
+  [Triton cluster notes](../knowledge/build.md#cluster-checks-triton) (A100 and below
+  only; short surgical runs). Hand off the CUDA SAMSEG evaluation to Phases 5/6.
 
 ## Follow-ups from the review
 

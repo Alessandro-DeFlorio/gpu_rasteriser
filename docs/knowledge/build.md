@@ -850,3 +850,25 @@ PY
 - (Verified 2026-12-12.) mypy resolves `import _common` in `examples/python/` (no `__init__.py`)
   the same way it resolves `from conftest import ...` in `tests/`: the folder of each checked file
   is on its search path.
+
+## Cluster checks (Triton)
+
+Verified 2026-12-21. Secondary multi-GPU and cross-architecture checks can run on
+Aalto's Triton cluster via `ssh triton`. The home filesystem is **not** shared with
+the workstation; sync only the needed source tree and `atlases/adult_template/atlas_adult.npz`
+into a temporary directory under `$WRKDIR` (e.g. `$WRKDIR/tetvox_check`) and delete it
+when done.
+
+- **Resource policy (owner rule).** Use **A100 and below only** (V100 `sm_70`, A100
+  `sm_80`) — do **not** request H100/H200 GPUs. Keep jobs small, short and surgical
+  (a few minutes, 1–2 GPUs, 4 CPUs, 16 GB RAM) so the cluster is not stressed.
+- **Partitions.** `gpu-interactive` (`--gres=gpu:v100:2` for two-GPU tests, up to 4 h)
+  and `gpu-debug` (`--gres=gpu:a100:1`, up to 30 min) start quickly for short checks.
+- **Toolchain.** `module load scicomp-python-env/2025.2` provides CUDA 12.8 (`nvcc`),
+  GCC 14.3, CMake 4.1, Ninja, Python 3.12, NumPy, PyTorch (`+cu128`) and pytest in one
+  module. `nanobind` is not preinstalled; `pip install --target <tmp>/_pydeps nanobind`
+  on the login node and `PYTHONPATH=<tmp>/_pydeps` lets CMake configure
+  `-DTETVOX_BUILD_PYTHON=ON -DTETVOX_BUILD_BENCHMARKS=ON` natively on the compute node.
+- Re-run `cmake -S . -B <build>` after syncing a changed list of targets. On
+  2026-12-21 the workstation's preserved mtime on `benchmarks/CMakeLists.txt` was
+  older than the existing A100 `build.ninja`. Ninja alone missed the new target.
