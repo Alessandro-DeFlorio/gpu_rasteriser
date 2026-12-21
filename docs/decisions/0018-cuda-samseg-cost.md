@@ -1,7 +1,7 @@
 # 0018 — CUDA SAMSEG cost contract (Phase 5)
 
-Status: accepted (2026-12-21), with decisions 7–12 added at the Phase 5A gate the same day. The
-execution strategy stays open [until the Phase 5A.1 gate](#open-until-the-phase-5a1-gate).
+Status: accepted (2026-12-21). Decisions 7–12 were added at the Phase 5A gate and 13–17 at the
+Phase 5A.1 gate, both the same day. Nothing is open for Phase 5B.
 
 Extends the fused CPU operation of [ADR 0016](0016-cpu-accumulation.md) (accepted the same
 day) to CUDA. The owner's bar is that one evaluation of the SAMSEG data term, cost and
@@ -64,20 +64,25 @@ The owner accepted these from the
     float32), because lanes add their sums in varying order. Moments are atomic sums and follow
     ADR 0017: do not promise that they repeat bit for bit.
 
-## Open until the Phase 5A.1 gate
+## Decided at the Phase 5A.1 gate (2026-12-21)
 
-An external review of 5A found that the fused traversal F3 falls behind the raster route from
-nine classes on the laptop, not only at 44, and that channels first was never timed.
-[Phase 5A.1](../briefs/I5-cuda-samseg-cost.md#phase-5a1--follow-up-before-the-strategy-decision)
-measures both. Both local shared-GMM files merge to eight classes.
+An external review of 5A found that its fused traversal fell behind the raster route from nine
+classes on the laptop, and that channels first had never been timed.
+[Phase 5A.1](../knowledge/samseg-data-term-benchmark.md#layouts-class-counts-and-float64-phase-5a1-measured-2026-12-21)
+measured both. The owner accepted its
+[recommendations](../knowledge/samseg-data-term-benchmark.md#recommendations-for-adr-0018).
 
-| Question | Current recommendation |
-|---|---|
-| Strategy | F3 alone, unless it loses clearly with channels first at seven or eight classes |
-| Handling of more than eight classes | A kernel compiled without the alpha cache |
-| Alphas held in registers in float64 | Fewer than eight classes if that frees registers without losing time |
-| A finite floor that overflows `T` (1e39 with float32) becomes infinite and rejects every trial, where the CPU returns a finite cost | The same error as decision 10 |
-
-Phase 5A.1 has measured them. Its
-[results and recommendations](../knowledge/samseg-data-term-benchmark.md#recommendations-for-adr-0018)
-wait for the owner. They add one question: channels first with many classes.
+13. **Strategy.** One fused traversal in both layouts, with the row spans in 16 bits (F3s in the
+    notes). It stores no raster. 128 threads per block, 64 simplices per batch and 16 rows per lane
+    and round are internal compile-time constants. On the real snapshot a complete evaluation takes
+    7.4 ms against 13.5 for the prototype.
+14. **Classes in float32.** A lane holds the alphas of the first eight classes in registers and
+    reads the others from memory. One kernel for every class count. Both local shared-GMM files
+    merge to eight classes.
+15. **Classes in float64.** A lane holds no alphas. On the snapshot 11.4 ms against 13.3 with
+    eight. With channels first on the V100 this is 12 % slower than holding eight.
+16. **A finite floor that overflows `T`** (1e39 with float32) raises `std::invalid_argument` in the
+    CUDA operation, like the floor of decision 10. The CPU operation keeps accepting it.
+17. **Channels first with many classes is slow, and documented.** At 44 classes it takes 1.5 to 4.7
+    times as long as the raster route. A raster route for that case can be added later without a
+    change of the interface.

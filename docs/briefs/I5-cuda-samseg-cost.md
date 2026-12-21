@@ -6,8 +6,9 @@ Prepared 2026-12-21 for the `implementer` agent. Branch **`cuda-samseg-cost`**, 
 - **5A** builds the candidate kernels side by side in the benchmark, profiles them and
   recommends one. No library code changes. Done in `57af7c7`.
 - **5A.1** settles what the review of 5A left open about the strategy. No library code changes.
-- **5B** ships the chosen one as CUDA `accumulate_samseg`. Start it only when the owner has
-  settled the [open questions of ADR 0018](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate).
+  Done in `49424b8`.
+- **5B** ships the chosen one as CUDA `accumulate_samseg`. **Ready to start:** its section below is
+  a complete handoff.
 
 ## Goal
 
@@ -28,7 +29,7 @@ on the development laptop. The reduced kernel is experiment code without validat
 
 ## Read first
 
-- [ADR 0018](../decisions/0018-cuda-samseg-cost.md), the contract. Its six decisions are settled.
+- [ADR 0018](../decisions/0018-cuda-samseg-cost.md), the contract. All 17 decisions are settled.
 - [ADR 0016](../decisions/0016-cpu-accumulation.md) and
   [accumulate_cpu.cpp](../../csrc/src/accumulate_cpu.cpp), the CPU operation to match.
 - [The data term benchmark](../knowledge/samseg-data-term-benchmark.md), all of it: inputs,
@@ -208,7 +209,7 @@ timing.
 - Corrected notes: the 167 and 254 registers, the crossover at nine classes, repeatability per
   dtype, the review's extra checks, and a section with the new tables, including what lost.
 - A recommendation for each question in the
-  [open table of ADR 0018](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate), with
+  open table of [ADR 0018](../decisions/0018-cuda-samseg-cost.md) (now decisions 13–17), with
   numbers. Do not edit its decisions.
 - The updated ROADMAP status and open question. `scripts/check.sh` passes.
 
@@ -216,31 +217,137 @@ Then stop. The launching session reviews, reports to the owner and commits.
 
 ## Phase 5B — ship the chosen kernel
 
-Findings of the 5A review to carry over, besides ADR 0018 decisions 7–12:
+### State at handoff (2026-12-21)
 
-- An empty grid still returns `+inf` when a simplex is skipped. Test it.
-- 5A and 5A.1 cover 3D only. In 1D each segment has one box row, and pass 2 of F3 walks from the
-  start of a row to each lane's share. Without a mask that offset can be added directly.
-- The float64 kernel has almost no free registers. Check the compiler report for spills in every
-  instantiation.
+- Branch `cuda-samseg-cost`, pushed. Everything measured so far is benchmark code. `csrc/`, `src/`,
+  `tests/` and `examples/` are unchanged since `main` (`e5bb1fb`).
+- `scripts/check.sh` passed on the code of `49424b8`: 937 tests, ten skipped for want of a second
+  GPU.
+- The kernel to ship is `F3s_p8` in float32 and `F3s_h0` in float64, both in
+  [`fused.cuh`](../../benchmarks/samseg_data_term/fused.cuh) (`queued_kernel`) and launched from
+  [`candidates.cu`](../../benchmarks/samseg_data_term/candidates.cu) (`accumulate_fused`,
+  `launch_batches`, `ShortSpans`). It exists for 3D only.
+- All decisions are in [ADR 0018](../decisions/0018-cuda-samseg-cost.md). Read also
+  [What limited F3](../knowledge/samseg-data-term-benchmark.md#what-limited-f3) and
+  [For Phase 5B](../knowledge/samseg-data-term-benchmark.md#for-phase-5b).
 
-1. Declare `cuda::accumulate_samseg` in [cuda.hpp](../../csrc/include/tetvox/cuda.hpp) with its preconditions
-   and implement it for float and double, D = 1–3 and both channel layouts, with an optional
-   mask. Share the host checks and the per-voxel formula with the CPU where the CPU output
-   bytes stay the same.
-2. Bind it per backend in [module.cpp](../../csrc/bindings/module.cpp) with shape checks before the device
-   scope, regenerate the stub, and let [interpolation.py](../../src/tetvox/interpolation.py) accept
-   CUDA tensors like ops 7–11.
-3. Tests on the pattern of [the CPU tests](../../tests/test_accumulate_cpu.py) and the CUDA
-   geometry tests: parity with the CPU over dtypes, dimensions, layouts and masks,
-   20 launches, zero floor, each rejection reason with poisoned outputs, empty meshes and
-   grids, overlap with every input, streams, mixed devices, detached tensors, coarse meshes
-   with high fan-in, and the adult atlas when present.
-4. Extend the installed [C++ example](../../examples/cpp/main.cpp) and the README's fused section.
-5. Run the [Phase 3D checks](../knowledge/build.md#phase-3d-checks) adapted to the new op, including the
-   sanitizers and the CPU-only build.
-6. Repeat the complete benchmark through the public Python API. **Accept only if** the
-   7-class median beats the prototype in the same session and does not regress from the
-   5A candidate beyond the measured spread.
-7. Remove the losing candidates, naming the commit that preserves them, and update the
-   knowledge files, architecture, roadmap and ADR 0018.
+### Build
+
+1. **C++ operation.** `cuda::accumulate_samseg` in [`cuda.hpp`](../../csrc/include/tetvox/cuda.hpp) with
+   the arguments of `cpu::accumulate_samseg` plus the trailing stream, for float and double, D = 1–3,
+   both layouts and an optional mask. Document next to it: the ownership precondition and that
+   `count_claims` checks it (decision 5), the unchecked connectivity indices (8), the two rejected
+   floors (10 and 16), that it waits for the stream and cannot be captured in a graph (4), that the
+   cost can vary in its last digits (12), and that channels last is faster with many classes (17).
+   The notes at the top of that header list which operations wait. Add this one.
+2. **Kernel.** Generalise it to D dimensions in a private header under `csrc/src/`, with the entry
+   point in its own `.cu` file. Move `fast_row_span.hpp` there as well. Leave out the ablations, the
+   counters, the padding and the `branch` variant. Take the mixture formula from one
+   `__host__ __device__` function shared with the CPU, provided that the CPU output bytes stay the
+   same.
+3. **Block memory.** Put the block's shared arrays in one struct. Assert at compile time that the
+   16-bit version stays within 9,752 bytes, a named constant whose comment gives the measurement.
+4. **Long rows.** When the last grid axis has more than 65,535 voxels, launch the same kernel with
+   `int64_t` spans. This replaces the 32-bit fallback of the candidates, which limited a row to
+   2³¹ − 1 voxels. It was 12 % slower than 32 bits on the long grid, still 2.2 times as fast as the
+   raster route, and leaves no limit to check or document.
+5. **Skipping within a row.** Pass 2 walks from the first selected voxel of a row to the start of
+   the lane's share. Without a mask, advance the voxel index and the plane values by the whole
+   offset at once. The plane values are exact integers, so the result does not change. This matters
+   in 1D, where a segment is one long row. With a mask the walk stays.
+6. **Host checks**, all before any write: those of the CPU operation except the vertex indices, the
+   sizes of the double sums, the launch size, the overlap of `moments` with every input including
+   the mask and the setup arrays, and the floor. A floor is rejected when its value in `T` is
+   infinite, or is zero although the floor is not. The CPU operation keeps its behaviour, including
+   for floors and overlap.
+7. **Bindings and Python.** Bind it per backend in [`module.cpp`](../../csrc/bindings/module.cpp), with
+   the shape checks before the device scope, and regenerate the stub.
+   [`accumulate_samseg`](../../src/tetvox/interpolation.py) accepts CUDA arrays like ops 7–11. Update
+   its docstring and the module docstring, which say CPU only.
+
+### Watch the resource limits
+
+On the laptop three blocks per multiprocessor fit up to exactly **168 registers** (65,536 registers,
+128 threads per block, allocated in steps of eight). Shared memory beyond **9,752 bytes** per block
+displaces the L1 cache. Neither shows up in a test, and both are easy to lose while generalising.
+
+| 800 more bytes of shared memory, laptop, float32 | Change |
+|---|---:|
+| 44 classes, channels last | +70 % |
+| 8 classes on the adult template, channels first | +30 % |
+| Real snapshot, 7 classes, channels first | +18 % |
+| Real snapshot, 7 classes, channels last | +2 % |
+
+- Print registers, spills, shared bytes and resident blocks of **every** instantiation from a
+  benchmark, with `cudaFuncGetAttributes` as `resources` in the present driver does.
+  `scripts/kernel_stats.py` reports registers and spills but not shared memory, and the section size
+  in the object file is 1 KiB larger than what the kernel declares.
+- The limits belong to this GPU and compiler. Record the table in the notes, but do not make the
+  gate fail on registers. If a 3D float32 kernel needs more than 168, fix it or report it.
+- The timing comparison under [Accept only if](#accept-only-if) is what decides.
+
+### Tests
+
+On the pattern of [`test_accumulate_cpu.py`](../../tests/test_accumulate_cpu.py) and
+[`test_interpolation_geometry_cuda.py`](../../tests/test_interpolation_geometry_cuda.py). Compare with the
+CPU operation. The float32 bounds are elementwise intervals derived beforehand (decision 9), covering
+the contraction, weights, mixture, logarithm, division and sums. If a result falls outside, stop and
+report the excess. Do not widen the bound to fit.
+
+- Parity over dtypes, D = 1–3, layouts, with and without a mask, and 1, 7, 8, 9 and 44 classes, so
+  that both sides of the eight held classes are covered.
+- **No classes:** the mixture is the floor alone. The candidates already agree with the CPU here.
+- **Empty inputs:** no simplices, an extent of zero on each axis, and that same empty grid with a
+  skipped simplex, which must return `+inf` and zero moments.
+- **Rejected trials** with poisoned outputs: each skip reason, a zero mixture with floor zero, and
+  nonfinite alphas and likelihoods.
+- **Floors** in float32: 1e−300 and 1e39 raise and leave the output untouched, while the largest
+  float32 value and the smallest subnormal are accepted. In float64 the first two are accepted.
+- **Rows** of 65,535, 65,536 and more voxels, in 1D and 3D.
+- **1D rows shared by many lanes,** with and without a mask, where the offset of item 5 is used.
+- Twenty launches: moments within the bounds, cost within its accepted variation.
+- Overlap with every input, explicit and default streams, mixed devices, two GPUs, tensors that
+  require a gradient, other DLPack frameworks, coarse meshes with many voxels per simplex, and the
+  adult atlas when present.
+- **Row solver.** Turn [`solver_check.hpp`](../../benchmarks/samseg_data_term/solver_check.hpp) into a
+  `check` mode of a CMake benchmark target that `scripts/check.sh` runs, as it does for
+  `k3_launchers`: device and host on the same random rows, few enough to take a few seconds. Run it
+  once with 2²⁶ rows per dimension and the undefined-behaviour sanitizer and record the result.
+
+### Accept only if
+
+1. `scripts/check.sh` passes, and so do the [Phase 3D checks](../knowledge/build.md#phase-3d-checks)
+   adapted to the new operation: memcheck, initcheck and synccheck, one and four OpenMP threads, and
+   the build without CUDA.
+2. Through the public Python API, on the real seven-class snapshot in float32, the complete
+   evaluation is faster than the prototype in the same session.
+3. In that session, for float32 in both layouts at 7, 8 and 44 classes and for float64 at 7, the
+   public operation is within 3 % of its candidate. That is the spread seen between sessions in
+   5A.1. Interleaved, at least 50 rounds, nothing else on the GPU.
+4. CPU results are unchanged, byte for byte.
+
+Also time 1D and 2D against the generic chain and report it. They have no target. Run the public
+operation once on a V100 and an A100 with the adult template, under the
+[Triton rules](../knowledge/build.md#cluster-checks-triton). **The snapshot and anything derived from its
+image stay on this machine.**
+
+### Finish
+
+- Extend the [C++ example](../../examples/cpp/main.cpp), the fused section of the README (its title says
+  CPU) and the benchmark, which now times the public operation against the prototype.
+- After the comparison of item 3, remove the candidates, their ablations and drivers. Name `49424b8`
+  in the notes as the commit that preserves them. Keep the solver check and the prototype
+  comparison.
+- Update the knowledge files, `architecture.md`, the ROADMAP and ADR 0018 (status "implemented").
+- Stop there. The launching session reviews, reports to the owner and commits. The owner approves
+  any merge into `main`.
+
+Not in this phase: a raster route for many classes (17), the fast solver in `rasterize` and `locate`
+(11), a CUDA `accumulate<Cost>`, curvature and Torch autograd.
+
+### Starting this phase
+
+From a new session, launch the `implementer` agent on "Phase 5B of
+`docs/briefs/I5-cuda-samseg-cost.md`" on this branch. The owner chose Opus at xhigh effort for 5A.1.
+Keep the laptop GPU free while it measures. Compile in parallel, but never run anything beside a
+timing.

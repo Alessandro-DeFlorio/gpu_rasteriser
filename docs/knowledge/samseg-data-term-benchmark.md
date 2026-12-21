@@ -1029,8 +1029,8 @@ cases) passed **[M]**. The V100 and A100 numbers and the sanitizer runs were not
 
 ### Recommendations for ADR 0018
 
-For the [open table](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate). The
-owner decides.
+The owner accepted these on 2026-12-21, with option A for the last question
+([decisions 13–17](../decisions/0018-cuda-samseg-cost.md#decided-at-the-phase-5a1-gate-2026-12-21)).
 
 | Question | Recommendation | Why |
 |---|---|---|
@@ -1059,12 +1059,31 @@ takes 14 ms.
 
 ### For Phase 5B
 
-- Keep the shared memory of a block at or below 9,752 bytes with three blocks per multiprocessor.
-  800 more bytes made 44 classes 70 % slower on the laptop. A test cannot see this. Check the shared
-  bytes in the compiler report.
-- The 16-bit spans need a second instantiation, or another storage, for rows longer than 65,535
-  voxels. In 1D such rows are plausible. Test it: without the fallback the long grid gave `+inf`.
-- The four kernels of the recommendation use at most 168 registers. A few more would cost a block.
+- **Shared memory.** Keep a block at or below 9,752 bytes, which is the exact sum of its arrays.
+  800 more bytes cost 70 % at 44 classes with channels last on the laptop, 18 % on the real snapshot
+  with channels first and 2 % there with channels last. On the V100 and the A100 at most 5 %. A test
+  cannot see this.
+- **Registers.** 168 is the last count that leaves three blocks per multiprocessor on the laptop
+  (65,536 registers, 128 threads per block, steps of eight), and the float32 kernels use all of them.
+- **Long rows.** The 16-bit spans need another storage for rows longer than 65,535 voxels. In 1D
+  such rows are plausible. Without a fallback the long grid gave `+inf`. Three storages in one
+  session, complete evaluations in float32, median ms of 50 rounds, laptop, channels last / first
+  **[M]**:
+
+| Spans | Shared bytes, blocks | Long grid (rows of 70,400 voxels) | Real snapshot, 7 |
+|---|---|---|---|
+| 16 bits, 32-bit fallback (F3s_p8) | 9,752, 3 | 1.90 / 2.03 | 6.91 / 7.42 |
+| `uint32_t` | 17,944, 3 | 1.90 / 2.04 | 7.05 / 8.81 |
+| `int64_t` | 34,328, 2 | 2.12 / 2.23 | 8.88 / 10.45 |
+| For comparison: R_fast | | 4.69 / 4.78 | 7.90 / 7.98 |
+
+  A 64-bit fallback costs 10–12 % on the long grid and has no limit on the row length. Unsigned 32
+  bits only move the limit from 2³¹ to 2³² voxels. All of them gave the same gradient error on the
+  long grid (7.5e−8). The two extra storages were built in a throwaway copy.
+- **No classes.** With C = 0 the mixture is the floor alone. R_fast and F3s_p8 agree with the CPU to
+  float32 rounding, and reject the trial for a floor of zero **[M]**.
+- **Floors.** The largest float32 value works as a floor. 3.4028236e38, 1e39 and 1e−300 reject the
+  trial where the CPU returns a finite cost **[M]**. ADR 0018 makes them errors.
 - `verify`, `properties` and `accuracy` contain the cases a test needs.
 
 ### Limits of Phase 5A.1
