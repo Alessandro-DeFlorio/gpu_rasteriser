@@ -54,9 +54,11 @@ Measure from updated positions to the final gradient, including validation and s
   skip and claim validation. The caller's squared error accounted for about 50 ms
   in each. See the [checks](knowledge/build.md#phase-3d-checks) and
   [owner-approved float64 limits](decisions/0017-cuda-interpolation.md#phase-3d-decisions-2026-12-21).
-- **Next step.** Phases 5/6 compare specialised and fused CUDA SAMSEG evaluation.
-  Carry forward the generic baseline, explicit masks, validation and final waits.
-  The generic pilot establishes no CUDA evidence floor or new dispatch rule.
+- **Next step.** Phase 5A of the [CUDA SAMSEG brief](briefs/I5-cuda-samseg-cost.md)
+  compares a reduced kernel on the full raster, a mask-aware raster and full fusion under
+  one complete protocol, and recommends one. Phase 5B ships it as CUDA `accumulate_samseg`.
+  The owner settled the interface, precision, floor, rejection, overlap and scope in
+  [ADR 0018](decisions/0018-cuda-samseg-cost.md), which also lists what waits for the 5A gate.
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -367,8 +369,8 @@ Measure from updated positions to the final gradient, including validation and s
 
 ## In progress
 
-Phase 3 is complete. The owner set the order to **Phase 5/6 (CUDA SAMSEG and R5
-profiling) → Phase 4 (PyTorch autograd)**. CPU op 12 is available in `86b7ef5`.
+Phase 5A on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)). Phase 4 (PyTorch
+autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
 
 ## Next
 - todo — Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
@@ -440,18 +442,17 @@ profiling) → Phase 4 (PyTorch autograd)**. CPU op 12 is available in `86b7ef5`
   owner (for Phase 5/6):
   1. Settled 2026-12-17: run Phase 3 (generic CUDA ops 7–11) first, then Phase 5/6
      (CUDA SAMSEG cost + R5 profiling) ahead of Phase 4 (PyTorch autograd).
-  2. Precision of a reduced cost kernel: all-double vs float32 per-voxel arithmetic with
-     double atomics (consistent with [ADR 0017](decisions/0017-cuda-interpolation.md) D1,
-     measured as accurate here and 28 % faster).
+  2. Settled 2026-12-21 in [ADR 0018](decisions/0018-cuda-samseg-cost.md): per-voxel
+     arithmetic in the input dtype with double reductions.
   3. Evidence floor: the CUDA prototype adds `FLT_EPSILON` to the mixture, the CPU prototype
      `DBL_EPSILON`, the tetvox NumPy cost nothing. The cost moves by 3.4 % between the extremes
      on the real snapshot, and the floor caps the gradient where the mixture is almost zero.
-     The fused CPU call takes an explicit additive floor, including zero. The choice of
-     default policy for other routes remains open.
-  4. Review the [fused CPU contract](decisions/0016-cpu-accumulation.md), including the
-     explicit evidence floor and clearing moments on rejection, before extending it to CUDA.
+     Settled 2026-12-21 for the fused call on both backends: a required argument, zero
+     allowed (ADR 0018). The choice of default policy for other routes remains open.
+  4. Settled 2026-12-21: the [fused CPU contract](decisions/0016-cpu-accumulation.md) is
+     accepted.
   5. Mask-aware rasterisation (R5 §A): half the image is masked out and rasterising is half of
-     the reduced evaluation.
+     the reduced evaluation. A candidate in Phase 5A.
 - Settled 2026-12-21 in
   [ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21):
   the three ops 7–9 kernel-tuning choices (op 9 float32 channels-last 4-lane reduction,

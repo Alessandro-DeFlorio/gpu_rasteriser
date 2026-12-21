@@ -11,7 +11,8 @@ exercise both branches on detached tensors with explicit gradients.
 Phase 4 will add optional Torch autograd
 after CUDA cost and performance work in Phases 5/6.
 The [fused CPU operation](decisions/0016-cpu-accumulation.md) supports position
-gradients. Its CUDA counterpart and the deformation prior remain separate work.
+gradients. Its CUDA counterpart ([ADR 0018](decisions/0018-cuda-samseg-cost.md)) is in
+progress and the deformation prior remains separate work.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the

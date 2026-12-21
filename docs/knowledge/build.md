@@ -850,6 +850,10 @@ PY
 - (Verified 2026-12-12.) mypy resolves `import _common` in `examples/python/` (no `__init__.py`)
   the same way it resolves `from conftest import ...` in `tests/`: the folder of each checked file
   is on its search path.
+- (Verified 2026-12-21.) `ncu` cannot read hardware counters on the development laptop. It
+  stops with `ERR_NVGPUCTRPERM`, because the driver restricts them to administrators. The
+  program under test still runs and exits normally, so check the `ncu` output itself.
+  CUDA events, `cuobjdump`, `compute-sanitizer` and `scripts/kernel_stats.py` are unaffected.
 
 ## Cluster checks (Triton)
 

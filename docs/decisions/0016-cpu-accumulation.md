@@ -1,6 +1,7 @@
 # 0016 — Fused CPU costs for position optimisation
 
-Status: implemented on CPU, interface open for review (2026-12-16).
+Status: accepted (2026-12-21), implemented on CPU (2026-12-16). [ADR 0018](0018-cuda-samseg-cost.md)
+extends the interface to CUDA.
 This brings the gradient-only part of [op 12](0009-op-inventory-and-rasterize-api.md)
 forward for SAMSEG. The [measurements](../knowledge/samseg-data-term-benchmark.md#native-cpu-operation)
 cover the complete evaluation including setup, validation and the position gradient.
