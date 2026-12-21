@@ -1,12 +1,15 @@
-"""ctypes bindings of the Phase 5A candidates (candidates.cu) and the benchmark cases.
+"""ctypes bindings of the Phase 5A and 5A.1 candidates (candidates.cu) and the benchmark cases.
 
 Every candidate has the arguments of ADR 0018: a setup, a grid, connectivity, alphas,
 likelihoods, an optional mask, the evidence floor and the moments to write. It returns the
-cost as a host double after waiting for the stream.
+cost as a host double after waiting for the stream. The likelihoods are (X, Y, Z, C), or
+(C, X, Y, Z) for a candidate with `_first` in its name.
 """
 
 import ctypes
+import math
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +22,18 @@ import tetvox
 
 DEVICE = torch.device("cuda:0")
 LIBRARY = inputs.OUT / "libsamseg_candidates.so"
+SOLVER_CHECK_LIBRARIES = {
+    "device": inputs.OUT / "libsamseg_solver_check.so",
+    "host": inputs.OUT / "libsamseg_solver_check_cpu.so",
+}
 ADULT_ATLAS = inputs.REPO / "atlases" / "adult_template" / "atlas_adult.npz"
 # Seed of every synthetic likelihood tensor, as in bench_gpu.py.
 LIKELIHOOD_SEED = 0
 # The coarse cases of the K3 benchmark (benchmarks/k3_launchers.cu): Kuhn cubes covering 256^3.
 COARSE_EXTENT = 256
+# A grid with rows of more than 2^16 - 1 voxels, meshed with cells of LONG_CELL voxels along them.
+LONG_SHAPE = (8, 8, 1100 * 64)
+LONG_CELL = 64
 
 _p = ctypes.c_void_p
 
@@ -163,14 +173,17 @@ def adult_case(channels: int, atlas: Path = ADULT_ATLAS) -> Case:
     )
 
 
-def coarse_case(cells: int, channels: int) -> Case:
-    """`cells`^3 Kuhn cubes (6 tetrahedra each) covering 256^3 voxels, random alphas."""
-    points = cells + 1
-    grid = np.indices((points,) * 3).reshape(3, -1).T
-    positions = np.ascontiguousarray(grid, dtype=np.float32) * (COARSE_EXTENT / cells)
-    index = np.arange(points**3).reshape((points,) * 3)
+def kuhn_case(
+    name: str, cells: tuple[int, int, int], extent: tuple[int, int, int], channels: int
+) -> Case:
+    """Kuhn cubes (6 tetrahedra per cell) covering a grid of `extent` voxels, random alphas."""
+    points = tuple(count + 1 for count in cells)
+    grid = np.indices(points).reshape(3, -1).T
+    spacing = np.array(extent) / np.array(cells)
+    positions = np.ascontiguousarray(grid * spacing, dtype=np.float32)
+    index = np.arange(len(grid)).reshape(points)
     simplices = []
-    for corner in np.indices((cells,) * 3).reshape(3, -1).T:
+    for corner in np.indices(cells).reshape(3, -1).T:
         for order in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
             path = [corner.copy()]
             for axis in order:
@@ -182,34 +195,73 @@ def coarse_case(cells: int, channels: int) -> Case:
                 tet[0], tet[1] = tet[1], tet[0]
             simplices.append(tet)
     rng = np.random.default_rng(LIKELIHOOD_SEED)
-    alphas = rng.random((points**3, channels), dtype=np.float32)
+    alphas = rng.random((len(grid), channels), dtype=np.float32)
     alphas /= alphas.sum(axis=1, keepdims=True)
-    shape = (COARSE_EXTENT,) * 3
     return Case(
-        f"{len(simplices)} tetrahedra on 256^3, {channels} classes (synthetic)",
+        f"{len(simplices)} tetrahedra on {name}, {channels} classes (synthetic)",
         _device(positions, torch.float32),
         torch.tensor(np.array(simplices, dtype=np.int32), device=DEVICE),
         _device(alphas, torch.float32),
-        _device(synthetic_likelihoods(shape, channels, None), torch.float32),
+        _device(synthetic_likelihoods(extent, channels, None), torch.float32),
         None,
         inputs.EVIDENCE_FLOOR,
     )
 
 
+def coarse_case(cells: int, channels: int) -> Case:
+    """`cells`^3 Kuhn cubes covering 256^3 voxels."""
+    return kuhn_case("256^3", (cells,) * 3, (COARSE_EXTENT,) * 3, channels)
+
+
+def long_case(channels: int) -> Case:
+    """A grid whose rows are too long for the 16-bit spans of the F3s candidates."""
+    x, y, z = LONG_SHAPE
+    return kuhn_case(f"{x} x {y} x {z}", (1, 1, z // LONG_CELL), LONG_SHAPE, channels)
+
+
+def is_channels_first(name: str) -> bool:
+    """Whether a candidate reads (C, X, Y, Z) likelihoods. Its name says so."""
+    return "_first" in name
+
+
+def _raise_on_failure(cost: float, function: Any, _: tuple[Any, ...]) -> float:  # noqa: ANN401
+    """ctypes errcheck. A candidate that throws prints the reason and returns NaN, which no
+    evaluation gives; the moments then still hold those of the previous candidate."""
+    if math.isnan(cost):
+        raise RuntimeError(f"{function.__name__} failed, its error is on stderr")
+    return cost
+
+
 class Candidates:
-    """The candidate library and the buffers of one case."""
+    """The candidate library and the buffers of one case, for candidates of both layouts."""
 
     def __init__(self, case: Case, library: Path = LIBRARY) -> None:
         self.case = case
         self.lib = ctypes.CDLL(str(library))
+        # The candidates allocate from CUDA's pool, which cannot use what torch keeps cached.
+        torch.cuda.empty_cache()
         self.setup = tetvox.setup_simplices(_array(case.positions), _array(case.simplices))
         dtype = case.positions.dtype
-        self.suffix = "" if dtype == torch.float32 else "_f64"
         self.moments = torch.empty((case.num_simplices, 4, 3), dtype=dtype, device=DEVICE)
         self.grad = torch.empty((case.num_vertices, 3), dtype=dtype, device=DEVICE)
         # Kept alive here: the call record only holds addresses.
         self.mask = None if case.mask is None else case.mask.to(torch.uint8)
         self.call = self.make_call(case.evidence_floor)
+
+    @cached_property
+    def likelihoods_first(self) -> torch.Tensor:
+        """The likelihoods copied to (C, X, Y, Z), C-contiguous."""
+        return self.case.likelihoods.movedim(-1, 0).contiguous()
+
+    @cached_property
+    def call_first(self) -> SamsegCall:
+        """The call record of the candidates that read channels first."""
+        call = self.make_call(self.case.evidence_floor)
+        call.likelihoods = self.likelihoods_first.data_ptr()
+        return call
+
+    def call_of(self, name: str) -> SamsegCall:
+        return self.call_first if is_channels_first(name) else self.call
 
     def make_call(self, evidence_floor: float) -> SamsegCall:
         case, s = self.case, self.setup
@@ -241,7 +293,15 @@ class Candidates:
         function = getattr(self.lib, f"candidate_{name}")
         function.argtypes = [ctypes.POINTER(SamsegCall), ctypes.POINTER(StageTimes)]
         function.restype = ctypes.c_double
+        function.errcheck = _raise_on_failure
         return function
+
+    def resources(self, name: str) -> list[int]:
+        """Registers, local and shared bytes, and resident blocks per multiprocessor."""
+        function = getattr(self.lib, f"resources_{name}")
+        out = (ctypes.c_double * self.lib.resource_capacity())()
+        function(out)
+        return [int(value) for value in out]
 
     def setup_op(self) -> None:
         """Step 1 of an evaluation: the public setup from the current positions."""
@@ -260,7 +320,7 @@ class Candidates:
 
     def data_term(self, name: str, call: SamsegCall | None = None) -> float:
         """Steps 2 and 3: the candidate alone. Waits for the stream."""
-        return float(self.function(name)(ctypes.byref(call or self.call), None))
+        return float(self.function(name)(ctypes.byref(call or self.call_of(name)), None))
 
     def evaluate(self, name: str) -> float:
         """One complete evaluation: from positions to the cost on the host and the gradient."""
@@ -273,7 +333,7 @@ class Candidates:
     def stage_times(self, name: str) -> tuple[list[float], list[float]]:
         """Host and device milliseconds of each stage of one profiled call."""
         times = StageTimes()
-        self.function(name)(ctypes.byref(self.call), ctypes.byref(times))
+        self.function(name)(ctypes.byref(self.call_of(name)), ctypes.byref(times))
         return list(times.host_ms[: times.count]), list(times.device_ms[: times.count])
 
 

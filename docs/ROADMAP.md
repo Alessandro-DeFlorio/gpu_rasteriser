@@ -64,10 +64,17 @@ Measure from updated positions to the final gradient, including validation and s
   143 MiB of pool. At 44 synthetic classes it is slower than R on the laptop (10–14 %), about
   equal on the A100 and faster on the V100; R on the faster solver is 15–21 % ahead of it on the
   laptop and 9 % on the A100. The mask-aware raster and naive fusion lost.
-- **Next step.** [Phase 5A.1](briefs/I5-cuda-samseg-cost.md#phase-5a1--follow-up-before-the-strategy-decision)
-  measures channels first and more than eight classes, where the review of 5A found that F3 falls
-  behind the raster route from nine classes on the laptop. The owner then chooses the strategy and
-  Phase 5B ships it as CUDA `accumulate_samseg`. Everything else is settled in
+- **Phase 5A.1 measured (2026-12-21).** It answered the review of 5A
+  ([results](knowledge/samseg-data-term-benchmark.md#layouts-class-counts-and-float64-phase-5a1-measured-2026-12-21)).
+  F3 as measured in 5A loses with channels first at 7 and 8 classes on the snapshot, because its
+  shared memory displaces the L1 cache. With 16-bit row spans (F3s_p8) it does not: 8.4 against
+  9.1 ms for the raster route on the real snapshot, 7.8 against 9.2 ms with channels last. With
+  channels last it also wins at every class count up to 44, except for a tie at 44 on the A100. With
+  channels first and many classes the raster route is faster (1.5 to 4.7 times at 44). The two
+  defects the review found are fixed, and the driver now checks the row solver on random rows.
+- **Next step.** The owner chooses the strategy and answers the
+  [four open questions of ADR 0018 and a new one](knowledge/samseg-data-term-benchmark.md#recommendations-for-adr-0018).
+  Phase 5B then ships it as CUDA `accumulate_samseg`. Everything else is settled in
   [ADR 0018](decisions/0018-cuda-samseg-cost.md).
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
@@ -379,8 +386,8 @@ Measure from updated positions to the final gradient, including validation and s
 
 ## In progress
 
-Phase 5A on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is measured.
-Phase 5A.1, the follow-up to its review, is running; Phase 5B has not started. Phase 4 (PyTorch
+Phases 5A and 5A.1 on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) are measured and
+wait for the owner's choice of strategy. Phase 5B has not started. Phase 4 (PyTorch
 autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
 
 ## Next
@@ -470,11 +477,20 @@ autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
      the reduced evaluation. Measured in Phase 5A: it loses, because reading the mask in the
      raster costs more than the stores it saves.
 - From [Phase 5A](knowledge/samseg-data-term-benchmark.md#cuda-candidates-for-accumulate_samseg-phase-5a-measured-2026-12-21)
-  (2026-12-21), before Phase 5B: the execution strategy of CUDA `accumulate_samseg`, its handling
-  of more than eight classes, its float64 alpha cache and a floor that overflows `T`. They wait
-  for the Phase 5A.1 measurements and are listed in
-  [ADR 0018](decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate). The owner settled the
-  other six 5A questions the same day (decisions 7–12 there).
+  and Phase 5A.1 (2026-12-21), for the owner, before Phase 5B. The numbers are in the
+  [recommendations](knowledge/samseg-data-term-benchmark.md#recommendations-for-adr-0018):
+  1. The execution strategy of CUDA `accumulate_samseg`. Recommended: the fused traversal with
+     16-bit row spans alone, in both layouts.
+  2. More than eight classes. Recommended: the same kernel, which holds the first eight in
+     registers and reads the others from memory.
+  3. The float64 alpha cache. Recommended: none.
+  4. A floor that overflows `T`. Recommended: the error of decision 10.
+  5. New: channels first with many classes, where the raster route is 1.5 to 4.7 times as fast at
+     44. Recommended: ship the fused kernel alone and document it. A raster route for that case can
+     follow without a change of the interface.
+
+  The owner settled the other six 5A questions the same day (decisions 7–12 of
+  [ADR 0018](decisions/0018-cuda-samseg-cost.md)).
 - Move `rasterize` and `locate` to the fast row solver once Phase 5B has shipped it with tests
   (about 1.2 of 3.3 ms on the SAMSEG snapshot, same results). The owner agreed to treat this as a
   separate item.

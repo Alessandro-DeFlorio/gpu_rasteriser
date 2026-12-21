@@ -17,6 +17,9 @@ now exposes this path in C++ and Python. Phase 5A then compared
 [complete CUDA candidates](#cuda-candidates-for-accumulate_samseg-phase-5a-measured-2026-12-21)
 for the same operation: a fused traversal takes 6.7 ms against 8.9 ms for the reduced route
 and 12.0 ms for the prototype.
+[Phase 5A.1](#layouts-class-counts-and-float64-phase-5a1-measured-2026-12-21) nearly halved that
+traversal's shared memory. On the laptop it now also wins with channels first at seven and eight
+classes, and with channels last at every class count tried.
 
 Tags: **[M]** measured here, **[V]** verified by reading the cited source, **[I]** inferred.
 Every number in the timing and accuracy tables is measured; "What this means for the plan" is
@@ -399,6 +402,12 @@ neither is the fusion as such: a row solver without 64-bit divisions (exact, 1.2
 3.3 ms traversal), and keeping every warp full in the per-voxel code. A naive fusion, with the
 cost as K3's row procedure, is slower than R.
 
+**Superseded in part.** [Phase 5A.1](#layouts-class-counts-and-float64-phase-5a1-measured-2026-12-21)
+found that F3 falls behind R_fast from nine classes on the laptop, not only at 44, and that the
+reason was its shared memory. The variant F3s, which stores the row spans in 16 bits, beats R_fast
+there with channels last at every class count tried. The rest of this section describes F3 as
+measured in Phase 5A.
+
 ### Complete evaluations
 
 One evaluation is: public `setup_simplices` from the current positions; the candidate (rejection
@@ -517,9 +526,9 @@ The review therefore compared the two solvers on the CPU, on 120 million random 
 with normals up to 2⁴⁶, plane values up to 2⁵⁰ and boxes up to 2²¹ voxels. 7.2 million of them
 took the fallback path. There were no mismatches, and the undefined-behaviour sanitizer reported
 nothing **[M]**. The integer to float conversion and the quotient, tried separately on up to 50
-million values each including those next to their limits, had no mismatches either. That program
-is local (`scratch/i5/solver_stress.cpp`); Phase 5B needs an equivalent test if it ships the
-solver.
+million values each including those next to their limits, had no mismatches either. Phase 5A.1
+replaced that local program with a [check in the repository](#checks-of-phase-5a1), which runs on
+the device and on the host.
 
 It is benchmark code. Using it in the library's `rasterize` and `locate` would change no
 result and remove about 1.2 of their 3.3 ms on the snapshot (at most 0.3 ms on the V100);
@@ -549,9 +558,12 @@ that is a separate decision for the owner.
   contraction 0.5 ms; mixture, logarithm, divisions and weights 1.1 ms; the twelve double sums
   and the flushes 0.85 ms; fixed work outside the kernel 0.4 ms. Every lane is on another
   simplex, so loads do not coincide: with the alphas read from memory per voxel (28 loads) the
-  data term took 6.91 ms. That is the loss at 44 classes, where the rows cannot be held in
-  registers. The kernel uses 157 registers against 80 for K3 **[M]**, so about three blocks fit
-  per multiprocessor against six **[I]**.
+  data term took 6.91 ms. Phase 5A blamed these loads for the loss at 44 classes. Most of it
+  was the L1 cache that F3's shared memory displaces
+  ([Phase 5A.1](#what-limited-f3)). The kernel uses 167 registers in float32 (157 is the variant
+  F3_h0, which holds no alphas) and 254 of 255 in float64, without spills. Three blocks fit per
+  multiprocessor in float32 and two in float64 **[M]**, against about six for K3 with its 80
+  registers **[I]**.
 
 Sizes of F3, data term on the snapshot in the same session **[M]**: 16 rows per lane and round
 6.12 ms, 8 rows 6.66, 32 rows 7.80; batches of 128 simplices 6.38, 256 simplices 6.68; 64 threads
@@ -599,9 +611,11 @@ candidate gives the same figures to the digits shown: they do the same per-voxel
 
 The first experiment's reduced kernel had a gradient error of 9.0e−8 against the same reference.
 
-**Twenty launches** on the snapshot **[M]**: R, R_fast and M return the same cost and the same
-float32 moments every time. The fused candidates return the same moments and a cost that varies
+**Twenty launches** on the snapshot in float32 **[M]**: R, R_fast and M return the same cost and
+the same moments every time. The fused candidates return the same moments and a cost that varies
 by at most 1.7e−8 (4e−15 relative): lanes add their cost sums to the slots in varying order.
+In float64 the moments of every candidate vary in their last bits
+([both dtypes](#checks-of-phase-5a1)): nothing rounds the double sums afterwards.
 
 **Rejection** **[M]**: with one inverted tetrahedron every candidate returns `+inf` and zero moments.
 
@@ -667,9 +681,8 @@ spilling registers for occupancy; switching to F1_row above eight classes (F): 1
 Not tried: `locate` followed by recomputed weights; sums in block-shared memory with no global
 atomics (a flush from a few lanes would pay for twelve double adds per warp, see the cost
 model); double-float sums in place of double registers (a change of numerics, about 0.8 ms on
-the laptop only); an alpha cache for more than eight classes; reusing the plane values of
-pass 1 in pass 2 instead of recomputing row indices with two divisions per row start;
-`ncu` (not permitted on the laptop) and `nsys`.
+the laptop only); reusing the plane values of pass 1 in pass 2 instead of recomputing row
+indices with two divisions per row start; `ncu` (not permitted on the laptop) and `nsys`.
 
 ### Independent rerun
 
@@ -678,6 +691,12 @@ The launching session rebuilt the candidates and repeated `verify`, `accuracy sn
 (2026-12-21). Medians were within 3 % of the tables above for every candidate, and the accuracy
 figures were the same **[M]**: on the real snapshot F3 6.74, R_fast 7.53, R 8.87 and the
 prototype 12.17 ms.
+
+An external review then ran `accuracy` on `coarse6`, `coarse48`, `snapshot7_nomask`,
+`snapshot7_emptymask` and `adult44` (gradient relative L2 at most 6.6e−8), and memcheck and
+synccheck on F3 without errors. It found two defects, both fixed in Phase 5A.1: F3 returned 0
+instead of `+inf` for a skipped simplex on a grid without voxels, and the operand test of the
+fast solver overflowed `int64_t` next to its limits.
 
 ### Limits
 
@@ -689,6 +708,375 @@ prototype 12.17 ms.
 - The stage splits of F3 come from ablations that let the compiler remove code, so they do not
   add up exactly.
 - The candidates trust their inputs. The library operation will add the host checks of ADR 0017.
+
+## Layouts, class counts and float64 (Phase 5A.1, measured 2026-12-21)
+
+[Phase 5A.1](../briefs/I5-cuda-samseg-cost.md#phase-5a1--follow-up-before-the-strategy-decision)
+answers the questions the review of 5A left open. Same protocol, machine and code locations as
+above. The library was not changed.
+
+**Result.** F3 stored two 32-bit numbers per row in shared memory, 17.9 KB per block, and that
+memory comes out of the L1 cache. With 16-bit numbers it is 9.8 KB (**F3s**), with the same
+moments bit for bit. One kernel, F3s holding the first eight classes in registers (`F3s_p8`), then
+gives, for complete evaluations in float32:
+
+- **Channels last:** faster than the raster route R_fast at every class count from 7 to 44 on the
+  laptop and the V100, and up to 32 on the A100, where the two are level at 44.
+- **Channels first, 7 and 8 classes:** faster on the laptop (8.4 against 9.1 ms on the real
+  snapshot, where F3 took 10.1 ms) and on the A100 (3.5 against 5.9 ms). On the V100 it wins at 7
+  and is 4 % slower at 8.
+- **Channels first, more classes:** the raster route wins, from 12 classes on the snapshot, 24 on
+  the adult template (laptop and A100) and 8 on the V100. At 44 it is 1.5 to 4.7 times as fast.
+
+In float64 the variant that holds no alphas is the fastest on the laptop.
+
+The laptop ran slower than in the session of the 5A tables (F3 7.5–8.0 instead of 6.7 ms), so
+compare only within a table.
+
+### Variants
+
+F3 is the candidate of Phase 5A and F3s the same traversal with 16-bit row spans. A grid whose
+rows are longer than 65,535 voxels gets the 32-bit kernel, chosen at launch. The suffix says
+which alphas a lane keeps in registers:
+
+| Suffix | Alphas held | With more classes |
+|---|---|---|
+| none | up to 8 classes (Phase 5A) | reads all from memory, decided inside the kernel |
+| `_h0` | none | reads all from memory |
+| `_c12`, `_c16` | up to 12 or 16 classes | another kernel, `_h0`, chosen at launch |
+| `_p8`, `_p4` | the first 8 or 4 classes | reads only the others from memory |
+
+### Both layouts
+
+Laptop, float32, median / p95 ms of 100 rounds. Both layouts of a case ran interleaved **[M]**:
+
+| Case | Channels | R | R_fast | F3 | F3_h0 | F3s_h0 | F3s_p8 |
+|---|---|---|---|---|---|---|---|
+| Real snapshot, 7 classes | last | 10.51 / 11.07 | 9.15 / 9.78 | 8.04 / 8.53 | 9.07 / 9.71 | 8.25 / 8.81 | **7.84 / 8.35** |
+| Real snapshot, 7 classes | first | 10.44 / 11.04 | 9.12 / 9.64 | 10.05 / 10.61 | 10.85 / 11.44 | 8.77 / 9.26 | **8.40 / 8.96** |
+| Snapshot, 8 synthetic | last | 10.51 / 11.13 | 9.13 / 9.64 | 8.20 / 8.81 | 8.62 / 9.16 | 8.14 / 8.60 | **8.02 / 8.46** |
+| Snapshot, 8 synthetic | first | 10.56 / 11.17 | 9.16 / 9.74 | 10.63 / 11.45 | 11.60 / 12.34 | 8.87 / 9.58 | **8.72 / 9.25** |
+| Snapshot, 44 synthetic | last | 23.50 / 28.49 | 22.07 / 28.11 | 25.38 / 30.34 | 25.83 / 29.97 | **13.25 / 17.13** | 13.28 / 16.84 |
+| Snapshot, 44 synthetic | first | 15.67 / 21.05 | **14.02 / 16.59** | 44.74 / 48.05 | 46.42 / 49.62 | 29.39 / 30.59 | 29.55 / 30.78 |
+| Adult template, 8 | last | 14.86 / 15.54 | 13.49 / 14.42 | 9.63 / 10.14 | 10.36 / 10.92 | 9.56 / 10.09 | **9.32 / 9.99** |
+| Adult template, 8 | first | 14.99 / 15.89 | 13.52 / 14.24 | 13.25 / 14.05 | 14.38 / 15.21 | 10.36 / 11.02 | **10.09 / 10.78** |
+| Adult template, 44 | last | 36.67 / 43.77 | 35.03 / 40.94 | 38.99 / 44.38 | 38.19 / 43.28 | **18.59 / 23.16** | 19.00 / 23.12 |
+| Adult template, 44 | first | 22.17 / 27.92 | **20.63 / 24.95** | 62.87 / 68.27 | 64.80 / 68.92 | 33.24 / 38.50 | 33.68 / 37.04 |
+
+The raster routes gain from channels first at 44 classes, probably because the 32 neighbouring
+voxels of a warp then share their sectors **[I]**. At 7 and 8 classes the layout makes no
+difference to them.
+
+The cases of the 5A table with channels last, one session per row **[M]**:
+
+| Case | R | R_fast | F3 | F3s_p8 | prototype |
+|---|---|---|---|---|---|
+| Real snapshot, 7 | 9.68 / 10.33 | 8.55 / 9.09 | 7.50 / 8.05 | **7.28 / 7.82** | 13.18 / 14.01 |
+| Snapshot, 44 | 22.14 / 24.46 | 20.78 / 22.27 | 24.35 / 25.86 | **12.29 / 13.11** | 26.39 / 28.56 |
+| Real snapshot, no mask | 11.64 / 12.27 | 10.54 / 11.11 | 7.37 / 7.76 | **7.11 / 7.52** | |
+| Real snapshot, empty mask | 6.61 / 6.89 | 5.50 / 5.65 | 4.13 / 4.44 | **4.06 / 4.38** | |
+| Adult template, 7 | 13.87 / 14.58 | 12.76 / 13.40 | 8.92 / 9.64 | **8.52 / 9.16** | |
+| 6 tetrahedra on 256³, 7 | 97.76 / 97.86 | 97.02 / 97.14 | 24.59 / 24.63 | **22.94 / 22.98** | |
+| 48 tetrahedra on 256³, 7 | 58.50 / 61.49 | 57.01 / 61.33 | 7.21 / 7.48 | **7.09 / 7.40** | |
+
+F3s needs the same pool memory as F3: 31.0 MiB, against 143.4 MiB for R_fast **[M]**.
+
+### Number of classes
+
+Median ms, synthetic classes except the snapshot's seven, 60 rounds on the snapshot and 50 on the
+adult template **[M]**. The p95 is 5–14 % higher up to 16 classes and up to 41 % beyond. An empty
+cell means that the launch would pick the `_h0` kernel. Bold is the fastest per layout.
+
+Real mesh and mask, laptop:
+
+| Classes | R_fast | F3 | F3_h0 | F3_c12 | F3_c16 | F3s_h0 | F3s_p8 | F3s_c12 | *first:* R_fast | F3s_h0 | F3s_p8 | F3s_c12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 7 | 8.93 | 7.88 | 8.90 | 7.82 | 9.92 | 8.09 | **7.65** | 7.76 | 8.80 | 8.51 | **8.15** | 8.21 |
+| 8 | 8.93 | 7.95 | 8.43 | 7.93 | 10.09 | 7.97 | **7.79** | 7.90 | 8.91 | 8.61 | **8.42** | 8.49 |
+| 9 | 9.22 | 9.39 | 9.18 | 8.03 | 10.26 | 8.14 | 8.05 | **8.02** | 9.08 | 9.12 | 9.03 | **8.85** |
+| 12 | 9.55 | 10.11 | 9.82 | 8.39 | 10.48 | 8.61 | 8.50 | **8.27** | **9.40** | 10.12 | 10.04 | 9.96 |
+| 16 | 10.45 | 11.15 | 11.12 | | 10.78 | 9.41 | **9.20** | | **9.86** | 11.57 | 11.72 | |
+| 24 | 13.81 | 14.43 | 14.38 | | | 10.38 | **10.11** | | **10.99** | 16.01 | 15.95 | |
+| 32 | 17.31 | 18.71 | 18.79 | | | 14.32 | **13.98** | | **13.66** | 20.55 | 20.74 | |
+| 44 | 22.32 | 25.76 | 25.67 | | | **13.26** | 13.70 | | **14.28** | 29.25 | 29.46 | |
+
+Adult template, laptop:
+
+| Classes | R_fast | F3 | F3_h0 | F3_c12 | F3_c16 | F3s_h0 | F3s_p8 | F3s_c12 | *first:* R_fast | F3s_h0 | F3s_p8 | F3s_c12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 7 | 13.32 | 9.49 | 11.54 | 9.48 | 11.55 | 10.18 | **9.19** | 9.40 | 13.40 | 10.56 | **9.75** | 9.79 |
+| 8 | 13.40 | 9.58 | 10.26 | 9.55 | 11.59 | 9.60 | **9.28** | 9.45 | 13.41 | 10.31 | **10.01** | 10.10 |
+| 9 | 13.77 | 12.35 | 11.90 | 9.72 | 12.01 | 10.19 | 9.98 | **9.60** | 13.73 | 11.07 | 10.97 | **10.61** |
+| 12 | 14.50 | 13.25 | 12.64 | 10.17 | 12.30 | 10.74 | 10.45 | **9.90** | 14.14 | 12.18 | 11.93 | **11.72** |
+| 16 | 15.80 | 15.04 | 14.95 | | 12.92 | 11.94 | **11.59** | | 14.90 | 13.78 | **13.72** | |
+| 24 | 21.49 | 20.44 | 20.15 | | | 13.49 | **13.39** | | **16.74** | 18.00 | 18.15 | |
+| 32 | 25.87 | 27.39 | 27.93 | | | 20.63 | **20.19** | | **19.10** | 23.07 | 23.18 | |
+| 44 | 34.91 | 39.26 | 38.99 | | | **19.03** | 19.73 | | **21.58** | 32.96 | 33.25 | |
+
+- The crossover the review reported is there: F3 falls behind R_fast at nine classes on the
+  snapshot, where its cache stops working. F3s has none with channels last.
+- **Holding the first eight** (`_p8`) is within 6 % of the fastest fused variant at every count on
+  the laptop and the A100, in one kernel without a choice at launch.
+- **A cache of 12** keeps 168 registers and three blocks per multiprocessor on the laptop. It is up
+  to 5 % faster than `_p8` at 9–12 classes and 1–2 % slower at 7 and 8. On the V100 and the A100 it
+  needs 206–208 registers and one block less. With channels last it is then slower, but with
+  channels first on the V100 it is 7–13 % faster than `_p8`.
+- **A cache of 16** needs 188 registers and leaves two blocks. F3s_c16, not in the tables, took
+  9.7 to 10.8 ms on the snapshot at 7 to 16 classes, 1.6–2.1 ms more than `_p8`.
+
+### What limited F3
+
+A simplex of the snapshot owns eleven selected voxels on average, in rows of 1.5. The lanes of a
+warp are on different rows, so they rarely share a likelihood sector. An offline count on the
+snapshot gives 157 MiB of 32-byte sectors with channels last and 509 MiB with channels first,
+counting each sector once per simplex, for 98 MiB of data **[M]**. The raster route reads voxels
+in memory order and touches almost every sector once.
+
+Ablations, complete evaluations on the laptop, median ms of 60 rounds in one session per case
+**[M]**:
+
+| Variant | Snapshot, 7 | Snapshot, 44 | Adult, 8 |
+|---|---|---|---|
+| F3 | 7.78 | 23.92 | 9.50 |
+| F3s_p8 | 7.61 | 12.23 | 9.16 |
+| F3s_p8 with 800 unused bytes per block | 7.75 | 20.81 | 9.36 |
+| F3s_p8 with 8,192 unused bytes | 7.73 | 20.81 | 9.29 |
+| F3, channels first | 9.70 | 43.37 | 13.01 |
+| F3, channels first, `one_class` | 7.73 | 10.97 | 9.35 |
+| F3, channels first, `window` | 8.03 | 23.01 | 10.51 |
+| F3s_p8, channels first | 8.16 | 29.24 | 9.92 |
+| the same with 800 unused bytes | 9.61 | 43.07 | 12.94 |
+| the same with 8,192 unused bytes | 9.68 | 43.38 | 12.92 |
+
+- **`one_class`** reads all classes from the volume of the first (wrong results, same
+  instructions). Channels first then costs the same as channels last or less, so the loss is the
+  extra sectors.
+- **`window`** folds the reads into 16,384 voxels per class (0.4 MiB at seven classes, 2.8 MiB at
+  44). That removes 60–90 % of the loss. The expensive part is therefore what misses the L2 cache,
+  or the address translation, which this does not separate.
+- **The L1 cache is a step, not a slope.** `pad800` and `pad8192` add unused shared memory. 800
+  bytes per block undo the gain of the 16-bit spans, and 8,192 cost no more. Three blocks of 9,752
+  bytes take 28.6 KiB per multiprocessor and are fast. All nine configurations tried from 30.1 to
+  52.6 KiB, with other paddings, block, batch and round sizes, were slow at 44 classes **[M]**.
+  The hardware seems to split the memory shared with L1 in coarse steps, with one near 32 KiB
+  including some rounding per block **[I]**. A smaller size did not help: 4,880 bytes per block gave
+  the same or slower times at 7 classes.
+- **On the other GPUs** the padding changes at most 5 % **[M]**, so there F3s gains little over F3.
+  At 44 classes the window brings channels first from 43.4 to 10.9 ms on the V100 and from 16.7 to
+  6.7 ms on the A100, close to channels last.
+
+Remedies tried in throwaway copies of the kernel, data term with channels first on the snapshot at 7
+classes, one session **[M]**:
+
+| Change to F3 with a cache of 8 (8.65 ms) | ms |
+|---|---|
+| 16-bit spans | **7.06** |
+| 8 rows per lane and round (also 9.8 KB) | 7.92 |
+| 8 rows per lane and 16-bit spans | 7.96 |
+| Load the row's next voxel together with the current one | 8.15 |
+| The same with 16-bit spans | 7.03 |
+| Two thirds of the resident blocks | 10.39 |
+| First copy the selected likelihoods to channels last | 9.49 |
+| For comparison: R_fast, channels first | 7.77 |
+
+### Registers and float64
+
+Laptop, no spills or stack in any kernel **[M]**. Blocks are those resident per multiprocessor:
+
+| Alphas held | float32: registers, blocks | float64: registers, blocks |
+|---|---|---|
+| none (`_h0`) | 157 (first: 146), 3 | 164, 3 |
+| 4 (`_p4`) | | 168, 3 |
+| 8, branch in the kernel (F3) | 167 (first: 168), 3 | 254 (first: 250), 2 |
+| 8, others from memory (`_p8`) | 168, 3 | 254 (first: 252), 2 |
+| 12 (`_c12`) | 168, 3 | |
+| 16 (`_c16`) | 188, 2 | |
+
+In float32 the V100 and the A100 also fit three blocks with up to eight alphas and two with 12 or
+16. In float64 the A100 is like the laptop, and the V100 fits only two blocks already with four
+(206 registers) **[M]**. Shared memory per block is 17,944 bytes with 32-bit spans and 9,752 with
+16-bit ones.
+
+Float64, complete evaluations on the laptop, median ms, with the p95 in the first two rows **[M]**.
+`F3_h4` is F3 with a cache of four, so with seven classes it reads all alphas from memory:
+
+| Case | Channels | R_fast | F3 | F3_h4 | F3_p4 | F3_h0 | F3s_p8 | F3s_p4 | F3s_h0 |
+|---|---|---|---|---|---|---|---|---|---|
+| Real snapshot, 7 classes | last | 15.75 / 17.07 | 13.37 / 14.57 | 12.35 / 13.04 | 12.28 / 13.59 | 11.66 / 12.84 | 13.26 / 13.88 | 12.20 / 13.05 | **11.38 / 12.41** |
+| Real snapshot, 7 classes | first | 15.70 / 16.63 | 13.88 / 14.68 | 12.84 / 13.32 | 12.63 / 13.61 | 12.25 / 13.08 | 13.42 / 14.33 | 12.22 / 13.13 | **11.54 / 12.47** |
+| Snapshot, 8 synthetic | last | 15.99 | 13.63 | 12.82 | 12.74 | 12.06 | 13.67 | 12.65 | **11.80** |
+| Snapshot, 8 synthetic | first | 16.09 | 14.35 | 13.41 | 13.17 | 12.73 | 13.85 | 12.71 | **12.04** |
+| Adult template, 8 | last | 21.66 | 19.44 | 19.97 | 19.90 | 18.51 | 19.29 | 19.93 | **18.22** |
+| Adult template, 8 | first | 21.62 | 19.80 | 20.41 | 20.27 | 19.05 | 19.52 | 19.72 | **18.35** |
+| Snapshot, 44 synthetic | last | 27.53 | 28.10 | 31.82 | 32.14 | 31.00 | 24.05 | 23.05 | **22.37** |
+| Snapshot, 44 synthetic | first | **27.16** | 47.87 | 48.91 | 47.69 | 47.91 | 32.50 | 35.23 | 34.16 |
+
+Holding alphas does not pay in float64 on the laptop. Eight classes cost a resident block. Four
+fit, but the kernel is still slower than with none. The per-voxel arithmetic is double, so the
+loads it saves probably matter less **[I]**.
+
+Float64 on the adult template with 8 classes on the other GPUs, median ms of 50 rounds **[M]**:
+
+| GPU | Channels | R_fast | F3 | F3_h4 | F3_p4 | F3_h0 | F3s_p8 | F3s_p4 | F3s_h0 |
+|---|---|---|---|---|---|---|---|---|---|
+| V100 | last | 9.06 | 6.01 | 6.27 | 6.19 | 5.79 | 5.88 | 6.08 | **5.66** |
+| V100 | first | **8.61** | 9.24 | 9.66 | 9.67 | 10.07 | 8.75 | 9.27 | 9.81 |
+| A100 | last | 5.97 | 4.23 | 4.12 | 4.03 | 4.07 | 4.12 | **3.92** | 3.97 |
+| A100 | first | 5.95 | 4.46 | 4.55 | 4.50 | 4.43 | **4.30** | 4.31 | 4.30 |
+
+There `_h0` is within 2 % of the best, except with channels first on the V100, where it is 12 %
+slower than `_p8` and 14 % slower than R_fast.
+
+### V100 and A100 in both layouts
+
+One GPU each on Triton, adult template and synthetic likelihoods only, 50 rounds, median / p95 ms
+**[M]**:
+
+| GPU, classes | Channels | R | R_fast | F3 | F3_h0 | F3s_h0 | F3s_p8 |
+|---|---|---|---|---|---|---|---|
+| V100, 8 | last | 7.57 / 9.03 | 7.15 / 8.36 | 5.11 / 5.92 | 5.11 / 5.52 | 5.07 / 5.86 | **4.99 / 6.13** |
+| V100, 8 | first | 7.70 / 8.85 | **7.26 / 8.12** | 8.37 / 9.53 | 8.22 / 8.78 | 7.96 / 9.46 | 7.51 / 8.38 |
+| V100, 44 | last | 14.15 / 15.40 | 13.57 / 15.11 | 11.05 / 11.44 | 10.82 / 11.80 | 10.44 / 11.46 | **10.16 / 10.86** |
+| V100, 44 | first | 9.66 / 10.90 | **9.34 / 10.94** | 43.85 / 44.71 | 43.93 / 45.42 | 43.84 / 45.43 | 43.97 / 45.02 |
+| A100, 8 | last | 6.39 / 10.57 | 5.93 / 12.04 | 3.55 / 4.74 | 3.63 / 5.05 | 3.58 / 4.76 | **3.42 / 4.72** |
+| A100, 8 | first | 6.39 / 12.35 | 5.96 / 12.03 | 3.84 / 4.75 | 4.00 / 4.72 | 3.90 / 4.73 | **3.62 / 4.78** |
+| A100, 44 | last | 7.58 / 9.79 | **7.14 / 12.57** | 7.65 / 8.65 | 7.58 / 9.00 | 7.55 / 8.71 | 7.15 / 8.42 |
+| A100, 44 | first | 6.86 / 11.06 | **6.44 / 13.12** | 16.93 / 17.94 | 16.90 / 17.76 | 16.73 / 18.08 | 16.45 / 17.12 |
+
+Class sweep on the V100, median ms **[M]**:
+
+| Classes | R_fast | F3 | F3_h0 | F3_c12 | F3_c16 | F3s_h0 | F3s_p8 | F3s_c12 | *first:* R_fast | F3s_h0 | F3s_p8 | F3s_c12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 7 | 7.21 | 4.90 | 5.33 | 5.30 | 5.47 | 5.21 | **4.79** | 5.21 | 7.17 | 7.36 | 6.67 | **6.21** |
+| 8 | 7.21 | 4.97 | 5.12 | 5.36 | 5.55 | 5.01 | **4.86** | 5.28 | 7.18 | 7.90 | 7.50 | **6.87** |
+| 9 | 7.25 | 5.51 | 5.53 | 5.39 | 5.55 | 5.41 | **5.15** | 5.29 | **7.26** | 8.94 | 8.88 | 7.71 |
+| 12 | 7.90 | 5.74 | 5.75 | 5.54 | 5.68 | 5.61 | **5.39** | 5.42 | **7.38** | 11.61 | 11.55 | 10.34 |
+| 16 | 8.13 | 6.08 | 6.04 | | 6.02 | 5.98 | **5.78** | | **7.48** | 15.53 | 15.37 | |
+| 24 | 9.68 | 7.09 | 7.21 | | | 6.88 | **6.77** | | **7.95** | 23.45 | 23.32 | |
+| 32 | 11.42 | 9.16 | 9.25 | | | 8.92 | **8.62** | | **8.87** | 31.54 | 31.46 | |
+| 44 | 13.71 | 10.52 | 10.86 | | | 10.32 | **9.86** | | **9.31** | 44.12 | 44.00 | |
+
+Class sweep on the A100, median ms **[M]**:
+
+| Classes | R_fast | F3 | F3_h0 | F3_c12 | F3_c16 | F3s_h0 | F3s_p8 | F3s_c12 | *first:* R_fast | F3s_h0 | F3s_p8 | F3s_c12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 7 | 5.91 | 3.44 | 3.90 | 3.81 | 3.86 | 3.82 | **3.32** | 3.73 | 5.93 | 3.95 | **3.48** | 3.86 |
+| 8 | 5.93 | 3.51 | 3.63 | 3.89 | 3.94 | 3.54 | **3.38** | 3.81 | 5.93 | 3.89 | **3.57** | 3.91 |
+| 9 | 5.94 | 4.00 | 4.00 | 3.87 | 3.92 | 3.92 | **3.59** | 3.78 | 5.95 | 4.21 | **3.92** | 3.98 |
+| 12 | 5.99 | 4.17 | 4.18 | 3.97 | 4.00 | 4.09 | **3.75** | 3.87 | 5.97 | 4.54 | 4.26 | **4.23** |
+| 16 | 6.03 | 4.50 | 4.48 | | 4.33 | 4.39 | **4.13** | | 6.01 | 5.70 | **5.33** | |
+| 24 | 6.20 | 5.05 | 5.11 | | | 4.93 | **4.77** | | **6.10** | 9.10 | 8.88 | |
+| 32 | 7.21 | 7.50 | 7.48 | | | 7.46 | **6.90** | | **6.43** | 12.08 | 11.91 | |
+| 44 | **7.13** | 7.59 | 7.62 | | | 7.50 | 7.17 | | **6.39** | 16.54 | 16.42 | |
+
+- The V100 suffers most from channels first. F3s_p8 is 3–4 % slower than R_fast at 8 classes there,
+  in both the table and the sweep, and 22 % at 9.
+- On the A100 the p95 of the raster routes at 8 classes is about twice the median, that of the
+  fused ones up to 40 % higher. The cause is not known. Other jobs on the node are one candidate.
+
+### Checks of Phase 5A.1
+
+- **Empty grid.** Every candidate returns 0, or `+inf` with a skipped simplex, and zero moments on
+  grids with an extent of zero on each axis in turn, as the CPU does. The Phase 5A library returned
+  0 for the skipped simplex. The kernel now also runs on an empty grid, where it finds no rows.
+  Part of `properties`.
+- **Operand test.** `is_fast_operand` compares unsigned and accepts exactly |v| < 2⁴⁷. The change
+  costs no measurable time (F3 7.91 against 7.95 ms, 100 rounds).
+- **Row solver.** `verify` compares `fast_row_span` with `row_span` on 2²⁶ random rows in each of
+  1D, 2D and 3D, on the device and on the host, where the undefined-behaviour sanitizer aborts on an
+  overflow. It also checks the operand test, the conversion and the quotient by themselves. No
+  mismatch **[M]**, and host and device agree on every count and on a hash of all spans. Of the
+  201 million rows, 94 million took the fallback path (box or operands), 47 million had a quotient
+  beyond 2¹⁹ and 35 thousand ended at a quotient within 12 of it. A quarter of the boxes are drawn
+  within 3 voxels of the longest one of the fast path, and one face in eight has an operand next to
+  2⁴⁷ or the `int64_t` limits. The V100 and the A100 passed with 2²⁴ rows per dimension.
+- **Meshes.** With the corrected operand test the solver and the weights still equal `row_span` and
+  `barycentric` on the snapshot, three jittered and two scaled versions of it, the adult template,
+  both coarse meshes and the long grid **[M]**.
+- **Would they notice?** Four faults put into a copy of the solver were all reported: the old
+  operand test (by the sanitizer on the host and as mismatches on the device), one correction step
+  removed, the box limit raised by six voxels, and operands up to 2⁴⁹ **[M]**.
+- **Accuracy.** Eleven cases in both layouts and both dtypes against the CPU operation in the same
+  layout, including a grid with rows of 70,400 voxels, which takes the 32-bit kernel. The float32
+  moments and gradients of all candidates of a case agree. The largest gradient relative L2 is
+  9.3e−8 in float32 (`adult7`; 5.9e−8 on the real snapshot) and 5e−14 in float64 (`coarse6`; 3e−16
+  on the snapshot and the adult template) **[M]**.
+- **Failures are now loud.** A candidate that throws returns NaN and leaves the moments of the one
+  before it. `accuracy` printed those with a NaN cost when two candidates ran out of memory at 44
+  classes in float64. The driver now raises, and it releases the memory torch caches, so that every
+  case fits on 8 GB. The affected case was measured again. No other run reported such an error.
+- **Sanitizer.** memcheck and synccheck report no errors for F3s_p8 in float32 and F3s_h0 in
+  float64, in both layouts, on the snapshot, 48 coarse tetrahedra and the long grid **[M]**.
+
+**Twenty launches** on the snapshot, both layouts alike **[M]**:
+
+| Candidate | dtype | Cost range | Moments that vary, of 4,067,916 | Largest range |
+|---|---|---|---|---|
+| R, R_fast | float32 | 0 | 0 | 0 |
+| F3, F3s | float32 | ≤ 1.6e−8 | 0 | 0 |
+| R_fast | float64 | 0 | 1.44 million | 1.8e−12 |
+| F3, F3s | float64 | ≤ 1.3e−8 | 47 thousand | 4.5e−13 |
+
+In float32 rounding the double sums once hides their varying last bits. That is an observation
+on this input, not a guarantee.
+
+**Independent rerun.** The launching session rebuilt the candidates and repeated both layouts on
+the laptop at 7, 8 and 44 classes on the snapshot and 8 on the adult template. Medians were within
+3 % of the table above and no ranking of R_fast, F3 and F3s_p8 changed. In a session with the
+prototype on the real snapshot F3s_p8 took 7.43 ms, R_fast 8.88 and the prototype 13.49. The solver
+check passed on 2²⁴ rows per dimension from another seed, and `properties` and `accuracy` (four
+cases) passed **[M]**. The V100 and A100 numbers and the sanitizer runs were not repeated.
+
+### Recommendations for ADR 0018
+
+For the [open table](../decisions/0018-cuda-samseg-cost.md#open-until-the-phase-5a1-gate). The
+owner decides.
+
+| Question | Recommendation | Why |
+|---|---|---|
+| Strategy | F3s alone, in both layouts | See the comparison with R_fast below. On the real snapshot it takes 45 % less time than the prototype, and 31 instead of 143 MiB |
+| More than eight classes | The same kernel, holding the first eight classes and reading the others from memory (`_p8`) | No second kernel. A separate kernel without the cache, the current recommendation, is 1–9 % slower with channels last from 9 to 32 classes on the three GPUs, and 3–4 % faster at 44 on the laptop only. A cache of 12 gains at most 5 % on the laptop |
+| Alphas held in float64 | None | On the snapshot 11.4 ms against 12.2 with four and 13.3 with eight; 164 registers instead of 254, three blocks instead of two. On the V100 with channels first eight would be 11 % faster |
+| Floor that overflows `T` | The same error as decision 10 | With a floor of 1e39 the CUDA kernel rejects every trial, while the CPU returns a finite cost (−3.31e8 on the snapshot). 3.4e38 still works in both |
+
+Time of a complete evaluation with F3s_p8 relative to R_fast, float32 **[M]**:
+
+| Case | 7 classes, last | 7, first | 8, last | 8, first |
+|---|---|---|---|---|
+| Snapshot, laptop | −14 % | −8 % | −12 % | −5 % |
+| Adult template, laptop | −31 % | −27 % | −31 % | −25 % |
+| Adult template, V100 | −34 % | −7 % | −30 % | **+3 %** |
+| Adult template, A100 | −44 % | −41 % | −42 % | −39 % |
+
+One question is new. **Channels first with many classes** is where F3s alone is slow: 29 ms at 44
+classes on the snapshot, more than the prototype (26 ms, which reads channels last), when R_fast
+takes 14 ms.
+
+| Option | For | Against |
+|---|---|---|
+| A. F3s alone, and document that channels last is faster above eight classes (recommended) | One kernel to test. Both local shared-GMM files merge to eight classes. The interface does not change, so B can follow later | With channels first at 44 classes 1.5–2.1 times the time of R_fast on the laptop, 2.6 on the A100 and 4.7 on the V100 |
+| B. The raster route as well, chosen at launch for channels first above a class threshold | Best time everywhere | A second kernel and its tests, 112 MiB more memory, a wait for the skip check, and a threshold that differs between meshes and GPUs (8 to 24 here) |
+
+### For Phase 5B
+
+- Keep the shared memory of a block at or below 9,752 bytes with three blocks per multiprocessor.
+  800 more bytes made 44 classes 70 % slower on the laptop. A test cannot see this. Check the shared
+  bytes in the compiler report.
+- The 16-bit spans need a second instantiation, or another storage, for rows longer than 65,535
+  voxels. In 1D such rows are plausible. Test it: without the fallback the long grid gave `+inf`.
+- The four kernels of the recommendation use at most 168 registers. A few more would cost a block.
+- `verify`, `properties` and `accuracy` contain the cases a test needs.
+
+### Limits of Phase 5A.1
+
+- All class counts except the snapshot's seven use synthetic, uniform likelihoods. The values do
+  not steer the kernels, so the timings should hold **[I]**, but the accuracy figures at other
+  counts say nothing about real conditioning.
+- The step in the L1 cache was found on one GPU generation. Whether others have one elsewhere was
+  not tried.
+- The remedies and the sizes of shared memory were tried in throwaway copies of the kernel that
+  are not in the repository.
+- 3D only, as in 5A.
 
 ## What this means for the plan
 
@@ -783,20 +1171,34 @@ The default GPU run reads the seven-class CPU reference if present. Use
 `python bench_gpu.py --channels 44` for the synthetic workload. The timing scripts
 run separately from `scripts/check.sh`.
 
-### Phase 5A candidates
+### Phase 5A and 5A.1 candidates
 
 ```bash
 cd benchmarks/samseg_data_term
-./build.sh                          # also builds libsamseg_candidates.so; prints registers and spills
-python bench_candidates.py          # every part and case, about ten minutes
+./build.sh                          # builds everything; prints kernel counts and spills
+./build.sh candidates solver_check  # only these; compiler output in build_<target>.log
+python bench_candidates.py          # every part and case
 python bench_candidates.py time snapshot7 snapshot44    # one part, some cases
-python bench_candidates.py verify adult7 coarse6 coarse48   # runs without the snapshot
+python bench_candidates.py verify adult7 coarse6 coarse48 long3   # runs without the snapshot
+
+# Phase 5A.1. Use --rounds to change the 50 rounds of a timing.
+python bench_candidates.py layouts snapshot7 adult8 --rounds 100   # both channel layouts
+python bench_candidates.py classes snapshot --rounds 60            # 7 to 44 classes, one mesh
+python bench_candidates.py classes adult12                         # one class count
+python bench_candidates.py float64 snapshot7
+python bench_candidates.py ablation adult8
+python bench_candidates.py resources       # registers, shared memory and resident blocks
+python bench_candidates.py verify coarse48 --random-rows 16777216  # per dimension
+compute-sanitizer --tool memcheck python bench_candidates.py accuracy coarse48 \
+    --names F3s_p8 F3s_p8_first F3s_h0_f64 F3s_h0_first_f64        # also --tool synccheck
 ```
 
-Parts: `verify` (fast solver against `row_span`), `time`, `stages`, `counts`, `accuracy`,
-`properties` (rejection, two claims per voxel), `spread`, `evidence`, `peak`. Cases:
-`snapshot7`, `snapshot44`, `snapshot7_nomask`, `snapshot7_emptymask`, `adult7`, `adult44`,
-`coarse6`, `coarse48`. Results merge into `scratch/samseg_bench/results_candidates.json`.
+Parts: `verify` (fast solver against `row_span`, on random rows and on meshes), `time`, `stages`,
+`counts`, `accuracy`, `properties` (rejection, empty grids, two claims per voxel), `spread`,
+`evidence`, `peak`, and those of Phase 5A.1 above. The command exits with status 1 if a check of
+`verify` or `properties` fails or a candidate throws. Cases: `snapshot<C>` and `adult<C>` for C
+classes (`snapshot7` is the real one), `snapshot7_nomask`, `snapshot7_emptymask`, `coarse6`,
+`coarse48`, `long3`. Results merge into `scratch/samseg_bench/results_candidates.json`.
 The adult and coarse cases need only `atlases/adult_template/atlas_adult.npz`, which is what
 ran on the cluster ([recipe](build.md#cluster-checks-triton)): build `_core` with CMake, copy
 it into `src/tetvox/` and put `src` on `PYTHONPATH`.

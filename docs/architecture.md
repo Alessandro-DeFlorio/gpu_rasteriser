@@ -136,11 +136,13 @@ boundary between the library and user-defined parametrisations, and the
      operations, experimental CPU and CUDA kernels and the prototype rasterisers on local data.
      `benchmarks/samseg_data_term/build.sh` builds the experiment libraries under the ignored
      `scratch/samseg_bench/`. The project checks cover source formatting. Timings run separately.
-     The Phase 5A candidates for CUDA `accumulate_samseg` live there too: `candidates.cu`
+     The Phase 5A and 5A.1 candidates for CUDA `accumulate_samseg` live there too: `candidates.cu`
      (entry points, the raster-based candidates and ablations of K3), `fused.cuh` (the fused
      traversals), `fast_row_span.hpp` (a row solver without 64-bit divisions) and
-     `candidates_common.cuh`, driven by `candidates.py` and `bench_candidates.py`. They include
-     the library's private `k3_launchers.cuh` and are not part of the library.
+     `candidates_common.cuh` (inputs in both channel layouts), driven by `candidates.py` and
+     `bench_candidates.py`. `solver_check.hpp` compares that solver with `row_span` on random rows,
+     on the device (`solver_check.cu`) and on the host (`solver_check_cpu.cpp`). The candidates
+     include the library's private `k3_launchers.cuh`. None of this is part of the library.
    - The [C++ example](../examples/cpp/main.cpp) consumes the installed package in both
      builds. On 1D–3D Kuhn cubes it checks exactly-once ownership and CPU ops 7–11 using
      a two-channel affine field (`float`, channels last). It instantiates op 12 with a

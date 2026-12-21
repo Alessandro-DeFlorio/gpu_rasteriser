@@ -1,7 +1,7 @@
-// Phase 5A candidates for CUDA accumulate_samseg (ADR 0018, brief I5). Every candidate is a
-// complete operation: skipped simplices, the data term, moments (S, 4, 3) in T and the cost
-// as a host double with the evidence test. setup_simplices and vertex_grad are the public
-// ops, called by the driver (bench_candidates.py). Benchmark code, not library code.
+// Phase 5A and 5A.1 candidates for CUDA accumulate_samseg (ADR 0018, brief I5). Every candidate is
+// a complete operation: skipped simplices, the data term, moments (S, 4, 3) in T and the cost as a
+// host double with the evidence test. setup_simplices and vertex_grad are the public ops, called by
+// the driver (bench_candidates.py). Benchmark code, not library code.
 //
 // Build: see build.sh.
 #include "candidates_common.cuh"
@@ -79,11 +79,11 @@ enum class Scatter { atomics, sink, none };
 
 // One voxel of a stored raster: the reduced kernel of the first experiment with the CPU
 // formula, the evidence test and a double cost reduction.
-template <Real T, Real Z, Scatter Mode, bool Channels>
+template <Real T, Real Z, ChannelLayout Layout, Scatter Mode, bool Channels>
 struct ReducedVoxel {
   const int32_t* simplex_id;
   const T* bary;
-  CostData<T, Z> data;
+  CostData<T, Z, Layout> data;
   int64_t num_voxels;
   double* sums;  // (S, 4, 3), zeroed
   double* cost_slots;
@@ -95,9 +95,8 @@ struct ReducedVoxel {
       if (owner >= 0 && data.selected(i)) {
         const T* alpha[corners];
         alpha_rows(data, owner, alpha);
-        T l[corners];
-        corner_likelihoods(data.likelihoods + i * data.num_channels, alpha,
-                           Channels ? data.num_channels : 1, l);
+        T l[corners] = {};
+        add_classes(data, i, alpha, 0, Channels ? data.num_channels : 1, l);
         const auto weights = tetvox::reconstruct_barycentrics<T, dim>(bary + i * dim);
         const VoxelTerm<Z> term = voxel_term(l, weights, data.floor);
         cost = term.cost;
@@ -151,8 +150,8 @@ struct RowRaster {
 // R and M: a raster into temporaries, then one thread per voxel. Skipped simplices are
 // rejected before the raster launches: a folded trial can make two simplices claim one voxel,
 // and K3's ordinary stores would then race (ADR 0014).
-template <Real T, Real Z, class Raster = ShippedRaster, Scatter Mode = Scatter::atomics,
-          bool Channels = true, bool CheckSkipped = true>
+template <Real T, Real Z, ChannelLayout Layout = ChannelLayout::last, class Raster = ShippedRaster,
+          Scatter Mode = Scatter::atomics, bool Channels = true, bool CheckSkipped = true>
 double accumulate_raster(const SamsegCall& call, StageTimes* times) {
   const auto stream = static_cast<cudaStream_t>(call.stream);
   T* const moments = static_cast<T*>(call.moments);
@@ -173,11 +172,11 @@ double accumulate_raster(const SamsegCall& call, StageTimes* times) {
   const DoubleSums<T> sums(moments, size, stream);
   const CostSlots cost(stream);
   stages.mark();
-  gpu::for_each_thread(
-      voxels,
-      ReducedVoxel<T, Z, Mode, Channels>{simplex_id.get(), bary.get(), CostData<T, Z>(call), voxels,
-                                         sums.get(), cost.get()},
-      stream);
+  gpu::for_each_thread(voxels,
+                       ReducedVoxel<T, Z, Layout, Mode, Channels>{simplex_id.get(), bary.get(),
+                                                                  CostData<T, Z, Layout>(call),
+                                                                  voxels, sums.get(), cost.get()},
+                       stream);
   stages.mark();
   sums.narrow();
   stages.mark();
@@ -188,25 +187,29 @@ double accumulate_raster(const SamsegCall& call, StageTimes* times) {
 
 // ---- F: the cost inside the traversal --------------------------------------------------------
 
-template <Real T, Real Z>
-FusedJob<T, Z> fused_job(const SamsegCall& call, double* sums, double* cost_slots, double* counts) {
-  return {setup_of<T>(call),    gpu::to_extents(shape_of(call)),
-          CostData<T, Z>(call), sums,
-          cost_slots,           counts};
+template <class Data>
+FusedJob<Data> fused_job(const SamsegCall& call, double* sums, double* cost_slots, double* counts) {
+  return {setup_of<typename Data::Input>(call),
+          gpu::to_extents(shape_of(call)),
+          Data(call),
+          sums,
+          cost_slots,
+          counts};
 }
 
 // F1: K3 with the cost as its row procedure.
-template <Real T, Real Z, Solver Solve, Flush When>
+template <Solver Solve, Flush When>
 struct RowFusion {
-  static void launch(const FusedJob<T, Z>& job, cudaStream_t stream) {
-    launch_rows(FusedRows<T, Z, Solve, When>{job}, job.s.num_simplices, stream);
+  template <class Job>
+  static void launch(const Job& job, cudaStream_t stream) {
+    launch_rows(FusedRows<Job, Solve, When>{job}, job.s.num_simplices, stream);
   }
 };
 
 // The launch of K3 (ADR 0013) for a kernel with its signature.
-template <class Kernel, Real T, Real Z>
-void launch_batches(Kernel kernel, int threads, int batch_simplices, const FusedJob<T, Z>& job,
-                    cudaStream_t stream) {
+template <class Job>
+void launch_batches(void (*kernel)(Job, unsigned long long*, int), int threads, int batch_simplices,
+                    const Job& job, cudaStream_t stream) {
   const int64_t capacity = gpu::resident_blocks(kernel, threads);
   const int batch = static_cast<int>(gpu::max64(
       1,
@@ -219,23 +222,13 @@ void launch_batches(Kernel kernel, int threads, int batch_simplices, const Fused
 }
 
 // F2: persistent lanes.
-template <Real T, Real Z, Solver Solve, int Threads, int BatchSimplices, int RowChunk, bool Sync,
+template <Solver Solve, int Threads, int BatchSimplices, int RowChunk, bool Sync,
           bool Counting = false>
 struct LaneFusion {
-  static void launch(const FusedJob<T, Z>& job, cudaStream_t stream) {
-    launch_batches(fused_kernel<T, Z, Solve, Threads, BatchSimplices, RowChunk, Sync, Counting>,
+  template <class Job>
+  static void launch(const Job& job, cudaStream_t stream) {
+    launch_batches(fused_kernel<Job, Solve, Threads, BatchSimplices, RowChunk, Sync, Counting>,
                    Threads, BatchSimplices, job, stream);
-  }
-};
-
-// F3: rows first, then voxels in equal shares.
-template <Real T, Real Z, Solver Solve, int Threads, int BatchSimplices, int RowsPerLane, int Held,
-          bool Counting = false, Part Parts = Part::all>
-struct QueueFusion {
-  static void launch(const FusedJob<T, Z>& job, cudaStream_t stream) {
-    launch_batches(
-        queued_kernel<T, Z, Solve, Threads, BatchSimplices, RowsPerLane, Held, Counting, Parts>,
-        Threads, BatchSimplices, job, stream);
   }
 };
 
@@ -245,22 +238,101 @@ inline constexpr int queue_threads = 128;
 inline constexpr int queue_batch = 64;
 inline constexpr int queue_rows_per_lane = 16;
 
-// F: F3 while a lane can hold the alpha rows, F1 with per-row sums for more classes.
-template <Real T, Real Z>
-struct ClassFusion {
-  static void launch(const FusedJob<T, Z>& job, cudaStream_t stream) {
-    if (job.data.num_channels <= held_channels) {
-      QueueFusion<T, Z, Solver::fast, queue_threads, queue_batch, queue_rows_per_lane,
-                  held_channels>::launch(job, stream);
+// Registers, bytes of local memory (stack and spills) and of shared memory per block, and
+// blocks a multiprocessor keeps resident.
+inline constexpr int num_resources = 4;
+
+template <class Kernel>
+void kernel_resources(Kernel kernel, int threads, double* out) {
+  cudaFuncAttributes attributes{};
+  gpu::check(cudaFuncGetAttributes(&attributes, kernel));
+  int blocks = 0;
+  gpu::check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, 0));
+  out[0] = attributes.numRegs;
+  out[1] = static_cast<double>(attributes.localSizeBytes);
+  out[2] = static_cast<double>(attributes.sharedSizeBytes);
+  out[3] = blocks;
+}
+
+// F3: rows first, then voxels in equal shares.
+template <Solver Solve, int Threads, int BatchSimplices, int RowsPerLane, int Held,
+          Excess Beyond = Excess::branch, class Span = int32_t, int Padding = 0,
+          bool Counting = false, Part Parts = Part::all>
+struct QueueFusion {
+  template <class Job>
+  static void launch(const Job& job, cudaStream_t stream) {
+    launch_batches(queued_kernel<Job, Solve, Threads, BatchSimplices, RowsPerLane, Held, Beyond,
+                                 Span, Padding, Counting, Parts>,
+                   Threads, BatchSimplices, job, stream);
+  }
+  template <class Job>
+  static void resources(double* out) {
+    kernel_resources(queued_kernel<Job, Solve, Threads, BatchSimplices, RowsPerLane, Held, Beyond,
+                                   Span, Padding, Counting, Parts>,
+                     Threads, out);
+  }
+};
+
+// F3 with the measured sizes: which alphas a lane holds and how it stores the row spans.
+template <int Held, Excess Beyond, class Span = int32_t, int Padding = 0>
+using HeldFusion = QueueFusion<Solver::fast, queue_threads, queue_batch, queue_rows_per_lane, Held,
+                               Beyond, Span, Padding>;
+
+// 32-bit spans, for every grid.
+template <int Held, Excess Beyond>
+struct LongSpans : HeldFusion<Held, Beyond> {};
+
+// 16-bit spans, or 32-bit ones on a grid whose rows are too long for them.
+template <int Held, Excess Beyond>
+struct ShortSpans {
+  template <class Job>
+  static void launch(const Job& job, cudaStream_t stream) {
+    if (job.shape[dim - 1] <= UINT16_MAX) {
+      HeldFusion<Held, Beyond, uint16_t>::launch(job, stream);
     } else {
-      RowFusion<T, Z, Solver::fast, Flush::row>::launch(job, stream);
+      HeldFusion<Held, Beyond>::launch(job, stream);
+    }
+  }
+  template <class Job>
+  static void resources(double* out) {
+    HeldFusion<Held, Beyond, uint16_t>::template resources<Job>(out);
+  }
+};
+
+// F3 with a kernel chosen at launch: up to Held classes one that holds every alpha, beyond
+// that one that holds none. Neither has the other's code or registers.
+template <int Held, template <int, Excess> class Spans>
+struct SelectedFusion {
+  template <class Job>
+  static void launch(const Job& job, cudaStream_t stream) {
+    if (job.data.num_channels <= Held) {
+      Spans<Held, Excess::none>::launch(job, stream);
+    } else {
+      Spans<0, Excess::memory>::launch(job, stream);
+    }
+  }
+  template <class Job>
+  static void resources(double* out) {
+    Spans<Held, Excess::none>::template resources<Job>(out);
+  }
+};
+
+// F: F3 while a lane can hold the alpha rows, F1 with per-row sums for more classes.
+struct ClassFusion {
+  template <class Job>
+  static void launch(const Job& job, cudaStream_t stream) {
+    if (job.data.num_channels <= held_channels) {
+      HeldFusion<held_channels, Excess::branch>::launch(job, stream);
+    } else {
+      RowFusion<Solver::fast, Flush::row>::launch(job, stream);
     }
   }
 };
 
-// A fused candidate: one traversal that leaves double sums and the cost slots. `counts`
-// receives num_counts values from a counting build.
-template <Real T, Real Z, class Fusion>
+// A fused candidate: one traversal that leaves double sums and the cost slots. It also runs on
+// an empty grid, where every simplex has no rows, because counting the rows is what detects a
+// skipped simplex. `counts` receives num_counts values from a counting build.
+template <Real T, Real Z, ChannelLayout Layout, class Fusion, Reads Read = Reads::all>
 double accumulate_fused(const SamsegCall& call, StageTimes* times, double* counts = nullptr) {
   const auto stream = static_cast<cudaStream_t>(call.stream);
   Stages stages(times, stream);
@@ -269,8 +341,10 @@ double accumulate_fused(const SamsegCall& call, StageTimes* times, double* count
   const gpu::Temporary<double> device_counts(num_counts, stream);
   gpu::fill_bytes(device_counts.get(), num_counts, gpu::zero_byte, stream);
   stages.mark();
-  if (call.num_simplices > 0 && voxels_of(call) > 0) {
-    Fusion::launch(fused_job<T, Z>(call, sums.get(), cost.get(), device_counts.get()), stream);
+  if (call.num_simplices > 0) {
+    Fusion::launch(
+        fused_job<CostData<T, Z, Layout, Read>>(call, sums.get(), cost.get(), device_counts.get()),
+        stream);
   }
   stages.mark();
   sums.narrow();
@@ -409,20 +483,30 @@ double guarded(const Call& call) {
 }  // namespace
 }  // namespace candidates
 
+using candidates::ChannelLayout;
+using candidates::Excess;
 using candidates::Flush;
+using candidates::HeldFusion;
 using candidates::LaneFusion;
+using candidates::LongSpans;
 using candidates::Part;
 using candidates::QueueFusion;
+using candidates::Reads;
 using candidates::RowFusion;
 using candidates::RowRaster;
 using candidates::SamsegCall;
 using candidates::Scatter;
+using candidates::SelectedFusion;
 using candidates::ShippedRaster;
+using candidates::ShortSpans;
 using candidates::Solver;
 using candidates::StageTimes;
 using candidates::Traversal;
 
 // ---- C entry points (ctypes) ----------------------------------------------------------------
+
+inline constexpr ChannelLayout last = ChannelLayout::last;
+inline constexpr ChannelLayout first = ChannelLayout::first;
 
 #define CANDIDATE(NAME, ...)                                                           \
   extern "C" double candidate_##NAME(const SamsegCall* call, StageTimes* times) {      \
@@ -435,28 +519,33 @@ CANDIDATE(R_zd, accumulate_raster<float, double>)
 CANDIDATE(R_f64, accumulate_raster<double, double>)
 // Ablations of R, not valid operations.
 CANDIDATE(R_no_skip_check,
-          accumulate_raster<float, float, ShippedRaster, Scatter::atomics, true, false>)
-CANDIDATE(R_sink, accumulate_raster<float, float, ShippedRaster, Scatter::sink>)
-CANDIDATE(R_no_products, accumulate_raster<float, float, ShippedRaster, Scatter::none>)
-CANDIDATE(R_one_channel, accumulate_raster<float, float, ShippedRaster, Scatter::atomics, false>)
-CANDIDATE(R_one_channel_sink, accumulate_raster<float, float, ShippedRaster, Scatter::sink, false>)
+          accumulate_raster<float, float, last, ShippedRaster, Scatter::atomics, true, false>)
+CANDIDATE(R_sink, accumulate_raster<float, float, last, ShippedRaster, Scatter::sink>)
+CANDIDATE(R_no_products, accumulate_raster<float, float, last, ShippedRaster, Scatter::none>)
+CANDIDATE(R_one_channel,
+          accumulate_raster<float, float, last, ShippedRaster, Scatter::atomics, false>)
+CANDIDATE(R_one_channel_sink,
+          accumulate_raster<float, float, last, ShippedRaster, Scatter::sink, false>)
 // R with the fast row solver and no clearing of the weights.
-CANDIDATE(R_fast, accumulate_raster<float, float, RowRaster<Solver::fast, false>>)
+CANDIDATE(R_fast, accumulate_raster<float, float, last, RowRaster<Solver::fast, false>>)
 // M: the raster skips voxels outside the mask.
-CANDIDATE(M, accumulate_raster<float, float, RowRaster<Solver::exact, true>>)
-CANDIDATE(M_fast, accumulate_raster<float, float, RowRaster<Solver::fast, true>>)
+CANDIDATE(M, accumulate_raster<float, float, last, RowRaster<Solver::exact, true>>)
+CANDIDATE(M_fast, accumulate_raster<float, float, last, RowRaster<Solver::fast, true>>)
+// Likelihoods (C, X, Y, Z).
+CANDIDATE(R_first, accumulate_raster<float, float, first>)
+CANDIDATE(R_fast_first, accumulate_raster<float, float, first, RowRaster<Solver::fast, false>>)
 
 // F1: the cost as K3's row procedure.
-CANDIDATE(F1, accumulate_fused<float, float, RowFusion<float, float, Solver::exact, Flush::voxel>>)
-CANDIDATE(F1_fast,
-          accumulate_fused<float, float, RowFusion<float, float, Solver::fast, Flush::voxel>>)
-CANDIDATE(F1_row, accumulate_fused<float, float, RowFusion<float, float, Solver::fast, Flush::row>>)
+CANDIDATE(F1, accumulate_fused<float, float, last, RowFusion<Solver::exact, Flush::voxel>>)
+CANDIDATE(F1_fast, accumulate_fused<float, float, last, RowFusion<Solver::fast, Flush::voxel>>)
+CANDIDATE(F1_row, accumulate_fused<float, float, last, RowFusion<Solver::fast, Flush::row>>)
+CANDIDATE(F1_row_first, accumulate_fused<float, float, first, RowFusion<Solver::fast, Flush::row>>)
 
 // F2: persistent lanes without and with the warp vote (128 threads, 64 simplices per batch;
 // the name gives the rows per claim).
-#define F2_CANDIDATE(NAME, CHUNK, SYNC)          \
-  CANDIDATE(NAME, accumulate_fused<float, float, \
-                                   LaneFusion<float, float, Solver::fast, 128, 64, CHUNK, SYNC>>)
+#define F2_CANDIDATE(NAME, CHUNK, SYNC) \
+  CANDIDATE(NAME,                       \
+            accumulate_fused<float, float, last, LaneFusion<Solver::fast, 128, 64, CHUNK, SYNC>>)
 
 F2_CANDIDATE(F2, 4, false)
 F2_CANDIDATE(F2_sync, 4, true)
@@ -466,13 +555,10 @@ F2_CANDIDATE(F2_sync_c16, 16, true)
 // F3: rows first, then voxels in equal shares. The name gives threads per block, simplices
 // per batch and rows per lane and round where they differ from 128, 64 and 16.
 #define F3_CANDIDATE(NAME, T, Z, SOLVE, THREADS, BATCH, ROWS, HELD) \
-  CANDIDATE(NAME, accumulate_fused<T, Z, QueueFusion<T, Z, SOLVE, THREADS, BATCH, ROWS, HELD>>)
+  CANDIDATE(NAME, accumulate_fused<T, Z, last, QueueFusion<SOLVE, THREADS, BATCH, ROWS, HELD>>)
 
-F3_CANDIDATE(F3, float, float, Solver::fast, 128, 64, 16, 8)
-F3_CANDIDATE(F3_h0, float, float, Solver::fast, 128, 64, 16, 0)
 F3_CANDIDATE(F3_exact, float, float, Solver::exact, 128, 64, 16, 8)
 F3_CANDIDATE(F3_zd, float, double, Solver::fast, 128, 64, 16, 8)
-F3_CANDIDATE(F3_f64, double, double, Solver::fast, 128, 64, 16, 8)
 // Other sizes of F3: rows per lane and round, simplices per batch, threads per block.
 F3_CANDIDATE(F3_r8, float, float, Solver::fast, 128, 64, 8, 8)
 F3_CANDIDATE(F3_r32, float, float, Solver::fast, 128, 64, 32, 8)
@@ -481,22 +567,77 @@ F3_CANDIDATE(F3_b256, float, float, Solver::fast, 128, 256, 16, 8)
 F3_CANDIDATE(F3_t64, float, float, Solver::fast, 64, 64, 16, 8)
 F3_CANDIDATE(F3_t256, float, float, Solver::fast, 256, 64, 16, 8)
 // Ablations of F3, not valid operations.
-#define F3_PART(NAME, PART)          \
-  CANDIDATE(                         \
-      NAME,                          \
-      accumulate_fused<float, float, \
-                       QueueFusion<float, float, Solver::fast, 128, 64, 16, 8, false, PART>>)
+#define F3_PART(NAME, PART)   \
+  CANDIDATE(                  \
+      NAME,                   \
+      accumulate_fused<       \
+          float, float, last, \
+          QueueFusion<Solver::fast, 128, 64, 16, 8, Excess::branch, int32_t, 0, false, PART>>)
 F3_PART(F3_rows, Part::rows)
 F3_PART(F3_walk, Part::walk)
 F3_PART(F3_loads, Part::loads)
 F3_PART(F3_cost, Part::cost)
 
 // F: F3 up to held_channels classes, F1_row beyond.
-CANDIDATE(F, accumulate_fused<float, float, candidates::ClassFusion<float, float>>)
-CANDIDATE(F_zd, accumulate_fused<float, double, candidates::ClassFusion<float, double>>)
-CANDIDATE(F_f64, accumulate_fused<double, double, candidates::ClassFusion<double, double>>)
-CANDIDATE(R_fast_f64, accumulate_raster<double, double, RowRaster<Solver::fast, false>>)
-CANDIDATE(R_fast_zd, accumulate_raster<float, double, RowRaster<Solver::fast, false>>)
+CANDIDATE(F, accumulate_fused<float, float, last, candidates::ClassFusion>)
+CANDIDATE(F_zd, accumulate_fused<float, double, last, candidates::ClassFusion>)
+CANDIDATE(F_f64, accumulate_fused<double, double, last, candidates::ClassFusion>)
+CANDIDATE(R_fast_f64, accumulate_raster<double, double, last, RowRaster<Solver::fast, false>>)
+CANDIDATE(R_fast_zd, accumulate_raster<float, double, last, RowRaster<Solver::fast, false>>)
+CANDIDATE(R_fast_first_f64,
+          accumulate_raster<double, double, first, RowRaster<Solver::fast, false>>)
+
+// Phase 5A.1: F3 by likelihood layout, dtype, stored spans and the alphas a lane holds. Each also
+// reports the resources of its kernel. F3 stores 32-bit spans, F3s 16-bit ones. The suffix says
+// which alphas the lane holds, the number for how many classes:
+//   h  all of them up to that count, else none, decided inside the kernel. h0 holds none and has
+//      no such branch. F3 alone is h8, the candidate of Phase 5A.
+//   c  the same, but decided at launch between two kernels.
+//   p  those of the first classes. The others are read from memory.
+#define F3_HELD(NAME, T, LAYOUT, ...)                                   \
+  CANDIDATE(NAME, accumulate_fused<T, T, LAYOUT, __VA_ARGS__>)          \
+  extern "C" double resources_##NAME(double* out) {                     \
+    return candidates::guarded([&]() -> double {                        \
+      using Data = candidates::CostData<T, T, LAYOUT>;                  \
+      __VA_ARGS__::template resources<candidates::FusedJob<Data>>(out); \
+      return 0;                                                         \
+    });                                                                 \
+  }
+#define F3_LAYOUTS(NAME, ...)             \
+  F3_HELD(NAME, float, last, __VA_ARGS__) \
+  F3_HELD(NAME##_first, float, first, __VA_ARGS__)
+#define F3_LAYOUTS_F64(NAME, ...)                \
+  F3_HELD(NAME##_f64, double, last, __VA_ARGS__) \
+  F3_HELD(NAME##_first_f64, double, first, __VA_ARGS__)
+
+F3_LAYOUTS(F3, LongSpans<8, Excess::branch>)
+F3_LAYOUTS(F3_h0, LongSpans<0, Excess::memory>)
+F3_LAYOUTS(F3_p8, LongSpans<8, Excess::memory>)
+F3_HELD(F3_c8, float, last, SelectedFusion<8, LongSpans>)
+F3_HELD(F3_c12, float, last, SelectedFusion<12, LongSpans>)
+F3_HELD(F3_c16, float, last, SelectedFusion<16, LongSpans>)
+F3_LAYOUTS(F3s_h0, ShortSpans<0, Excess::memory>)
+F3_LAYOUTS(F3s_p8, ShortSpans<8, Excess::memory>)
+F3_LAYOUTS(F3s_c8, SelectedFusion<8, ShortSpans>)
+F3_LAYOUTS(F3s_c12, SelectedFusion<12, ShortSpans>)
+F3_HELD(F3s_c16, float, last, SelectedFusion<16, ShortSpans>)
+
+F3_LAYOUTS_F64(F3, LongSpans<8, Excess::branch>)
+F3_LAYOUTS_F64(F3_h4, LongSpans<4, Excess::branch>)
+F3_LAYOUTS_F64(F3_p4, LongSpans<4, Excess::memory>)
+F3_LAYOUTS_F64(F3_h0, LongSpans<0, Excess::memory>)
+F3_LAYOUTS_F64(F3s_p8, ShortSpans<8, Excess::memory>)
+F3_LAYOUTS_F64(F3s_p4, ShortSpans<4, Excess::memory>)
+F3_LAYOUTS_F64(F3s_h0, ShortSpans<0, Excess::memory>)
+
+// Ablations of the likelihood reads of F3 with channels first, not valid operations.
+CANDIDATE(F3_one_class_first,
+          accumulate_fused<float, float, first, LongSpans<8, Excess::branch>, Reads::one_class>)
+CANDIDATE(F3_window_first,
+          accumulate_fused<float, float, first, LongSpans<8, Excess::branch>, Reads::window>)
+// F3s_p8 with shared memory that nothing needs: 800 bytes, and what 32-bit spans would take.
+F3_LAYOUTS(F3s_pad800, HeldFusion<8, Excess::memory, uint16_t, 800>)
+F3_LAYOUTS(F3s_pad8192, HeldFusion<8, Excess::memory, uint16_t, 8192>)
 
 // The counters of a fused candidate (fused.cuh, Count) for one call, in `counts`:
 // F2 without the vote, F2 with it, F3.
@@ -506,16 +647,17 @@ extern "C" double fused_counts(const SamsegCall* call, int which, double* counts
     using candidates::QueueFusion;
     switch (which) {
       case 0:
-        return accumulate_fused<float, float,
-                                LaneFusion<float, float, Solver::fast, 128, 64, 4, false, true>>(
-            *call, nullptr, counts);
+        return accumulate_fused<float, float, last,
+                                LaneFusion<Solver::fast, 128, 64, 4, false, true>>(*call, nullptr,
+                                                                                   counts);
       case 1:
-        return accumulate_fused<float, float,
-                                LaneFusion<float, float, Solver::fast, 128, 64, 4, true, true>>(
-            *call, nullptr, counts);
+        return accumulate_fused<float, float, last,
+                                LaneFusion<Solver::fast, 128, 64, 4, true, true>>(*call, nullptr,
+                                                                                  counts);
       default:
-        return accumulate_fused<float, float,
-                                QueueFusion<float, float, Solver::fast, 128, 64, 16, 8, true>>(
+        return accumulate_fused<
+            float, float, last,
+            QueueFusion<Solver::fast, 128, 64, 16, 8, Excess::branch, int32_t, 0, true>>(
             *call, nullptr, counts);
     }
   });
@@ -576,3 +718,4 @@ extern "C" double pool_high_bytes() {
 
 extern "C" int stage_capacity() { return candidates::max_stages; }
 extern "C" int count_capacity() { return candidates::num_counts; }
+extern "C" int resource_capacity() { return candidates::num_resources; }

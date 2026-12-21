@@ -77,3 +77,7 @@ measures both. Both local shared-GMM files merge to eight classes.
 | Handling of more than eight classes | A kernel compiled without the alpha cache |
 | Alphas held in registers in float64 | Fewer than eight classes if that frees registers without losing time |
 | A finite floor that overflows `T` (1e39 with float32) becomes infinite and rejects every trial, where the CPU returns a finite cost | The same error as decision 10 |
+
+Phase 5A.1 has measured them. Its
+[results and recommendations](../knowledge/samseg-data-term-benchmark.md#recommendations-for-adr-0018)
+wait for the owner. They add one question: channels first with many classes.

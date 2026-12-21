@@ -1,6 +1,6 @@
 // Phase 5A candidates that walk the K3 rows themselves (brief I5): the mask-aware raster of
-// M and the fused traversals F1 and F2, which evaluate the cost at each owned selected voxel
-// and store no raster. Benchmark code, not library code.
+// M and the fused traversals F1, F2 and F3, which evaluate the cost at each owned selected
+// voxel and store no raster. Benchmark code, not library code.
 #pragma once
 
 #include "candidates_common.cuh"
@@ -87,25 +87,32 @@ __device__ __forceinline__ void stored_weights(const RowWalk<T>& walk, T (&store
 }
 
 // Classes whose alphas an F3 lane keeps in registers (4 per class). Covers the seven classes
-// of the real snapshot; chosen for it, not tuned. Beyond it F3 lost to R at 44 classes, so F
-// switches to F1 there (candidates.cu).
+// of the real snapshot; chosen for it, not tuned. Phase 5A.1 compares other sizes
+// (candidates.cu).
 inline constexpr int held_channels = 8;
+
+// What a lane that holds the alphas of Held classes does with more classes than that.
+enum class Excess {
+  branch,  // reads every alpha from memory, decided inside the kernel (Phase 5A's F3)
+  none,    // cannot happen: the launch chose this kernel for at most Held classes
+  memory   // reads the alphas of the classes from Held on from memory, holds the others
+};
 
 // The alpha rows of a lane's current simplex. In F2 and F3 every lane of a warp is on another
 // simplex, so each lane's load of an alpha is a memory access of its own, 4 C of them per
-// voxel. With Held > 0 and at most Held classes the lane keeps the four rows in registers
-// instead and loads them once per simplex.
+// voxel. With Held > 0 the lane keeps the rows of up to Held classes in registers instead and
+// loads them once per simplex.
 template <Real T, int Held>
 struct LaneAlphas {
   const T* row[corners];
   T value[corners][Held > 0 ? Held : 1];  // zero beyond the classes
 };
 
-template <Real T, Real Z, int Held>
-__device__ __forceinline__ void load_alphas(const CostData<T, Z>& data, int64_t simplex,
+template <Excess Beyond, class Data, Real T, int Held>
+__device__ __forceinline__ void load_alphas(const Data& data, int64_t simplex,
                                             LaneAlphas<T, Held>& alpha) {
   alpha_rows(data, simplex, alpha.row);
-  if (data.num_channels <= Held) {
+  if (Beyond != Excess::branch || data.num_channels <= Held) {
     for (int j = 0; j < corners; ++j) {
       for (int c = 0; c < Held; ++c) {
         alpha.value[j][c] = c < data.num_channels ? alpha.row[j][c] : T{0};
@@ -114,40 +121,44 @@ __device__ __forceinline__ void load_alphas(const CostData<T, Z>& data, int64_t 
   }
 }
 
-// corner_likelihoods with the lane's alphas. The padded terms are zero times zero, so the
-// sums are the same bits.
-template <Real T, Real Z, int Held>
-__device__ __forceinline__ void lane_likelihoods(const CostData<T, Z>& data, int64_t voxel,
+// l_j = sum_c l_c alpha_{j,c} with the lane's alphas. The classes are added in their order and
+// the padded terms are zero times zero, so every variant gives the same bits.
+template <Excess Beyond, class Data, Real T, int Held>
+__device__ __forceinline__ void lane_likelihoods(const Data& data, int64_t voxel,
                                                  const LaneAlphas<T, Held>& alpha,
                                                  T (&l)[corners]) {
-  const T* likelihood = data.likelihoods + voxel * data.num_channels;
-  if (data.num_channels > Held) {
-    corner_likelihoods(likelihood, alpha.row, data.num_channels, l);
-    return;
-  }
   for (int j = 0; j < corners; ++j) {
     l[j] = T{0};
   }
+  if (Beyond == Excess::branch && data.num_channels > Held) {
+    add_classes(data, voxel, alpha.row, 0, data.num_channels, l);
+    return;
+  }
+  const T* likelihood = data.likelihoods_at(voxel);
+  const int64_t stride = data.channel_stride();
   for (int c = 0; c < Held; ++c) {
-    const T lc = c < data.num_channels ? likelihood[c] : T{0};
+    const T lc = c < data.num_channels ? likelihood[c * stride] : T{0};
     for (int j = 0; j < corners; ++j) {
       l[j] += lc * alpha.value[j][c];
     }
+  }
+  if constexpr (Beyond == Excess::memory) {
+    add_classes(data, voxel, alpha.row, Held, data.num_channels, l);
   }
 }
 
 // Adds one selected voxel to a lane's sums: the cost, and the twelve products pi_j grad_m
 // widened before they are multiplied, as on the CPU (accumulate.hpp).
-template <Real T, Real Z, int Held, bool Moments = true>
-__device__ __forceinline__ void add_voxel(const CostData<T, Z>& data, const RowWalk<T>& walk,
+template <Excess Beyond, bool Moments = true, class Data, Real T, int Held>
+__device__ __forceinline__ void add_voxel(const Data& data, const RowWalk<T>& walk,
                                           const LaneAlphas<T, Held>& alpha, double (&moment)[width],
                                           double& cost) {
   T stored[dim];
   stored_weights(walk, stored);
   const auto weights = tetvox::reconstruct_barycentrics<T, dim>(stored);
   T l[corners];
-  lane_likelihoods(data, walk.voxel, alpha, l);
-  const VoxelTerm<Z> term = voxel_term(l, weights, data.floor);
+  lane_likelihoods<Beyond>(data, walk.voxel, alpha, l);
+  const auto term = voxel_term(l, weights, data.floor);
   cost += term.cost;
   if constexpr (Moments) {
     for (int j = 0; j < corners; ++j) {
@@ -192,11 +203,12 @@ __device__ __forceinline__ int64_t rows_or_reject(const SimplexSetupView<T, dim>
 }
 
 // What a fused traversal reads and writes.
-template <Real T, Real Z>
+template <class Data>
 struct FusedJob {
-  SimplexSetupView<T, dim> s;
+  using Input = typename Data::Input;
+  SimplexSetupView<Input, dim> s;
   gpu::Extents<dim> shape;
-  CostData<T, Z> data;
+  Data data;
   double* sums;  // (S, 4, 3), zeroed
   double* cost_slots;
   double* counts;  // num_counts entries, zeroed; read only when counting
@@ -210,12 +222,13 @@ enum class Flush { voxel, row };
 
 // Rows for batch_rows_kernel (candidates.cu): K3 unchanged, with the voxel loop of raster_row
 // replaced by the cost.
-template <Real T, Real Z, Solver Solve, Flush When>
+template <class Job, Solver Solve, Flush When>
 struct FusedRows {
+  using T = typename Job::Input;
   struct State {
     double cost;
   };
-  FusedJob<T, Z> job;
+  Job job;
 
   __device__ int64_t num_simplices() const { return job.s.num_simplices; }
   __device__ int64_t num_rows(int64_t t, State& state) const {
@@ -225,14 +238,14 @@ struct FusedRows {
     RowWalk<T> walk;
     start_row<Solve>(gpu::load_record(job.s, t), job.shape, row, walk);
     LaneAlphas<T, 0> alpha;
-    load_alphas(job.data, t, alpha);
+    load_alphas<Excess::memory>(job.data, t, alpha);
     double moment[width] = {};
     bool pending = false;
     for (; walk.voxel < walk.end; next_voxel(walk)) {
       if (!job.data.selected(walk.voxel)) {
         continue;
       }
-      add_voxel(job.data, walk, alpha, moment, state.cost);
+      add_voxel<Excess::memory>(job.data, walk, alpha, moment, state.cost);
       if constexpr (When == Flush::voxel) {
         flush_moments(moment, job.sums, t);
       } else {
@@ -304,9 +317,10 @@ struct LaneCounts {
 // Without Sync nothing makes the lanes of a warp meet at the voxel block, and they do not:
 // the hardware runs it for whichever lanes arrive (7 of 32 on the real snapshot). With Sync a
 // warp vote before the block makes every lane wait there for the slowest search.
-template <Real T, Real Z, Solver Solve, int Threads, int BatchSimplices, int RowChunk, bool Sync,
+template <class Job, Solver Solve, int Threads, int BatchSimplices, int RowChunk, bool Sync,
           bool Counting>
-__global__ void fused_kernel(FusedJob<T, Z> job, unsigned long long* next_simplex, int batch) {
+__global__ void fused_kernel(Job job, unsigned long long* next_simplex, int batch) {
+  using T = typename Job::Input;
   __shared__ int64_t taken;
   __shared__ int64_t row_offsets[BatchSimplices + 1];
   __shared__ unsigned long long next_row;
@@ -389,7 +403,7 @@ __global__ void fused_kernel(FusedJob<T, Z> job, unsigned long long* next_simple
             pending = false;
           }
           simplex = t;
-          load_alphas(job.data, t, alpha);
+          load_alphas<Excess::memory>(job.data, t, alpha);
         }
         counts.add(count_rows);
         counts.add_step(count_row_steps);
@@ -409,7 +423,7 @@ __global__ void fused_kernel(FusedJob<T, Z> job, unsigned long long* next_simple
       if (found) {
         counts.add(count_selected);
         counts.add_step(count_voxel_steps);
-        add_voxel(job.data, walk, alpha, moment, cost);
+        add_voxel<Excess::memory>(job.data, walk, alpha, moment, cost);
         pending = true;
         next_voxel(walk);
       }
@@ -461,16 +475,29 @@ __device__ __forceinline__ void start_row_at(const SimplexRecord<T, dim>& rec,
 //
 // Nothing is written per voxel, so two simplices claiming one voxel cannot race (ADR 0014):
 // both add their terms.
-// Precondition: a grid row holds fewer than 2^31 voxels.
-template <Real T, Real Z, Solver Solve, int Threads, int BatchSimplices, int RowsPerLane, int Held,
-          bool Counting, Part Parts>
-__global__ void queued_kernel(FusedJob<T, Z> job, unsigned long long* next_simplex, int batch) {
+//
+// The spans take most of the block's shared memory, which the hardware takes from the L1 cache
+// of the multiprocessor in coarse steps. With 32-bit spans the likelihoods and alphas no longer
+// fit in what is left (docs/knowledge/samseg-data-term-benchmark.md, Phase 5A.1), hence the
+// choice of Span. Padding adds shared memory that nothing needs, for that ablation.
+// Precondition: an index along a grid row and the length of a row fit in Span.
+template <class Job, Solver Solve, int Threads, int BatchSimplices, int RowsPerLane, int Held,
+          Excess Beyond, class Span, int Padding, bool Counting, Part Parts>
+__global__ void queued_kernel(Job job, unsigned long long* next_simplex, int batch) {
+  using T = typename Job::Input;
   constexpr int capacity = Threads * RowsPerLane;
   __shared__ int64_t taken;
   __shared__ int64_t row_offsets[BatchSimplices + 1];
-  __shared__ int32_t span_first[capacity];  // last-axis index of the row's first selected voxel
-  __shared__ int32_t span_count[capacity];  // the row's selected voxels
+  __shared__ Span span_first[capacity];  // last-axis index of the row's first selected voxel
+  __shared__ Span span_count[capacity];  // the row's selected voxels
   __shared__ int64_t lane_offsets[Threads + 1];  // selected voxels before each lane's rows
+  if constexpr (Padding > 0) {
+    __shared__ char padding[Padding];
+    padding[threadIdx.x] = static_cast<char>(batch);
+    if (padding[(threadIdx.x + 1) % Padding] != 0 && batch < 0) {  // never true
+      return;
+    }
+  }
   double moment[width] = {};
   double cost = 0;
   int64_t simplex = -1;  // the simplex of `moment` and `alpha`
@@ -542,8 +569,8 @@ __global__ void queued_kernel(FusedJob<T, Z> job, unsigned long long* next_simpl
             }
           }
         }
-        span_first[k] = static_cast<int32_t>(first_selected);
-        span_count[k] = static_cast<int32_t>(count);
+        span_first[k] = static_cast<Span>(first_selected);
+        span_count[k] = static_cast<Span>(count);
         selected += count;
         if (count > 0) {
           counts.add(count_filled_rows);
@@ -611,7 +638,7 @@ __global__ void queued_kernel(FusedJob<T, Z> job, unsigned long long* next_simpl
                 pending = false;
               }
               simplex = t;
-              load_alphas(job.data, t, alpha);
+              load_alphas<Beyond>(job.data, t, alpha);
             }
             counts.add_step(count_row_steps);
             start_row_at(gpu::load_record(job.s, t), job.shape, row - row_offsets[entry],
@@ -632,15 +659,15 @@ __global__ void queued_kernel(FusedJob<T, Z> job, unsigned long long* next_simpl
         if (work) {
           counts.add(count_selected);
           if constexpr (Parts == Part::all) {
-            add_voxel(job.data, walk, alpha, moment, cost);
+            add_voxel<Beyond>(job.data, walk, alpha, moment, cost);
             counts.add_step(count_voxel_steps);
             pending = true;
           } else if constexpr (Parts == Part::cost) {
             double unused[width] = {};
-            add_voxel<T, Z, Held, false>(job.data, walk, alpha, unused, cost);
+            add_voxel<Beyond, false>(job.data, walk, alpha, unused, cost);
           } else if constexpr (Parts == Part::loads) {
             T l[corners];
-            lane_likelihoods(job.data, walk.voxel, alpha, l);
+            lane_likelihoods<Beyond>(job.data, walk.voxel, alpha, l);
             cost += static_cast<double>(l[0] + l[1] + l[2] + l[3]);
           } else {
             cost += static_cast<double>(walk.plane[0] ^ walk.plane[1] ^ walk.plane[2]);

@@ -28,12 +28,15 @@ inline constexpr int64_t fast_extent_limit = fast_quotient_limit - 2;
 // Integers below 2^fast_operand_bits in magnitude convert to float from two 32-bit halves.
 // Rows with a larger plane value or normal use row_span.
 inline constexpr int fast_operand_bits = 47;
+inline constexpr uint64_t fast_operand_limit = uint64_t{1} << fast_operand_bits;
 inline constexpr int float_bits = 24;  // integers a float holds exactly
 
 namespace detail {
 
+// |v| < fast_operand_limit, for every int64: the shifted value is compared unsigned, so nothing
+// overflows and everything outside wraps to a larger number.
 TETVOX_HD inline bool is_fast_operand(int64_t v) {
-  return ((v + (int64_t{1} << fast_operand_bits)) >> (fast_operand_bits + 1)) == 0;
+  return static_cast<uint64_t>(v) + (fast_operand_limit - 1) < 2 * fast_operand_limit - 1;
 }
 
 // static_cast<float>(v), same bits, for is_fast_operand(v). A conversion from a 64-bit

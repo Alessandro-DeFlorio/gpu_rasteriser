@@ -1,6 +1,6 @@
 // Shared parts of the Phase 5A candidates for CUDA accumulate_samseg (ADR 0018, brief I5):
 // the call record of the C entry points, stage timing, the per-voxel term and the cost
-// reduction. Benchmark code, not library code. D = 3 and channels last only.
+// reduction. Benchmark code, not library code. D = 3 only.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -20,6 +20,7 @@
 namespace candidates {
 
 using tetvox::Barycentrics;
+using tetvox::ChannelLayout;
 using tetvox::Real;
 using tetvox::SimplexRecord;
 using tetvox::SimplexSetupView;
@@ -35,7 +36,8 @@ inline constexpr int cost_slots = 1024;
 inline constexpr double rejected = std::numeric_limits<double>::infinity();
 
 // One call in the public argument order of ADR 0018, as ctypes passes it. Real arrays are
-// float32 or float64 according to the entry point.
+// float32 or float64, and the likelihoods (X, Y, Z, C) or (C, X, Y, Z), according to the
+// entry point.
 struct SamsegCall {
   int64_t num_simplices;
   const int64_t* normals;
@@ -135,15 +137,28 @@ inline int64_t voxels_of(const SamsegCall& call) {
   return call.shape[0] * call.shape[1] * call.shape[2];
 }
 
+// Which likelihoods the voxel code reads with channels first. The candidates read `all`. The
+// others are ablations with the same instructions, not valid operations.
+enum class Reads {
+  all,
+  one_class,  // every class from the volume of class 0: one cache sector per voxel, not C
+  window      // voxels modulo window_voxels: C sectors per voxel, but all of them stay in L2
+};
+inline constexpr int64_t window_voxels = 1 << 14;  // 448 KiB of float32 for seven classes
+
 // What every voxel kernel reads besides the geometry. Z is the type of the mixture, its
-// logarithm and the division (open question of ADR 0018): T or double.
-template <Real T, Real Z>
+// logarithm and the division: T (ADR 0018, decision 7) or double. Layout is that of the
+// likelihoods; alphas always are (N, C).
+template <Real T, Real Z, ChannelLayout Layout, Reads Read = Reads::all>
 struct CostData {
+  using Input = T;
+  using Mixture = Z;
   const int32_t* simplices;
   const T* alphas;
   const T* likelihoods;
   const uint8_t* mask;
   int64_t num_channels;
+  int64_t num_voxels;
   Z floor;
 
   explicit CostData(const SamsegCall& call)
@@ -152,21 +167,41 @@ struct CostData {
         likelihoods(static_cast<const T*>(call.likelihoods)),
         mask(call.mask),
         num_channels(call.num_channels),
+        num_voxels(voxels_of(call)),
         floor(static_cast<Z>(call.evidence_floor)) {}
 
   __device__ bool selected(int64_t voxel) const { return mask == nullptr || mask[voxel] != 0; }
+
+  // The likelihood of class c at a voxel is likelihoods_at(voxel)[c * channel_stride()], with
+  // the strides of the CPU operation (accumulate_cpu.cpp).
+  __device__ const T* likelihoods_at(int64_t voxel) const {
+    if constexpr (Layout == ChannelLayout::last) {
+      return likelihoods + voxel * num_channels;
+    } else {
+      return likelihoods + (Read == Reads::window ? voxel % window_voxels : voxel);
+    }
+  }
+  __device__ int64_t channel_stride() const {
+    if constexpr (Layout == ChannelLayout::last) {
+      return 1;
+    } else if constexpr (Read == Reads::all) {
+      return num_voxels;
+    } else {
+      return Read == Reads::window ? window_voxels : 0;
+    }
+  }
 };
 
-// l_j = sum_c l_c alpha_{j,c} for the four corners, in T (ADR 0018, decision 2).
-template <Real T>
-__device__ __forceinline__ void corner_likelihoods(const T* likelihood,
-                                                   const T* const (&alpha)[corners],
-                                                   int64_t num_channels, T (&l)[corners]) {
-  for (int j = 0; j < corners; ++j) {
-    l[j] = T{0};
-  }
-  for (int64_t c = 0; c < num_channels; ++c) {
-    const T lc = likelihood[c];
+// Adds the classes [first, end) to l_j = sum_c l_c alpha_{j,c} for the four corners, in T
+// (ADR 0018, decision 2).
+template <class Data, Real T>
+__device__ __forceinline__ void add_classes(const Data& data, int64_t voxel,
+                                            const T* const (&alpha)[corners], int64_t first,
+                                            int64_t end, T (&l)[corners]) {
+  const T* likelihood = data.likelihoods_at(voxel);
+  const int64_t stride = data.channel_stride();
+  for (int64_t c = first; c < end; ++c) {
+    const T lc = likelihood[c * stride];
     for (int j = 0; j < corners; ++j) {
       l[j] += lc * alpha[j][c];
     }
@@ -202,8 +237,8 @@ __device__ __forceinline__ VoxelTerm<Z> voxel_term(const T (&l)[corners],
 }
 
 // The four alpha rows of a simplex.
-template <Real T, Real Z>
-__device__ __forceinline__ void alpha_rows(const CostData<T, Z>& data, int64_t simplex,
+template <class Data, Real T>
+__device__ __forceinline__ void alpha_rows(const Data& data, int64_t simplex,
                                            const T* (&alpha)[corners]) {
   const int32_t* vertices = data.simplices + simplex * corners;
   for (int j = 0; j < corners; ++j) {
