@@ -47,6 +47,12 @@ level), `likelihood_image.npz` (the likelihood tensor that script saves) and
 | Mesh extent | −10.6 … 253.7 voxels, so it overhangs the grid; the largest tetrahedron spans 94 voxels along one axis |
 | tetvox raster at k = 14 | 0 skipped simplices, 5,029,023 owned voxels, 3,688,637 owned and in the mask |
 
+**The likelihood of the seventh class is not samseg's. [V]** The script assigns each Gaussian of a class
+(`=`) instead of adding it, and leaves out the mixture weights. The first six classes have one Gaussian
+and are right. The seventh has three and keeps only the last, unweighted. Every contender gets the same
+input, so the comparisons hold, but costs and mixture counts on this file are not those of samseg. The
+[moving-mesh runs](#a-moving-mesh-and-the-prototype-on-every-gpu) use the full weighted mixture instead.
+
 For the 44-class case the likelihoods are synthetic: uniform random float32 inside the mask
 (seed 0), zero outside. It is a timing and conditioning case, not real data.
 
@@ -62,9 +68,11 @@ Its prior has zero weight but still costs time. See the [CPU control](#cpu-follo
 
 ### The prototypes
 
-- **`meshing_cu`** (CUDA; `~/git/samseg_standalone/meshing_cu/serious_rast9.cu`, prebuilt
-  `libsimplex_counts.so`, called through ctypes exactly as `POC_samseg_torch/rasterisers.py`
-  does). **[V]**
+- **`meshing_cu`** (CUDA; `~/git/samseg_standalone/meshing_cu/`, prebuilt `libsimplex_counts.so`,
+  called through ctypes exactly as `POC_samseg_torch/rasterisers.py` does). **[V]**
+  - The prebuilt library was compiled from `serious_rast8.cu`, not from `serious_rast9.cu` as this
+    note said until 2026-12-23. The two differ only in the prior, and a library built from
+    `serious_rast9.cu` [runs at the same speed](#a-moving-mesh-and-the-prototype-on-every-gpu).
   - Three steps bin tetrahedra into 4 × 4 × 4-voxel cells (count, prefix offsets, assign).
   - One kernel then runs one block per cell and one thread per voxel. A masked-out voxel exits
     before any geometry. An active voxel walks its cell's list and tests each tetrahedron with
@@ -1338,8 +1346,57 @@ Most of the default memory pool in use during one data term, 1 mm → 0.5 mm: 31
 on the snapshot and 140 → 899 on the adult template. The prototype uses 48 → 52 MiB of the pool and
 keeps 246 → 872 MiB of device memory outside it **[M]**.
 
+### A moving mesh, and the prototype on every GPU
+
+Every other timing in these notes evaluates the **same vertex positions** in every round, and compares
+with `meshing_cu` on the laptop only. Neither code keeps anything between evaluations, so this should not
+matter, and it does not. Here both get the same new positions before every evaluation, untimed: a smooth
+random warp of the starting mesh, on average 3.3 voxels away from the previous one at 1 mm. The prototype
+is built from `serious_rast9.cu` with its own flags for each GPU. Float32, channels last, 25 to 60 rounds
+in random order, setup to vertex gradient, no affine and no prior **[M]**:
+
+| GPU | Case | tetvox | `meshing_cu` | tetvox / `meshing_cu` |
+|---|---|---|---|---|
+| Laptop | Real snapshot, 7, 1 mm | 6.75 / 6.99 | 12.41 / 12.96 | 0.54 |
+| Laptop | Real snapshot, 7, 0.5 mm | 29.43 / 30.27 | 58.13 / 59.47 | 0.51 |
+| Laptop | Adult template, 8, 1 mm | 9.23 / 9.88 | 17.42 / 18.81 | 0.53 |
+| Laptop | Adult template, 8, 0.5 mm | 44.17 / 45.88 | 99.48 / 100.95 | 0.44 |
+| Laptop | Adult template, 44, 1 mm | 17.39 / 18.52 | 34.13 / 37.40 | 0.51 |
+| V100 | Adult template, 8, 1 mm | 5.69 / 6.82 | 10.58 / 10.77 | 0.54 |
+| V100 | Adult template, 8, 0.5 mm | 29.26 / 30.69 | 101.50 / 102.86 | 0.29 |
+| V100 | Adult template, 44, 1 mm | 10.02 / 11.11 | 15.21 / 15.37 | 0.66 |
+| V100 | Adult template, 37, 0.5 mm | 56.06 / 57.73 | 109.87 / 110.98 | 0.51 |
+| V100 | Adult template, 44, 0.5 mm | 63.92 / 65.08 | crashes | |
+| A100 | Adult template, 8, 1 mm | 3.88 / 4.96 | 8.79 / 8.92 | 0.44 |
+| A100 | Adult template, 8, 0.5 mm | 20.02 / 20.58 | 85.27 / 86.30 | 0.23 |
+| A100 | Adult template, 44, 1 mm | 6.78 / 7.80 | 11.48 / 11.56 | 0.59 |
+| A100 | Adult template, 37, 0.5 mm | 35.32 / 37.17 | 94.86 / 95.72 | 0.37 |
+| A100 | Adult template, 44, 0.5 mm | 40.77 / 42.14 | crashes | |
+
+- **Fixed or moving makes no difference.** Three more regimes ran in each session: fixed positions, new
+  warps with the L2 cache overwritten before every call, and a descent whose next positions come from the
+  last gradient. The medians of either code stay within 2.5 % of the table in all of them.
+- The adult template has synthetic likelihoods and, because the prototype requires a mask, one of all
+  ones. tetvox gets the same mask, so its times are not those of the tables above, which have none.
+- **The prototype cannot run 44 classes at 0.5 mm.** It indexes the likelihoods with a 32-bit
+  `pixel_idx * K + k` (`serious_rast9.cu:1676`), which overflows above 2^31 − 1 elements. On both cluster
+  GPUs 37 classes (2.10e9) run and 38 (2.16e9) stop with an illegal memory access. tetvox ran 44 in a
+  session of its own. 37 classes repeated there took 55.63 ms on the V100 and 35.92 on the A100, within
+  2 % of the table, so running alone does not change its times.
+- **Agreement.** Costs agree to 1.2e−5 relative, except in some descent steps at 44 classes, 1 mm, where
+  they differ by up to 4.0e−3. In the three such steps checked, tetvox matched its CPU operation to 3e−9
+  and the prototype did not. The cause was not isolated. After a last warp tetvox matched the CPU
+  operation in every case of the table (cost 4e−9, gradient 1e−7 relative L2).
+- Gradients on the whole snapshot disagree, for the [known reason](#the-gradient-is-ill-conditioned-where-the-mixture-is-almost-zero).
+  Over voxels with a mixture of at least 1e−2 they agree to 2 to 4 % with a cosine of at least 0.999 on
+  the starting mesh and three warped ones.
+- One of the random warps inverted a tetrahedron. tetvox returned its documented infinite cost there.
+
+The scripts and logs are local (`scratch/poc/`, gitignored).
+
 ### Limits of Phase 5B
 
+- The moving meshes are random warps and a crude clamped descent, not the steps of a samseg run.
 - The likelihoods at 0.5 mm are those of 1 mm repeated, or synthetic. The timings should hold for a
   real 0.5 mm image **[I]**, since the values do not steer the kernel except through the mask.
 - 44 classes at 0.5 mm need 9.3 GiB of likelihoods and do not fit the laptop.

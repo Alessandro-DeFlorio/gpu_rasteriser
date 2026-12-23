@@ -1,7 +1,8 @@
 # 0018 — CUDA SAMSEG cost contract (Phase 5)
 
 Status: accepted (2026-12-21), implemented (2026-12-23, Phase 5B). Decisions 7–12 were added at the
-Phase 5A gate and 13–17 at the Phase 5A.1 gate, both on 2026-12-21.
+Phase 5A gate and 13–17 at the Phase 5A.1 gate, both on 2026-12-21; decision 17 was amended on
+2026-12-23 after the 0.5 mm cluster timings.
 
 Extends the fused CPU operation of [ADR 0016](0016-cpu-accumulation.md) (accepted the same
 day) to CUDA. The owner's bar is that one evaluation of the SAMSEG data term, cost and
@@ -84,5 +85,8 @@ measured both. The owner accepted its
 16. **A finite floor that overflows `T`** (1e39 with float32) raises `std::invalid_argument` in the
     CUDA operation, like the floor of decision 10. The CPU operation keeps accepting it.
 17. **Channels first with many classes is slow, and documented.** At 44 classes it takes 1.5 to 4.7
-    times as long as the raster route. A raster route for that case can be added later without a
-    change of the interface.
+    times as long as the raster route at 1 mm, and up to 5.3 times at 0.5 mm on a V100 (2 to 8 times
+    as long as channels last; amended 2026-12-23). Because likelihoods are constant across mesh
+    optimisation, callers holding `(C, X, Y, Z)` likelihoods can transpose once to channels last
+    before the loop. A raster route for that case can still be added later without a change of the
+    interface.

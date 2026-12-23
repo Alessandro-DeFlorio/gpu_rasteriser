@@ -5,9 +5,9 @@ Every agent session reads this file first and updates it last. Status: `todo` / 
 
 ## Resume here (2026-12-23)
 
-Phases 2 and 3 (`differentiable-interpolation`) are merged into `main`. Phase 5/6 continues
-on `cuda-samseg-cost`. The current priority is **speed for a complete cost and position
-gradient**, while keeping a general route for other objectives.
+Phases 2, 3 and 5 (`differentiable-interpolation`, `cuda-samseg-cost`) are merged into `main`.
+The current priority is **speed for a complete cost and position gradient**, while keeping a
+general route for other objectives.
 Measure from updated positions to the final gradient, including validation and setup.
 
 - **Available now.** For fixed alphas and a moving mesh use
@@ -80,8 +80,12 @@ Measure from updated positions to the final gradient, including validation and s
   29 ms on the laptop, against 58 for the prototype, and with the adult template and 8 classes 22 ms
   on a V100 and 16 on an A100. The candidates are removed. `49424b8` holds them. The launching session
   reviewed it in `8b5b27f` and repeated the gates and laptop timings.
-- **Next step.** The owner decides on the merge into `main` and on the upper bound in ADR 0018, decision
-  17 ([open question](#open-questions)). After that the rest of Phase 5/6 or Phase 4 ([Next](#next)).
+- **Prototype on every GPU (2026-12-23).** With a mesh that
+  [moves before every evaluation](knowledge/samseg-data-term-benchmark.md#a-moving-mesh-and-the-prototype-on-every-gpu)
+  tetvox takes 0.44 to 0.54 of the time of `meshing_cu` on the laptop, 0.29 to 0.66 on a V100 and 0.23 to
+  0.59 on an A100, with 7 to 44 classes at 1 and 0.5 mm. Earlier timings used fixed positions, which
+  changes nothing.
+- **Next step.** Continue with the rest of Phase 5/6 or Phase 4 ([Next](#next)).
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -408,10 +412,14 @@ Measure from updated positions to the final gradient, including validation and s
     channels last it beats the raster route at both sizes, 8 and 44 classes. All two-GPU tests passed
     on two V100s.
 
+- 2026-12-23 `cuda-samseg-cost` (CUDA `accumulate_samseg`, fast row solver, ADR 0018, 0.5 mm and
+  moving-mesh benchmarks) merged into `main` (fast-forward) and pushed. Independent audit verified
+  the implementation, tests and benchmarks; `scripts/check.sh` passed 1,116 tests with twelve
+  two-GPU skips before the merge.
+
 ## In progress
 
-Phase 5B on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is done and awaits the merge into
-`main`. Phase 4 (PyTorch autograd) follows Phases 5/6.
+Phase 5B is merged into `main`. Next is the rest of Phase 5/6 or Phase 4 (PyTorch autograd).
 
 ## Next
 - todo — Rest of Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
@@ -502,9 +510,10 @@ Phase 5B on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is done 
      the reduced evaluation. Measured in Phase 5A: it loses, because reading the mask in the
      raster costs more than the stores it saves.
 - Settled 2026-12-21 in [ADR 0018](decisions/0018-cuda-samseg-cost.md): all questions of Phases 5A and
-  5A.1, including the strategy (decisions 7–17). Left for later: a raster route for channels first
-  with many classes, where it is 1.5 to 4.7 times as fast at 44 classes and 1 mm. At 0.5 mm it was
-  5.3 times as fast on a V100, so decision 17 needs a new upper bound from the owner.
+  5A.1, including the strategy (decisions 7–17). Decision 17 was amended on 2026-12-23 to include
+  the 0.5 mm cluster bound (up to 5.3 times the raster route on a V100 at 44 classes with channels
+  first), keeping the single fused kernel. Left for later if needed: a raster route for channels
+  first with many classes.
 - Phase 3D is on `main` without a recorded independent review, unlike Phases 3A–3C.
 - Settled 2026-12-21 in
   [ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21):
