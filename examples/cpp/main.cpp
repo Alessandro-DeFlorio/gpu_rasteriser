@@ -1,7 +1,7 @@
 // Minimal consumer of the installed tetvox C++ package (ADR 0004): reports the build, then
-// rasterises a Kuhn cube in 1D, 2D and 3D. Check ownership, interpolation and gradients on
-// the CPU. In a CUDA build compare the raster, interpolate the coordinate field on device and
-// compare all four gradients with the CPU.
+// rasterises a Kuhn cube in 1D, 2D and 3D. Check ownership, interpolation, gradients and the fused
+// SAMSEG cost on the CPU. In a CUDA build compare the raster, interpolate the coordinate field on
+// device, compare all four gradients with the CPU and repeat the SAMSEG cost on the device.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -70,6 +70,13 @@ constexpr int64_t side = 3;
 // Absolute tolerance for the float fields and reductions over this small cube.
 constexpr float kTol = 1e-5f;
 
+#if TETVOX_CUDA_ENABLED
+bool close(const std::vector<float>& actual, const std::vector<float>& expected) {
+  return std::equal(actual.begin(), actual.end(), expected.begin(), expected.end(),
+                    [](float a, float b) { return std::abs(a - b) <= kTol; });
+}
+#endif
+
 // The D! simplices of the Kuhn triangulation of a cube: for each order of the axes, the path from
 // vertex 0 to vertex 2^D − 1 adding one axis bit at a time. Vertex i sits at side · (bits of i).
 // Simplices with a negative determinant get their first two vertices swapped.
@@ -136,10 +143,6 @@ bool check_cuda_gradients(const DeviceRaster<D>& raster, int64_t voxels,
   check(cudaStreamSynchronize(stream));
   check(cudaStreamDestroy(stream));
 
-  const auto close = [](const std::vector<float>& actual, const std::vector<float>& expected) {
-    return std::equal(actual.begin(), actual.end(), expected.begin(), expected.end(),
-                      [](float a, float b) { return std::abs(a - b) <= kTol; });
-  };
   const bool values_ok = close(device_values.download(), grad_values);
   const bool bary_ok = close(device_bary.download(), grad_bary);
   const bool moments_ok = close(device_moments.download(), moments);
@@ -305,6 +308,81 @@ bool check_interpolation(
   return forward_ok && values_ok && bary_ok && geometry_ok && fused_ok;
 }
 
+// The fused SAMSEG cost of two classes with probabilities p = x_0 / side and 1 - p, which the mesh
+// interpolates exactly. The likelihoods are the same at every voxel, so the mixture depends on x_0
+// alone. Compare the cost and its slope for a translation of the mesh, the sum of the vertex
+// gradients, with that formula.
+template <std::size_t D>
+bool check_samseg(
+#if TETVOX_CUDA_ENABLED
+    const DeviceRaster<D>& raster,
+#endif
+    const tetvox::SimplexSetupView<float, D>& setup,
+    const tetvox::ConnectivityView<D>& connectivity, tetvox::GridShape<D> shape,
+    const std::vector<float>& positions, const std::vector<int32_t>& simplex_id) {
+  constexpr int64_t channels = 2;
+  constexpr auto layout = tetvox::ChannelLayout::last;
+  constexpr float likelihood[channels] = {3.0f, 1.0f};
+  constexpr double evidence_floor = 1.0;
+  const auto voxels = static_cast<int64_t>(simplex_id.size());
+  std::vector<float> alphas, likelihoods;
+  for (int64_t v = 0; v < connectivity.num_vertices; ++v) {
+    const float p = positions[v * D] / side;
+    alphas.insert(alphas.end(), {p, 1 - p});
+  }
+  double expected_cost = 0, expected_slope = 0;
+  for (int64_t i = 0; i < voxels; ++i) {
+    likelihoods.insert(likelihoods.end(), {likelihood[0], likelihood[1]});
+    if (simplex_id[i] >= 0) {
+      const double p = static_cast<double>(i / (voxels / shape[0])) / side;
+      const double mixture = evidence_floor + likelihood[0] * p + likelihood[1] * (1 - p);
+      expected_cost -= std::log(mixture);
+      expected_slope += (likelihood[0] - likelihood[1]) / side / mixture;
+    }
+  }
+  const auto correct = [&](double cost, const std::vector<float>& grad_positions) {
+    bool ok = std::abs(cost - expected_cost) <= kTol;
+    for (std::size_t d = 0; d < D; ++d) {
+      double slope = 0;
+      for (int64_t v = 0; v < connectivity.num_vertices; ++v) {
+        slope += grad_positions[v * D + d];
+      }
+      ok &= std::abs(slope - (d == 0 ? expected_slope : 0)) <= kTol;
+    }
+    return ok;
+  };
+
+  std::vector<float> moments(setup.num_simplices * (D + 1) * D), grad_positions(positions.size());
+  const double cost =
+      tetvox::cpu::accumulate_samseg(setup, shape, connectivity, alphas.data(), likelihoods.data(),
+                                     channels, layout, nullptr, evidence_floor, moments.data());
+  tetvox::cpu::vertex_grad(setup, connectivity, moments.data(), grad_positions.data());
+  bool ok = correct(cost, grad_positions);
+  std::printf("tetvox: %zuD CPU SAMSEG cost and position gradient %s\n", D, ok ? "ok" : "FAIL");
+
+#if TETVOX_CUDA_ENABLED
+  const DeviceBuffer<float> device_alphas(alphas), device_likelihoods(likelihoods);
+  const DeviceBuffer<float> device_moments(moments.size()), device_positions(positions.size());
+  cudaStream_t stream;
+  check(cudaStreamCreate(&stream));
+  // Waits for the cost. The moments and the gradient follow in stream order.
+  const double device_cost = tetvox::cuda::accumulate_samseg(
+      raster.setup, shape, raster.connectivity, device_alphas.get(), device_likelihoods.get(),
+      channels, layout, nullptr, evidence_floor, device_moments.get(), stream);
+  tetvox::cuda::vertex_grad(raster.setup, raster.connectivity, device_moments.get(),
+                            device_positions.get(), stream);
+  check(cudaStreamSynchronize(stream));
+  check(cudaStreamDestroy(stream));
+  const auto device_grad = device_positions.download();
+  const bool device_ok = correct(device_cost, device_grad) && close(device_grad, grad_positions) &&
+                         close(device_moments.download(), moments);
+  std::printf("tetvox: %zuD CUDA SAMSEG cost and position gradient %s\n", D,
+              device_ok ? "ok" : "FAIL");
+  ok &= device_ok;
+#endif
+  return ok;
+}
+
 template <std::size_t D>
 bool rasterize_kuhn_cube() {
   const int64_t num_vertices = int64_t{1} << D;
@@ -407,12 +485,20 @@ bool rasterize_kuhn_cube() {
               static_cast<long long>(skipped.inverted),
               static_cast<long long>(skipped.outside_window), static_cast<long long>(errors));
   const tetvox::ConnectivityView<D> connectivity{simplices.data(), num_vertices, num};
+#if TETVOX_CUDA_ENABLED
+  const DeviceRaster<D> raster{device_setup, device_connectivity, ids.get(), weights.get()};
+#endif
   return skipped.inverted == 0 && skipped.outside_window == 0 && errors == 0 &&
          check_interpolation(
 #if TETVOX_CUDA_ENABLED
-             DeviceRaster<D>{device_setup, device_connectivity, ids.get(), weights.get()},
+             raster,
 #endif
-             setup, connectivity, shape, positions, simplex_id, bary);
+             setup, connectivity, shape, positions, simplex_id, bary) &&
+         check_samseg(
+#if TETVOX_CUDA_ENABLED
+             raster,
+#endif
+             setup, connectivity, shape, positions, simplex_id);
 }
 
 }  // namespace

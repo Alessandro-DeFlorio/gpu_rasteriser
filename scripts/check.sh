@@ -15,9 +15,10 @@ find csrc examples benchmarks \( -name '*.hpp' -o -name '*.cpp' -o -name '*.cu' 
 
 # C++ packaging test (ADR 0004): plain CMake build without Python, install, then build and run the
 # stand-alone consumer in examples/cpp against the installed package. Run for the default (CUDA)
-# configuration and for the CPU-only one (ADR 0008). The CUDA configuration also builds the K3
-# launcher benchmark and runs its check mode: two batch sizes against the CPU rasterize,
-# bit for bit (ADR 0010 D4, ADR 0013).
+# configuration and for the CPU-only one (ADR 0008). The CUDA configuration also builds the
+# benchmarks and runs two check modes: the K3 launcher with two batch sizes against the CPU
+# rasterize, bit for bit (ADR 0010 D4, ADR 0013), and the fast row solver of the fused SAMSEG
+# kernel against the exact one on random rows (ADR 0018, decision 11).
 cpp_package_test() {
   local cpp=$1; shift
   cmake -S . -B "$cpp/core" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/$cpp/install" "$@" >/dev/null
@@ -30,6 +31,7 @@ cpp_package_test() {
 }
 cpp_package_test build/cpp -DTETVOX_BUILD_BENCHMARKS=ON
 build/cpp/core/benchmarks/k3_launchers check
+build/cpp/core/benchmarks/accumulate check
 cpp_package_test build/cpp-cpu-only -DTETVOX_ENABLE_CUDA=OFF
 
 # Python examples (ADR 0011), headless: a smoke test that they still run.

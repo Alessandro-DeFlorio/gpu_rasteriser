@@ -8,11 +8,12 @@ checks ops 7–11 in both builds. The [independent NumPy reference](../tests/int
 lives with the tests. See the [CPU optimisation pilot](knowledge/snapping-and-interpolation-error.md#phase-2d-integration-and-cpu-optimisation-pilot)
 for registration results and full-volume timings.
 
-The [fused CPU SAMSEG path](../README.md#fit-positions-with-the-fused-cpu-samseg-cost)
-is available for moving vertices with fixed alphas. It reuses the setup and position
-gradient interfaces. Keep the explicit operations for users who need sampled fields,
+The [fused SAMSEG path](../README.md#fit-positions-with-the-fused-samseg-cost)
+is available on CPU and CUDA for moving vertices with fixed alphas. It reuses the setup and
+position gradient interfaces. Keep the explicit operations for users who need sampled fields,
 multiple losses from one raster, or gradients of the values. See
-[ADR 0016](decisions/0016-cpu-accumulation.md) for the trade-offs.
+[ADR 0016](decisions/0016-cpu-accumulation.md) and
+[ADR 0018](decisions/0018-cuda-samseg-cost.md) for the trade-offs.
 
 Phase 3A provides [forward interpolation on CUDA](../README.md#interpolate-on-cpu-or-cuda)
 and Phase 3B its [value and barycentric gradients](../README.md#compute-gradients).

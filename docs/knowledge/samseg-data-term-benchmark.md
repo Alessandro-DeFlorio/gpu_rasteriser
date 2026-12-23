@@ -20,6 +20,9 @@ and 12.0 ms for the prototype.
 [Phase 5A.1](#layouts-class-counts-and-float64-phase-5a1-measured-2026-12-21) nearly halved that
 traversal's shared memory. On the laptop it now also wins with channels first at seven and eight
 classes, and with channels last at every class count tried.
+[Phase 5B](#the-shipped-operation-phase-5b-measured-2026-12-23) ships it as CUDA
+`accumulate_samseg`: through the public Python API 7.3 ms against 13.6 ms for the prototype, and 29.3
+against 58.4 ms on the same head at 0.5 mm.
 
 Tags: **[M]** measured here, **[V]** verified by reading the cited source, **[I]** inferred.
 Every number in the timing and accuracy tables is measured; "What this means for the plan" is
@@ -386,10 +389,11 @@ differently **[I]**. The cause of the holes was not isolated.
 ## CUDA candidates for `accumulate_samseg` (Phase 5A, measured 2026-12-21)
 
 [Brief I5](../briefs/I5-cuda-samseg-cost.md), Phase 5A, for the open questions of
-[ADR 0018](../decisions/0018-cuda-samseg-cost.md). Everything here is benchmark code under
-[`benchmarks/samseg_data_term/`](../../benchmarks/samseg_data_term/) (`candidates.cu`,
-`candidates_common.cuh`, `fused.cuh`, `fast_row_span.hpp`, drivers `candidates.py` and
-`bench_candidates.py`). The library was not changed.
+[ADR 0018](../decisions/0018-cuda-samseg-cost.md). Everything here was benchmark code under
+`benchmarks/samseg_data_term/` (`candidates.cu`, `candidates_common.cuh`, `fused.cuh`,
+`fast_row_span.hpp`, drivers `candidates.py` and `bench_candidates.py`). Phase 5B removed it after the
+last comparison. Commit `49424b8` preserves it as measured
+([commands](#phase-5a-and-5a1-candidates)). The library was not changed.
 
 **Result.** A fused traversal (F3 below) is the fastest complete evaluation on the real snapshot:
 6.7 ms against 8.9 ms for the reduced kernel on the shipped raster (R) and 12.0 ms for the
@@ -1097,11 +1101,252 @@ takes 14 ms.
   are not in the repository.
 - 3D only, as in 5A.
 
+## The shipped operation (Phase 5B, measured 2026-12-23)
+
+CUDA `accumulate_samseg` is the fused traversal F3s of Phase 5A.1 in one, two and three dimensions:
+[`accumulate_kernels.cuh`](../../csrc/src/accumulate_kernels.cuh), launched from
+[`accumulate_cuda.cu`](../../csrc/src/accumulate_cuda.cu). [ADR 0018](../decisions/0018-cuda-samseg-cost.md)
+is its contract. [`bench_accumulate.py`](../../benchmarks/samseg_data_term/bench_accumulate.py) times it
+through the public Python API ([commands](#the-cuda-operation-phase-5b)).
+
+**Result.** On the real snapshot in float32 a complete evaluation takes 7.3 ms against 13.6 ms for the
+CUDA prototype in the same session, and 29.3 against 58.4 ms with half the voxel size **[M]**. It
+needs 31 MiB of pool memory at both sizes. There the moments and the gradient differ from the CPU
+operation by 6e−8 relative L2 in float32 and 6e−16 in float64. In 1D and 2D it is 2.5 to 7.0 times
+as fast as the chain of generic operations. With 44 classes and channels first a raster route would
+be faster, as [decided](../decisions/0018-cuda-samseg-cost.md) (17).
+
+**Which kernel.** Numbers are for the *shipped kernel*, the one in the library, unless they are marked
+*earlier kernel*. That was the first complete version, a few hours older. It differs in how it reads
+the classes beyond the first eight ([Loads per voxel](#loads-per-voxel)). Up to eight classes in
+float32 the two took the same time within 1 % **[M]**.
+
+**Protocol.** As in [Phase 5A](#complete-evaluations): `setup_simplices`, `accumulate_samseg` and
+`vertex_grad` with reused outputs and the cost on the host, contenders in a new random order each
+round, 1.5 s of warm-up, median / p95 in ms. On the laptop another process held an idle CUDA context
+open, so that the GPU did not suspend between programs ([why](build.md#gotchas)). One table is one
+session or, where it says so, one session per row. The clock differs between sessions: `setup_simplices`,
+which does not depend on the layout, took 0.61 ms in one and 0.81 ms in another. So do not compare
+the two layouts of a table with one session per row.
+
+### Against the candidate and the prototype
+
+One session of 150 rounds on the snapshot, laptop. The last column repeats the whole session twice.
+The candidates are those of commit `49424b8`, `F3s_p8` in float32 and `F3s_h0` in float64 **[M]**:
+
+| Case | Channels | Public | Candidate | Public / candidate, three sessions |
+|---|---|---|---|---|
+| Real snapshot, 7 classes, float32 | last | 7.31 / 8.82 | 7.30 / 9.25 | 1.001, 0.986, 0.986 |
+| Real snapshot, 7 classes, float32 | first | 7.79 / 9.07 | 7.89 / 10.47 | 0.987, 0.975, 0.974 |
+| Snapshot, 8 synthetic, float32 | last | 7.42 / 8.99 | 7.37 / 8.47 | 1.008, 1.016, 1.017 |
+| Snapshot, 8 synthetic, float32 | first | 7.90 / 10.03 | 8.06 / 10.03 | 0.981, 0.972, 0.976 |
+| Snapshot, 44 synthetic, float32 | last | 11.66 / 14.81 | 11.54 / 14.03 | 1.010, 1.010, 1.010 |
+| Snapshot, 44 synthetic, float32 | first | 26.82 / 27.65 | 27.20 / 28.27 | 0.986, 0.986, 0.985 |
+| Real snapshot, 7 classes, float64 | last | 12.12 / 14.79 | 12.44 / 15.37 | 0.975, 0.966, 0.982 |
+| Real snapshot, 7 classes, float64 | first | 12.35 / 15.21 | 12.16 / 14.58 | 1.016, 1.013, 1.003 |
+
+The prototype took 13.63 / 16.77 ms on the first case, so the public operation takes 0.536, 0.536 and
+0.534 of its time in the three sessions.
+
+### The same head at 0.5 mm
+
+The same mesh and volume on twice as many voxels per axis. Voxel centres are integers, so the vertices
+move by x′ = 2x + 0.5 on each axis, composed with the affine of the case and applied on the GPU in its
+dtype. The snapshot's likelihoods and mask are repeated 2 × 2 × 2. The adult template has synthetic
+likelihoods of the full size. Laptop, one session per row of 60 rounds in float32 and 50 in float64,
+1 mm → 0.5 mm **[M]**:
+
+| Case | Channels | Public | Ratio | Candidate | R_fast | Prototype | ns per selected voxel |
+|---|---|---|---|---|---|---|---|
+| Real snapshot, 7, float32 | last | 6.82 / 7.45 → 29.32 / 31.60 | 4.30 | 6.95 → 29.46 | 7.81 → 52.87 | 12.66 → 58.39 | 1.85 → 1.00 |
+| Real snapshot, 7, float32 | first | 8.37 / 9.43 → 38.55 / 43.02 | 4.61 | 8.28 → 38.00 | 9.19 → 55.24 | | 2.27 → 1.31 |
+| Adult template, 8, float32 | last | 8.27 / 9.08 → 38.17 / 41.69 | 4.62 | 8.22 → 38.51 | 11.81 → 85.79 | | 1.18 → 0.68 |
+| Adult template, 8, float32 | first | 10.43 / 11.84 → 53.32 / 60.40 | 5.11 | 10.22 → 52.58 | 13.56 → 87.65 | | 1.49 → 0.95 |
+| Real snapshot, 7, float64 | last | 9.81 / 10.70 → 56.41 / 60.24 | 5.75 | 9.89 → 57.17 | 13.56 → 90.90 | | 2.66 → 1.92 |
+| Real snapshot, 7, float64 | first | 11.19 / 12.27 → 64.68 / 69.74 | 5.78 | 10.75 → 64.78 | 14.82 → 92.88 | | 3.03 → 2.20 |
+| Adult template, 8, float64 | last | 15.51 / 16.89 → 107.25 / 111.96 | 6.91 | 15.82 → 105.78 | 18.23 → 139.76 | | 2.22 → 1.92 |
+| Adult template, 8, float64 | first | 16.65 / 17.87 → 119.56 / 125.83 | 7.18 | 16.70 → 121.07 | 18.95 → 138.80 | | 2.38 → 2.14 |
+
+- The snapshot has 3,688,637 selected voxels at 1 mm and 29,462,798 at 0.5 mm, the adult template
+  6,998,400 and 55,987,200.
+- **What grows.** Eight times the voxels cost 4.3 to 7.2 times as much. On the snapshot in float32,
+  channels last, the data term grows from 5.85 to 28.20 ms. The rest depends on the mesh only:
+  `setup_simplices` 0.61 → 0.61, `vertex_grad` 0.50 → 0.49, the affine on the vertices 0.09 → 0.09 and
+  the pull-back Aᵀg 0.11 → 0.11. With the last two the evaluation takes 6.99 → 29.43 ms. Rows get
+  twice as long but only about four times as many, so solving them costs less per voxel **[I]**.
+- The raster route grows faster, 6.0 to 7.7 times, since it clears and writes the whole grid.
+- In float64 with channels first, 7 classes at 1 mm, the public operation took 1.041 times as long as
+  the candidate in this session. Two sessions of 200 rounds with this case alone gave 0.990 and 0.991.
+
+### Many classes and the raster route
+
+44 synthetic classes in float32 with both layouts in one session, laptop, 60 rounds **[M]**:
+
+| Case | Public, last | R_fast, last | Public, first | R_fast, first | Public: first / last | First: public / R_fast |
+|---|---|---|---|---|---|---|
+| Snapshot | 12.30 / 18.25 | 21.45 / 37.21 | 27.12 / 29.82 | 13.53 / 21.29 | 2.20 | 2.00 |
+| Adult template | 17.69 / 22.15 | 35.26 / 44.10 | 30.78 / 37.20 | 20.83 / 28.28 | 1.74 | 1.48 |
+
+### 1D and 2D
+
+Regular Kuhn grids that cover 4,194,304 samples, 8 synthetic classes, no mask, laptop, 50 rounds, one
+session per mesh, layout and dtype. The generic chain is `setup_simplices`, `rasterize`, `interpolate`,
+the cost and its field gradient in Torch, `interpolate_vjp_bary`, `simplex_moments` and `vertex_grad`. It
+agrees with the CPU operation to 1.1e−6 relative L2 in float32 and 2.7e−15 in float64. Public
+operation, median / p95, and median of the chain **[M]**:
+
+| Mesh | float32, last | chain | float32, first | chain | float64, last | chain | float64, first | chain |
+|---|---|---|---|---|---|---|---|---|
+| 1D, 65,536 segments | 1.54 / 1.99 | 7.71 | 2.42 / 3.48 | 6.59 | 5.06 / 6.90 | 14.60 | 4.84 / 7.13 | 12.57 |
+| 1D, 4,096 segments | 1.58 / 1.70 | 11.11 | 2.41 / 2.70 | 10.01 | 4.81 / 5.20 | 20.46 | 4.28 / 4.93 | 18.89 |
+| 2D, 131,072 triangles | 2.18 / 2.32 | 9.42 | 2.43 / 2.71 | 8.27 | 6.16 / 6.66 | 18.09 | 6.33 / 6.92 | 15.73 |
+| 2D, 2,048 triangles | 1.81 / 1.87 | 10.14 | 2.71 / 2.81 | 9.21 | 5.97 / 6.55 | 17.84 | 6.27 / 6.63 | 16.12 |
+
+One simplex is handled by one block. A grid covered by a few very long segments therefore gets no
+parallelism across blocks: two segments over 2.15 billion voxels, without classes, took 3.5 s in float32
+and 14.1 s in float64 (one call each) **[M]**.
+
+### V100 and A100 (earlier kernel)
+
+One Tesla V100-PCIE-32GB and one A100-SXM4-80GB on Triton, adult template with synthetic likelihoods,
+60 rounds with 8 classes in float32 and 50 otherwise, one session per row, 1 mm → 0.5 mm. **All numbers of
+this section are from the earlier kernel.** The cluster could not be reached when the shipped one was
+ready ([recipe](build.md#cluster-checks-triton)) **[M]**:
+
+| GPU | Classes, dtype | Channels | Public | Ratio | R_fast | Public / R_fast |
+|---|---|---|---|---|---|---|
+| V100 | 8, float32 | last | 4.85 / 5.53 → 21.98 / 22.95 | 4.53 | 7.23 → 63.50 | 0.67 → 0.35 |
+| V100 | 8, float32 | first | 7.49 / 8.46 → 71.17 / 76.49 | 9.50 | 7.27 → 65.24 | 1.03 → 1.09 |
+| V100 | 8, float64 | last | 5.75 / 6.27 → 27.42 / 29.18 | 4.77 | 9.13 → 78.61 | 0.63 → 0.35 |
+| V100 | 8, float64 | first | 9.85 / 11.42 → 82.09 / 91.15 | 8.33 | 8.67 → 78.95 | 1.14 → 1.04 |
+| V100 | 44, float32 | last | 9.77 / 11.18 → 58.75 / 64.53 | 6.01 | 13.61 → 100.97 | 0.72 → 0.58 |
+| V100 | 44, float32 | first | 43.58 / 48.79 → 423.36 / 430.35 | 9.71 | 9.33 → 78.94 | 4.67 → 5.36 |
+| A100 | 8, float32 | last | 3.37 / 4.56 → 15.71 / 16.82 | 4.67 | 5.86 → 38.22 | 0.57 → 0.41 |
+| A100 | 8, float32 | first | 3.58 / 4.84 → 19.52 / 20.78 | 5.45 | 5.84 → 38.68 | 0.61 → 0.50 |
+| A100 | 8, float64 | last | 4.06 / 4.29 → 20.55 / 21.47 | 5.06 | 6.12 → 44.04 | 0.66 → 0.47 |
+| A100 | 8, float64 | first | 4.42 / 5.63 → 26.84 / 29.16 | 6.08 | 6.15 → 43.97 | 0.72 → 0.61 |
+| A100 | 44, float32 | last | 7.09 / 8.22 → 43.05 / 44.85 | 6.07 | 7.12 → 50.44 | 1.00 → 0.85 |
+| A100 | 44, float32 | first | 16.49 / 18.01 → 151.28 / 156.10 | 9.17 | 6.45 → 42.91 | 2.56 → 3.53 |
+
+- The public operation took 0.94 to 0.995 times as long as its candidate at 1 mm and 0.99 to 1.013 times
+  at 0.5 mm.
+- **Channels first gets worse on larger grids.** On the V100 it costs 8.3 to 9.7 times as much at 0.5 mm,
+  more than the eightfold voxels. In float32 it then takes 3.2 times as long as channels last with 8
+  classes and 7.2 times with 44. Against the raster route that is 1.09 and 5.4 times. ADR 0018,
+  decision 17, says 1.5 to 4.7 times at 44 classes, which was measured at 1 mm. The cause was not
+  isolated. The [ablation](#what-limited-f3) of Phase 5A.1 had tied the loss to reads that miss the L2
+  cache or to address translation, and a larger grid moves the classes of a voxel further apart **[I]**.
+- With channels last it beats the raster route in every row but one, a tie on the A100 at 44 classes
+  and 1 mm.
+
+### Loads per voxel
+
+A lane keeps the alphas of the first eight classes in registers (float32) and reads the others from
+memory, one likelihood and D + 1 alphas per class. At 44 classes in 3D that is 8 + 36 · 5 = 188 loads
+per voxel.
+
+The *earlier kernel* had the source loop, the registers and the shared memory of its candidate, and was
+still slower at 44 classes: 1.075 to 1.084 times the candidate with channels first on the adult
+template, 1.033 to 1.037 on the snapshot, and 1.007 to 1.017 with channels last (three sessions of 200
+rounds each) **[M]**.
+
+**Cause.** A lane issues instructions in order and stalls at the first one that needs a value still on
+its way. The time depends on how many groups the loads form, not on how many loads there are. In the
+device code (`cuobjdump -sass`) nvcc had unrolled the loop over the classes four times in the library
+and eight times in the candidate, and with channels first it had split each unrolled body into two
+groups. That made 19 waits per voxel in the library and 10 in the candidate. With channels last both
+had 10, which fits the smaller difference. Why nvcc chose differently is not known.
+
+**What ships.** Classes are read in chunks of one 32-byte cache sector, eight floats or four doubles
+(`classes_at_once`). The chunk's loop is unrolled completely, and the compiler then issues 37 or 38 of
+the 40 loads of a float32 chunk before the first addition, and all 20 in float64. The one to seven
+classes left over form a last chunk with every class under its own condition. Its loads become
+predicated instructions and also issue together. With 16-bit spans the kernel counts in narrower
+integer types. Without the registers this frees, the compiler does not keep a whole chunk in flight.
+At 44 classes the shipped kernel takes 0.985 to 1.010 times the candidate's time on the snapshot
+([above](#against-the-candidate-and-the-prototype)) and 0.945 (last) and 0.963 (first) on the adult
+template **[M]**.
+
+**What else was tried**, in throwaway copies of the *earlier kernel* that are not in the repository.
+Times relative to the candidate, float32, 44 classes, laptop, mostly 60 rounds. Where a variant was
+timed in several sessions the range is given. Differences below 1 to 2 % are noise **[M]**:
+
+| Variant | Adult, first | Snapshot, first | Adult, last | Snapshot, last |
+|---|---|---|---|---|
+| Earlier kernel | 1.057–1.085 | 1.013–1.063 | 0.998–1.022 | 0.996–1.025 |
+| `#pragma unroll` with 8 | 1.046–1.052 | 1.011–1.029 | 1.010–1.012 | 0.999–1.022 |
+| Narrower integers | 1.024 | 1.009 | 1.011 | 1.018 |
+| Both | 1.053 | 1.025 | 0.976 | 0.993 |
+| Both, unrolled 12 times | 1.004–1.009 | 0.987–0.998 | 0.954–0.956 | 0.968–0.976 |
+| Both, unrolled 16 times | 1.028 | 1.010 | 0.979 | 1.000 |
+| Every class under a condition, chunks of 8 | 1.039 | 1.013 | 0.988 | 1.002 |
+| Every class under a condition, chunks of 4 | 0.995 | 0.996 | 1.016 | 1.024 |
+| Whole chunks of 8, then one of 1 to 7 | 0.972–0.979 | 0.963–0.977 | 0.940–0.942 | 0.959–0.991 |
+| **The same, skipped when no class is left** (ships) | 0.975 | 0.963 | 0.941 | 0.963 |
+| Whole chunks of 8, then 4 + 2 + 1 classes | 0.956–0.978 | 0.967–0.994 | 0.939–0.952 | 0.960–0.985 |
+
+- Without the skip the adult template with 8 classes, channels first, took 5 % longer, because the
+  switched-off instructions of the last chunk still issue.
+- 4 + 2 + 1 is as good at 44 classes, but at 15 it took 0.986 to 0.995 (first) and 0.991 to 0.999
+  (last) of the candidate's time, against 0.965 and 0.954 for the shipped loop.
+- Eight doubles at once are too many: 1.038 to 1.042 (last) and 1.020 to 1.025 (first) in float64 at 44
+  classes. Four gave 0.997 and 1.006.
+- Padding a missing class with a zero alpha changed the last bits of the moments, because the compiler
+  then split the fused multiply-add.
+
+### Registers and shared memory
+
+`build/cpp/core/benchmarks/accumulate resources` prints this for the GPU it runs on. No kernel uses
+local memory. A block shares 9,752 bytes with 16-bit spans and 34,328 with the 64-bit ones that rows
+beyond 65,535 voxels need. Registers with channels last / first, and resident blocks per
+multiprocessor **[M]**:
+
+| dtype, D | Laptop, 16-bit | blocks | Laptop, 64-bit | blocks |
+|---|---|---|---|---|
+| float32, 1 | 95 / 95 | 5 | 95 / 96 | 2 |
+| float32, 2 | 144 / 148 | 3 | 158 / 156 | 2 |
+| float32, 3 | 167 / 168 | 3 | 167 / 168 | 2 |
+| float64, 1 | 72 / 72 | 7 | 72 / 80 | 2 |
+| float64, 2 | 128 / 126 | 4 | 126 / 124 | 2 |
+| float64, 3 | 158 / 166 | 3 | 156 / 164 | 2 |
+
+The *earlier kernel* had 168 / 168 registers in float32 3D and 164 / 164 in float64 on the V100, 166 / 164
+and 162 / 162 on the A100, with three blocks each. The 64-bit spans leave two on the V100 and three on the
+A100 **[M]**.
+
+### Accuracy and memory
+
+Against the CPU operation on identical arrays, 1 mm → 0.5 mm. No simplex was skipped and no voxel
+claimed twice at either size. Both layouts agree to the digits shown, except in float64, where the
+larger value is given **[M]**:
+
+| Case | Cost, relative | Moments, relative L2 | Gradient, relative L2 |
+|---|---|---|---|
+| Real snapshot, 7, float32 | 2.6e−9 → 2.6e−9 | 5.4e−8 → 4.9e−8 | 6.0e−8 → 5.0e−8 |
+| Adult template, 8, float32 | 3.7e−9 → 3.7e−9 | 3.4e−7 → 5.8e−7 | 9.7e−8 → 8.5e−8 |
+| Real snapshot, 7, float64 | 1.2e−15 → 2.2e−15 | 1.3e−16 → 6.2e−16 | 1.6e−16 → 2.7e−16 |
+| Adult template, 8, float64 | 4.1e−16 → 9.6e−16 | 1.6e−16 → 3.5e−16 | 2.6e−16 → 2.9e−16 |
+
+Most of the default memory pool in use during one data term, 1 mm → 0.5 mm: 31.0 → 31.0 MiB in float32
+(the double sums of 338,993 simplices) and 8 KiB in float64 at both sizes. R_fast needs 143 → 930 MiB
+on the snapshot and 140 → 899 on the adult template. The prototype uses 48 → 52 MiB of the pool and
+keeps 246 → 872 MiB of device memory outside it **[M]**.
+
+### Limits of Phase 5B
+
+- The likelihoods at 0.5 mm are those of 1 mm repeated, or synthetic. The timings should hold for a
+  real 0.5 mm image **[I]**, since the values do not steer the kernel except through the mask.
+- 44 classes at 0.5 mm need 9.3 GiB of likelihoods and do not fit the laptop.
+- The V100 and the A100 ran the earlier kernel only.
+- The tests with two GPUs have not run for this operation: jobs were limited to one GPU each.
+
 ## What this means for the plan
 
-These are observations for the owner's decisions, recorded as open items in the ROADMAP.
+These were observations of 2026-12-16 for the owner's decisions. Since then
+[ADR 0018](../decisions/0018-cuda-samseg-cost.md) settled items 1 and 2 for CUDA, and Phase 5B ships
+the fused traversal instead of the reduced route.
 
-1. **The reduced CUDA route meets the bar.** It is planned for Phase 6
+1. **The reduced CUDA route meets the bar.** It was planned for Phase 6
    ([R5 §D](../research/briefs/R5-interpolation-efficiency.md#d-generic-reduced-and-fused-costs)).
    The generic chain of Phase 3 does not meet it once double arithmetic or 44 classes are used.
 2. **Precision.** For this cost, float32 per-voxel arithmetic with double atomics gave the
@@ -1190,7 +1435,32 @@ The default GPU run reads the seven-class CPU reference if present. Use
 `python bench_gpu.py --channels 44` for the synthetic workload. The timing scripts
 run separately from `scripts/check.sh`.
 
+### The CUDA operation (Phase 5B)
+
+From the repository root, with nothing else on the GPU for the first four:
+
+```bash
+bench=benchmarks/samseg_data_term/bench_accumulate.py
+python $bench time snapshot7 --rounds 150     # with the prototype
+python $bench time snapshot44 --channels-first
+python $bench large snapshot7                 # 1 mm against 0.5 mm, with the stages
+python $bench time line65536 line4096 plane256 plane32   # 1D and 2D against the generic chain
+python $bench accuracy snapshot7 adult8 --fine           # against the CPU
+python $bench peak adult8                     # pool memory: one case per process
+build/cpp/core/benchmarks/accumulate resources        # registers, shared bytes, resident blocks
+build/cpp/core/benchmarks/accumulate check 67108864   # row solver, random rows per dimension
+```
+
+Cases: `snapshot<C>` and `adult<C>` for C classes (`snapshot7` is the real one), and `line<n>`, `plane<n>`
+and `cube<n>` for grids of n^D Kuhn cubes in 1D, 2D and 3D. Options: `--channels-first`, `--float64`,
+`--fine` for half the voxel size, `--rounds`. `adult<C>` needs only the adult template, the snapshot
+cases the [local inputs](#inputs). `scripts/check.sh` builds the `accumulate` program and runs its
+`check` with 2²¹ rows per dimension.
+
 ### Phase 5A and 5A.1 candidates
+
+These sources left the repository after Phase 5B. Work in a checkout of `49424b8`, for example
+`git worktree add <directory> 49424b8`.
 
 ```bash
 cd benchmarks/samseg_data_term

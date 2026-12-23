@@ -1,4 +1,6 @@
 // Asynchronous interpolation and its gradients on the caller's sampled raster (ADR 0017).
+#include <concepts>
+
 #include "interpolation_kernels.cuh"
 
 namespace tetvox::cuda {
@@ -82,20 +84,12 @@ void interpolate_vjp_values(const int32_t* simplex_id, const T* bary,
     detail::fill_bytes(grad_values, size, detail::zero_byte, stream);
     return;
   }
-  const auto scatter = [&](double* sums) {
-    detail::fill_bytes(sums, size, detail::zero_byte, stream);
+  detail::reduce_in_double(grad_values, size, stream, [&](double* sums) {
     detail::for_each(terms,
                      ScatterToVertices<T, D>{simplex_id, bary, connectivity.simplices, grad_field,
                                              num_channels, sample, sums},
                      stream);
-  };
-  if constexpr (std::same_as<T, float>) {
-    const detail::Temporary<double> sums(size, stream);
-    scatter(sums.get());
-    detail::for_each(size, NarrowSums{sums.get(), grad_values}, stream);
-  } else {
-    scatter(grad_values);
-  }
+  });
 }
 
 template <Real T, std::size_t D>

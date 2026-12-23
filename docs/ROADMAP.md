@@ -3,17 +3,18 @@
 Every agent session reads this file first and updates it last. Status: `todo` / `doing` / `done` /
 `blocked(<why>)`.
 
-## Resume here (2026-12-21)
+## Resume here (2026-12-23)
 
 Phases 2 and 3 (`differentiable-interpolation`) are merged into `main`. Phase 5/6 continues
 on `cuda-samseg-cost`. The current priority is **speed for a complete cost and position
 gradient**, while keeping a general route for other objectives.
 Measure from updated positions to the final gradient, including validation and setup.
 
-- **Available now.** CPU op 12 landed in `86b7ef5`. For fixed alphas and a moving
-  mesh use [the fused call](../README.md#fit-positions-with-the-fused-cpu-samseg-cost).
-  It beat the previous CPU prototype in float64 on the real seven-class snapshot.
-  The win came from avoiding channel fields and per-voxel moment atomics. Keep the
+- **Available now.** For fixed alphas and a moving mesh use
+  [the fused call](../README.md#fit-positions-with-the-fused-samseg-cost), on the CPU since `86b7ef5`
+  and on CUDA since Phase 5B. On the real seven-class snapshot it beats the CPU prototype in
+  float64, and on the laptop GPU a complete evaluation takes 7.3 ms against 13.6 for the CUDA
+  prototype. The win comes from avoiding channel fields and per-voxel moment atomics. Keep the
   generic ops for field reuse, Python losses and gradients of vertex values.
 - **Read before changing numerics.** [ADR 0016](decisions/0016-cpu-accumulation.md)
   records the explicit evidence floor, rejection rules and C++ cost interface.
@@ -72,9 +73,16 @@ Measure from updated positions to the final gradient, including validation and s
   channels last it also wins at every class count up to 44, except for a tie at 44 on the A100. With
   channels first and many classes the raster route is faster (1.5 to 4.7 times at 44). The two
   defects the review found are fixed, and the driver now checks the row solver on random rows.
-- **Next step.** [Phase 5B](briefs/I5-cuda-samseg-cost.md#phase-5b--ship-the-chosen-kernel) ships that
-  kernel as CUDA `accumulate_samseg`. The owner has settled everything it needs
-  ([ADR 0018](decisions/0018-cuda-samseg-cost.md)), and the brief is a complete handoff.
+- **Phase 5B built (2026-12-23).** That kernel is now CUDA `accumulate_samseg`, in 1D, 2D and 3D
+  ([ADR 0018](decisions/0018-cuda-samseg-cost.md),
+  [results](knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23),
+  [checks](knowledge/build.md#phase-5b-checks)). The same head on eight times the voxels (0.5 mm) takes
+  29 ms on the laptop, against 58 for the prototype. The candidates are removed. `49424b8` holds them.
+- **Next step.** The launching session reviewed Phase 5B and repeated its gates and laptop timings
+  (2026-12-23). Repeat its V100 and A100 timings, which are from an earlier version of the kernel
+  because the cluster could not be reached, and run its two-GPU tests
+  ([recipe](knowledge/build.md#cluster-checks-triton)). After that the rest of Phase 5/6 or Phase 4
+  ([Next](#next)).
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -383,21 +391,40 @@ Measure from updated positions to the final gradient, including validation and s
   SAMSEG cost, ADRs 0015–0017) merged into `main` (fast-forward) and pushed.
   `scripts/check.sh` passed 937 tests with ten two-GPU skips before the merge.
 
+- 2026-12-23 [Phase 5B](briefs/I5-cuda-samseg-cost.md#phase-5b--ship-the-chosen-kernel) on
+  `cuda-samseg-cost` after `8c0bab6`. CUDA `accumulate_samseg` is available from C++ and Python for
+  D = 1–3, float32 and float64, both likelihood layouts and an optional mask. It rasterises and
+  evaluates the cost in one pass and stores no raster ([ADR 0018](decisions/0018-cuda-samseg-cost.md)).
+  - [On the real snapshot](knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23)
+    in float32 a complete evaluation through Python takes 0.53–0.54 of the prototype's time in three
+    sessions, and 0.97–1.02 of the time of the measured candidates at 7, 8 and 44 classes. At 0.5 mm
+    it takes 0.50 of the prototype's time and needs 31 MiB of pool instead of 930 for the raster route.
+  - In 1D and 2D it is 2.5 to 7.0 times as fast as the generic chain. Float32 position gradients
+    differ from the CPU by at most 1e−7 relative L2, float64 ones by 3e−16.
+  - At 44 classes the first version was up to 8 % slower than its candidate. Reading the classes in
+    chunks of one cache sector [fixed that](knowledge/samseg-data-term-benchmark.md#loads-per-voxel).
+  - [Checks](knowledge/build.md#phase-5b-checks) passed 1,116 tests with twelve two-GPU skips and
+    414 tests in the serial CPU build. All sanitizer runs were clean. CPU results kept every byte.
+
 ## In progress
 
-Phases 5A and 5A.1 on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) are done.
-Phase 5B is briefed and has not started. Phase 4 (PyTorch
-autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
+Phase 5B on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is built and reviewed. The
+cluster runs with the shipped kernel remain.
+Phase 4 (PyTorch autograd) follows Phases 5/6.
 
 ## Next
-- todo — Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
-  Profile complete evaluations on CPU and CUDA using R5 (explicit reuse, masks,
-  mask-aware rasterisation, derivative selection and vertex/field layouts) and
-  compare specialised CUDA SAMSEG costs on a stored raster against fused rasterisation
-  (`accumulate<Cost>` on CUDA). Evaluate reuse across objectives and revisit a curvature
+- blocked(no route to the cluster on 2026-12-23) — Repeat the V100 and A100 timings of
+  `accumulate_samseg` with the shipped kernel, and run its tests that need two GPUs.
+- todo — Rest of Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
+  The SAMSEG data term is done on both backends (ADRs 0016 and 0018). Left are
+  a custom cost on CUDA (`accumulate<Cost>`), reuse across objectives and the open R5 items
+  (explicit reuse, derivative selection and vertex/field layouts). Revisit a curvature
   policy when needed (R2 addendum A4). Measure grouped op 10 on realistic masked
   workloads before adopting it. Keep the op 9 tree independent of sample count
   under ADR 0017.
+- todo — Move `rasterize` and `locate` to the fast row solver, which Phase 5B shipped with tests
+  (about 1.2 of 3.3 ms on the SAMSEG snapshot, same results). The owner agreed to treat this as a
+  separate item.
 - todo — Phase 4. Add optional Torch autograd over CPU and CUDA (moved after Phase 5/6 so
   underlying CUDA ops, layouts and fast paths are settled by profiling first). Exercise the
   [six optimisation experiments](interpolation-mvp.md#optimisation-experiments), including
@@ -477,10 +504,9 @@ autograd) follows Phases 5/6. CPU op 12 is available in `86b7ef5`.
      raster costs more than the stores it saves.
 - Settled 2026-12-21 in [ADR 0018](decisions/0018-cuda-samseg-cost.md): all questions of Phases 5A and
   5A.1, including the strategy (decisions 7–17). Left for later: a raster route for channels first
-  with many classes, where it is 1.5 to 4.7 times as fast at 44.
-- Move `rasterize` and `locate` to the fast row solver once Phase 5B has shipped it with tests
-  (about 1.2 of 3.3 ms on the SAMSEG snapshot, same results). The owner agreed to treat this as a
-  separate item.
+  with many classes, where it is 1.5 to 4.7 times as fast at 44 classes and 1 mm. At 0.5 mm it was
+  5.4 times as fast on a V100 (earlier kernel of Phase 5B), so decision 17 needs a new upper bound
+  from the owner.
 - Phase 3D is on `main` without a recorded independent review, unlike Phases 3A–3C.
 - Settled 2026-12-21 in
   [ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21):

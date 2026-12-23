@@ -105,7 +105,8 @@ for a nonpositive or nonfinite active mixture. It uses no likelihood floor or we
 The prototype rasterisers do add a floor to the mixture, and on real data the choice moves the
 cost by a few percent and bounds the gradient near faces
 ([measurements](samseg-data-term-benchmark.md#the-gradient-is-ill-conditioned-where-the-mixture-is-almost-zero)).
-The [fused CPU op](../decisions/0016-cpu-accumulation.md) uses the same derivative with
+The fused op ([CPU](../decisions/0016-cpu-accumulation.md),
+[CUDA](../decisions/0018-cuda-samseg-cost.md)) uses the same derivative with
 `z = evidence_floor + Σ_j π_j l_j`. The caller supplies the additive constant explicitly.
 Pass zero to match the pilot's objective.
 See the [rounding measurements](snapping-and-interpolation-error.md#4-rounding-of-the-dtype).

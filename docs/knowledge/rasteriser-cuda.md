@@ -1,4 +1,4 @@
-# The CUDA backend (2026-12-21)
+# The CUDA backend (2026-12-23)
 
 The six raster ops, [forward interpolation](#forward-interpolation), its
 [value and barycentric gradients](#interpolation-gradients) and the
@@ -12,7 +12,9 @@ ADR 0013 selects the K3 launcher and records the performance trade-offs.
 See the [Phase 3D integration report](cuda-interpolation-integration.md) for whole-step
 wall and event times, full-chain error, the three-GPU pool and layout comparisons,
 fixture-specific float64 guards and R6 controls. The measurements below describe
-the individual operations at their respective implementation phases.
+the individual operations at their respective implementation phases. The fused SAMSEG cost
+(`accumulate_samseg`, op 12) shares the launch helpers described here. Its measurements are in the
+[SAMSEG notes](samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23).
 
 ## How it is built
 - **One thread per index.** `detail::for_each` in `csrc/src/cuda_common.cuh` launches
@@ -100,6 +102,7 @@ cannot prevent the race. The prior and its choice of snapped or original geometr
 | `interpolate` | no | host metadata and overlap checks only |
 | `interpolate_vjp_values`, `interpolate_vjp_bary` | no | host metadata and overlap checks only |
 | `simplex_moments`, `vertex_grad` | no | host metadata and overlap checks only |
+| `accumulate_samseg` | yes, after queuing its kernel | the cost |
 
 An empty grid needs no work. With an empty mesh, `locate`, `rasterize` and `count_claims`
 still clear the grid. Read outputs on the same stream or synchronise before using them on
@@ -439,12 +442,13 @@ Measured while profiling the SAMSEG candidates
 ([details](samseg-data-term-benchmark.md#where-r-spends-its-time)). On the real SAMSEG
 snapshot (8.2 M rows) the K3 traversal up to the weights takes 3.31 ms on the laptop, of which
 `row_span` alone takes 2.0 ms: its four `int64` divisions per row cost 7–24 ps per lane each
-depending on the operand size. A benchmark-only solver that estimates each quotient in
+depending on the operand size. A solver that estimates each quotient in
 float32 and corrects it exactly
-([`fast_row_span.hpp`](../../benchmarks/samseg_data_term/fast_row_span.hpp)) returned the same
+([`fast_row_span.hpp`](../../csrc/src/fast_row_span.hpp)) returned the same
 span for every row of every mesh tried and brought the solve stage from 2.81 to 1.59 ms. It
-is not in the library; whether `rasterize` and `locate` should use it is an open question in
-the ROADMAP. Two general facts from the same profiling: on this GPU a kernel pays per warp
+entered the library in Phase 5B as a private header for `accumulate_samseg` only. Moving
+`rasterize` and `locate` to it is a separate item in the ROADMAP. Two general facts from the same
+profiling: on this GPU a kernel pays per warp
 instruction whatever the number of active lanes, and lanes that diverged do not meet again at
 a later block unless a warp barrier makes them.
 
@@ -646,7 +650,8 @@ of the owner's vertices.
 - A float64 call zeroes `grad_values` with `cudaMemsetAsync` and adds into it. A float32
   call takes a zeroed `Temporary<double>` of N × C elements from the default pool and
   narrows it with a second launch (`NarrowSums`), so each element is rounded once.
-  With M = 0 a nonempty output is zeroed directly and nothing is allocated.
+  With M = 0 a nonempty output is zeroed directly and nothing is allocated. Since Phase 5B
+  this is `reduce_in_double` in [cuda_common.cuh](../../csrc/src/cuda_common.cuh), shared with ops 10–12.
 - **Zero components.** A thread whose component is zero returns if π₀ is finite. π₀ is
   finite only if every stored weight is, so all D + 1 products would be zeros and adding
   them changes no sum. With a nonfinite π₀ the thread scans its sample's whole upstream

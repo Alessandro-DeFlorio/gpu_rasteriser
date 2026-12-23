@@ -1,6 +1,6 @@
-// Random rows for comparing fast_row_span with tetvox::row_span bit for bit (brief I5, Phase
-// 5A.1). A row follows from its index alone, so host and device check the same rows. Run by
-// `bench_candidates.py verify`. Benchmark code, not library code.
+// Random rows for comparing fast_row_span with row_span bit for bit (ADR 0018, decision 11). A row
+// follows from its index alone, so host and device check the same rows. Run by `accumulate check`
+// (accumulate.cu). Not installed.
 #pragma once
 
 #include <cstddef>
@@ -8,8 +8,17 @@
 #include <cstring>
 
 #include "fast_row_span.hpp"
+#include "tetvox/raster.hpp"
 
-namespace candidates::solver_check {
+namespace bench::row_solver {
+
+using tetvox::detail::fast_extent_limit;
+using tetvox::detail::fast_operand_bits;
+using tetvox::detail::fast_operand_limit;
+using tetvox::detail::fast_quotient_bits;
+using tetvox::detail::fast_quotient_limit;
+using tetvox::detail::is_fast_operand;
+using tetvox::detail::nearest_float;
 
 // What one call counts. Everything after `mismatches` shows what the rows reached.
 enum Tally : int {
@@ -162,16 +171,16 @@ TETVOX_HD inline bool same_bits(float a, float b) {
 
 // The operand test against its definition, and the conversion where the test allows it.
 TETVOX_HD inline bool operand_is_right(int64_t v) {
-  const bool fast = detail::is_fast_operand(v);
+  const bool fast = is_fast_operand(v);
   return fast == (v > -operand_limit && v < operand_limit) &&
-         (!fast || same_bits(detail::nearest_float(v), static_cast<float>(v)));
+         (!fast || same_bits(nearest_float(v), static_cast<float>(v)));
 }
 
 // The quotient of a face the fast path accepts: exact below the limit, and beyond it on the
 // right side of every box the fast path accepts.
 TETVOX_HD inline bool quotient_is_right(int64_t b, int64_t m) {
   const int64_t exact = tetvox::detail::floor_div(b, m);
-  const int64_t q = detail::saturated_floor_div(b, m, 1.0f / detail::nearest_float(m));
+  const int64_t q = tetvox::detail::saturated_floor_div(b, m, 1.0f / nearest_float(m));
   return q == exact || (q == fast_quotient_limit && exact >= fast_extent_limit) ||
          (q == -fast_quotient_limit && exact <= -fast_extent_limit);
 }
@@ -185,7 +194,7 @@ TETVOX_HD void check_row(uint64_t seed, int64_t index, Counts& counts) {
   const tetvox::SimplexRecord<float, D>& rec = row.rec;
 
   const tetvox::RowSpan exact = tetvox::row_span(rec, row.x, row.extent);
-  const tetvox::RowSpan fast = fast_row_span(rec, row.x, row.extent);
+  const tetvox::RowSpan fast = tetvox::detail::fast_row_span(rec, row.x, row.extent);
   const bool empty = exact.first > exact.last;
   const bool same =
       empty ? fast.first > fast.last : exact.first == fast.first && exact.last == fast.last;
@@ -211,7 +220,7 @@ TETVOX_HD void check_row(uint64_t seed, int64_t index, Counts& counts) {
       b += rec.normal[j][d] * (row.x[d] - rec.box_lo[d]);
     }
     scalars = scalars && operand_is_right(a) && operand_is_right(b);
-    if (!detail::is_fast_operand(a) || !detail::is_fast_operand(b)) {
+    if (!is_fast_operand(a) || !is_fast_operand(b)) {
       wide = true;
     } else if (a != 0) {
       const int64_t m = a < 0 ? -a : a;
@@ -232,4 +241,4 @@ TETVOX_HD void check_row(uint64_t seed, int64_t index, Counts& counts) {
   counts.value[bounding_edge_rows] += !long_box && !wide && at_edge ? 1 : 0;
 }
 
-}  // namespace candidates::solver_check
+}  // namespace bench::row_solver

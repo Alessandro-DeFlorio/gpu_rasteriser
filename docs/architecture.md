@@ -10,9 +10,9 @@ NumPy reference. The [CUDA integration pilots](knowledge/cuda-interpolation-inte
 exercise both branches on detached tensors with explicit gradients.
 Phase 4 will add optional Torch autograd
 after CUDA cost and performance work in Phases 5/6.
-The [fused CPU operation](decisions/0016-cpu-accumulation.md) supports position
-gradients. Its CUDA counterpart ([ADR 0018](decisions/0018-cuda-samseg-cost.md)) is in
-progress and the deformation prior remains separate work.
+The fused SAMSEG operation (op 12, [CPU](decisions/0016-cpu-accumulation.md) and
+[CUDA](decisions/0018-cuda-samseg-cost.md)) returns the cost and the moments for the position
+gradient in one call. The deformation prior remains separate work.
 
 See the [MVP goals and optimisation examples](interpolation-mvp.md) for the intended
 boundary between the library and user-defined parametrisations, and the
@@ -39,9 +39,10 @@ boundary between the library and user-defined parametrisations, and the
      the public procedures: the argument checks and their messages, the per-simplex setup body,
      row indexing and the `simplex_id` validity test. The installed internal header
      `tetvox/detail/traversal.hpp` shares grid clipping, voxel indexing and box traversal
-     with the public cost template. The private header `cuda_common.cuh` holds launch helpers and
-     stream-ordered temporaries. `k3_launchers.cuh` defines the row procedure, the simplex batch
-     kernel and the `Launcher` alias used by the library and benchmark.
+     with the public cost template. The private header `cuda_common.cuh` holds launch helpers,
+     stream-ordered temporaries and `reduce_in_double`, the zeroed double sums of ops 8 and 10–12.
+     `k3_launchers.cuh` defines the row procedure, the simplex batch kernel, the `Launcher` alias
+     used by the library and benchmark, and `launch_batches`, which op 12 shares.
    - `interpolation_common.hpp` holds the host checks of ops 7–11 for both backends and
      the per-sample bodies of CPU ops 7 and 9. Both backends check counts, byte sizes,
      layout where applicable and output overlap on the host. This includes all seven setup
@@ -97,6 +98,20 @@ boundary between the library and user-defined parametrisations, and the
      `accumulate_cpu.cpp` handles validation, parallel scheduling and the built-in SAMSEG
      cost. Whole simplices own their moment rows. The mask is checked before computing
      barycentrics. The result feeds the existing `vertex_grad` directly.
+   - CUDA op 12 ([ADR 0018](decisions/0018-cuda-samseg-cost.md)) has the built-in SAMSEG cost only.
+     `accumulate_cuda.cu` holds the host checks, the launch and the read-back of the cost, the
+     private `accumulate_kernels.cuh` the traversal. Persistent blocks take K3's batches of
+     simplices and handle their rows in rounds of up to 16 per lane. Pass 1 solves the rows and
+     counts their selected voxels. Pass 2 deals these voxels to the lanes in equal shares and
+     evaluates the cost there. No raster is stored and nothing is written per voxel.
+     Arithmetic per voxel is in the input dtype. A lane adds up the moments of its current
+     simplex and its cost in double. It adds the moments to the shared double sums when it moves to
+     another simplex, and its cost to one of 1,024 slots that the host reads and adds up. A skipped
+     simplex or invalid evidence makes the cost `+inf`, and the host then clears the moments.
+   - Two private headers belong to op 12. `accumulate_common.hpp` holds the host checks and the
+     mixture formula of both backends. `fast_row_span.hpp` returns the spans of `row_span` without
+     64-bit divisions. Only the CUDA kernel uses it. `locate` and `rasterize` keep `row_span`. See the
+     [measurements](knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23).
    - The two raster backends (ADR 0007), `tetvox::cpu::*` (C++, OpenMP if found) and `tetvox::cuda::*`
      (kernels, `cudaStream_t`), use the same header and give bit-identical results on inputs
      supported by both. CUDA ownership has an extra precondition (below).
@@ -111,11 +126,11 @@ boundary between the library and user-defined parametrisations, and the
      count comes from the kernel's occupancy. Batches shrink on small meshes to target at least
      16 batches per resident block (ADR 0013). K3 allocates only an 8-byte work counter.
    - CUDA ops run on the calling thread's current device and queue work on the caller's stream
-     (ADR 0012, 0013, 0017). `locate`, `rasterize`, `count_claims`, `interpolate`,
+     (ADR 0012, 0013, 0017, 0018). `locate`, `rasterize`, `count_claims`, `interpolate`,
      `interpolate_vjp_values`, `interpolate_vjp_bary`, `simplex_moments` and `vertex_grad`
      do not wait.
      `setup_simplices` and `barycentrics` wait for device validation before queuing writes.
-     `count_skipped` waits for its result. Failed argument checks throw
+     `count_skipped` and `accumulate_samseg` wait for their result. Failed argument checks throw
      `std::invalid_argument` before any output is written. Launch-size errors and
      CUDA failures throw `std::runtime_error`. Temporaries use `cudaMallocAsync` on the stream.
      Outside K3, `for_each_kernel<Body>` launches one thread per index, 128 threads per block.
@@ -130,27 +145,29 @@ boundary between the library and user-defined parametrisations, and the
      The optional `--retain-pool` comparison changes the release threshold for the
      benchmark process. `interpolation_controls` compares wider op 9 reductions,
      op 10 gradient loads and warp grouping, and a whole-simplex zero test for op 11.
-     It shares the private kernel bodies with the library. All three benchmarks use
-     `benchmarks/measure.cuh` for reference rasters, storage and timing.
+     It shares the private kernel bodies with the library.
+     `accumulate check` compares `fast_row_span` with `row_span` on random rows, on the host and on
+     the device (`row_solver_check.hpp`). `accumulate resources` prints the registers, shared
+     memory and resident blocks of every op 12 kernel. The benchmarks share `benchmarks/measure.cuh`
+     for reference rasters, storage and timing.
    - [The SAMSEG benchmark](knowledge/samseg-data-term-benchmark.md) compares the public CPU
      operations, experimental CPU and CUDA kernels and the prototype rasterisers on local data.
      `benchmarks/samseg_data_term/build.sh` builds the experiment libraries under the ignored
      `scratch/samseg_bench/`. The project checks cover source formatting. Timings run separately.
-     The Phase 5A and 5A.1 candidates for CUDA `accumulate_samseg` live there too: `candidates.cu`
-     (entry points, the raster-based candidates and ablations of K3), `fused.cuh` (the fused
-     traversals), `fast_row_span.hpp` (a row solver without 64-bit divisions) and
-     `candidates_common.cuh` (inputs in both channel layouts), driven by `candidates.py` and
-     `bench_candidates.py`. `solver_check.hpp` compares that solver with `row_span` on random rows,
-     on the device (`solver_check.cu`) and on the host (`solver_check_cpu.cpp`). The candidates
-     include the library's private `k3_launchers.cuh`. None of this is part of the library.
+     `bench_accumulate.py` times complete evaluations with public CUDA `accumulate_samseg` against
+     the prototype and, in 1D and 2D, the generic chain, compares the operation with the CPU and
+     reports its pool memory. `cases.py` makes its workloads, at 1 mm and at half the voxel size.
+     The Phase 5A and 5A.1 candidates were removed after the last comparison. Commit `49424b8` holds
+     them.
    - The [C++ example](../examples/cpp/main.cpp) consumes the installed package in both
      builds. On 1D–3D Kuhn cubes it checks exactly-once ownership and CPU ops 7–11 using
      a two-channel affine field (`float`, channels last). It instantiates op 12 with a
      custom linear cost and compares the resulting moments. CUDA builds also compare all six
      raster ops against CPU results byte for byte, interpolate a channels-first
      coordinate field and compare CUDA ops 8–11 with the CPU results within the example's
-     tolerance. `scripts/check.sh` runs the example in
-     both builds and the benchmark check in the CUDA build.
+     tolerance. `accumulate_samseg` is compared with a closed-form cost and slope on the CPU and,
+     in CUDA builds, on the device. `scripts/check.sh` runs the example in
+     both builds and both benchmark checks in the CUDA build.
    - `examples/python/` (ADR 0011): runnable Python examples with matplotlib figures, as `# %%`
      cell scripts, run headless by `scripts/check.sh`. Mesh and display helpers live in
      `_common.py` and the two example costs in `_costs.py`.
@@ -171,7 +188,8 @@ boundary between the library and user-defined parametrisations, and the
    `Backend::Scope`. A malformed shape therefore cannot trigger a switch in the binding.
    `bind_interpolate` binds ops 7–9 and `bind_geometry` binds ops 10–11 for each backend.
    The geometry bindings check all shapes before including the seven setup arrays,
-   remaining inputs and output in the device guard. Op 12 has CPU overloads only.
+   remaining inputs and output in the device guard. `bind_cost` does the same for op 12. An absent
+   mask has no device to check.
    Ops 7–9 infer D from
    the width of `simplices`. Ops 10–12 infer D from the seven setup arrays. Ops 11 and 12
    check the connectivity width. Op 12 takes its full D-dimensional grid from the likelihoods
@@ -197,10 +215,9 @@ boundary between the library and user-defined parametrisations, and the
    return the supplied `out`. Ops 8 and 11 require `num_vertices` even with caller
    storage. Both field layouts are C-contiguous.
    Before allocating, the wrappers check channel axes and device compatibility.
-   Ops 7–11 reject mixed devices and CUDA inputs in a CPU-only build, including all setup
-   fields. Op 12 always requires CPU arrays. New torch CUDA outputs of ops 7–11 go through
-   `_prepare_outputs`. The binding enforces device and layout rules for direct calls and
-   supplied outputs.
+   They reject mixed devices and CUDA inputs in a CPU-only build, including all setup
+   fields. New torch CUDA outputs go through `_prepare_outputs`. The binding enforces device
+   and layout rules for direct calls and supplied outputs.
 
 ## Data flow (ADR 0005, R2, ADR 0010)
 - Inputs are in **voxel index space**. Voxel centres are the integer points of
@@ -225,7 +242,8 @@ positions, simplices ──► setup_simplices ──► SimplexSetup (per simpl
                          │      interpolate_vjp_bary ─────────────► ḡ = ∂L/∂π
                          │    or a user kernel on simplex_id / π ─► ḡ
                          │                 simplex_moments ──► m (T,D+1,D) ──► vertex_grad ──► ∂L/∂v
-          fused CPU:     setup + grid ──► accumulate<Cost> ──► cost, m (T,D+1,D) ──► vertex_grad ──► ∂L/∂v
+          fused path:    setup + grid ──► accumulate_samseg ─► cost, m (T,D+1,D) ──► vertex_grad ──► ∂L/∂v
+                         (CPU and CUDA; accumulate<Cost> takes a custom cost on the CPU)
           diagnostic:         count_claims ──► claims per voxel (exactly-once test)
 ```
 
@@ -271,9 +289,13 @@ and ADR 0012. The CPU keeps its relaxed atomic stores and existing semantics. Se
 reports them. Two identical positively oriented simplices can have zero skips and duplicate
 claims. If overlap is possible, run `count_claims` on the setup before ownership rasterisation.
 
-Today's geometry ops return no energy. The future evaluation path should report invalid
-simplices and return `+inf` without raising ([ADR 0005](decisions/0005-scope-and-contracts.md)).
-Reject folded or collapsed trials **before** launching ownership rasterisation
+CUDA `accumulate_samseg` has the same precondition. It writes nothing per voxel, so a voxel with two
+claims is not a race but counts twice in the cost. A trial with a skipped simplex returns `+inf` and
+zero moments without raising, on both backends
+([ADR 0005](decisions/0005-scope-and-contracts.md), [ADR 0018](decisions/0018-cuda-samseg-cost.md)).
+
+The geometry ops return no energy. In the generic path, reject folded or collapsed trials
+**before** launching ownership rasterisation
 ([R2 §A2](research/R2-decoupling-cost-from-rasteriser.md#a2-the-deformation-prior-is-a-separate-op)).
 A later penalty cannot prevent a write race. The prior and the choice of snapped or original
 geometry for its checks remain open.

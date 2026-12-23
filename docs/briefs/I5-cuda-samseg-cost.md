@@ -7,8 +7,10 @@ Prepared 2026-12-21 for the `implementer` agent. Branch **`cuda-samseg-cost`**, 
   recommends one. No library code changes. Done in `57af7c7`.
 - **5A.1** settles what the review of 5A left open about the strategy. No library code changes.
   Done in `49424b8`.
-- **5B** ships the chosen one as CUDA `accumulate_samseg`. **Ready to start:** its section below is
-  a complete handoff.
+- **5B** ships the chosen one as CUDA `accumulate_samseg`. Built on 2026-12-23 from the section
+  below ([results](../knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23),
+  [checks](../knowledge/build.md#phase-5b-checks)). Awaiting review. Still open: the V100 and A100
+  timings with the shipped kernel, and the two-GPU tests.
 
 ## Goal
 
@@ -224,9 +226,9 @@ Then stop. The launching session reviews, reports to the owner and commits.
 - `scripts/check.sh` passed on the code of `49424b8`: 937 tests, ten skipped for want of a second
   GPU.
 - The kernel to ship is `F3s_p8` in float32 and `F3s_h0` in float64, both in
-  [`fused.cuh`](../../benchmarks/samseg_data_term/fused.cuh) (`queued_kernel`) and launched from
-  [`candidates.cu`](../../benchmarks/samseg_data_term/candidates.cu) (`accumulate_fused`,
-  `launch_batches`, `ShortSpans`). It exists for 3D only.
+  `benchmarks/samseg_data_term/fused.cuh` (`queued_kernel`) and launched from `candidates.cu` beside it
+  (`accumulate_fused`, `launch_batches`, `ShortSpans`), removed since and kept in `49424b8`. It exists
+  for 3D only.
 - All decisions are in [ADR 0018](../decisions/0018-cuda-samseg-cost.md). Read also
   [What limited F3](../knowledge/samseg-data-term-benchmark.md#what-limited-f3) and
   [For Phase 5B](../knowledge/samseg-data-term-benchmark.md#for-phase-5b).
@@ -286,6 +288,56 @@ displaces the L1 cache. Neither shows up in a test, and both are easy to lose wh
   gate fail on registers. If a 3D float32 kernel needs more than 168, fix it or report it.
 - The timing comparison under [Accept only if](#accept-only-if) is what decides.
 
+### Checkpoint before the tests
+
+Owner request, 2026-12-23. After items 1–7 build and a smoke comparison with the CPU operation
+passes, and before writing the full test suite:
+
+1. print the resource table above for every instantiation;
+2. time the public operation against its candidate, float32, real snapshot, 7 classes, both layouts,
+   and the prototype in the same session.
+
+Continue if the 3D float32 kernels need at most 168 registers and 9,752 shared bytes and the times
+are within 3 % of the candidates. Otherwise find the cause and fix it first. If it cannot be fixed
+without changing a settled decision, stop and report. Put the checkpoint numbers in the final report.
+
+### Large grids: the same head at 0.5 mm
+
+Owner request, 2026-12-23. Everything so far was timed on grids of about 7 million voxels, nominally
+1 mm isotropic. Time the same head volume at half the voxel size: twice the extent on each axis,
+eight times the voxels, the same mesh.
+
+- **Positions.** Voxel centres are the integer points (ADR 0005), so the affine that keeps the volume
+  is `x' = 2x + 0.5` on each axis. Compose it with the affine of the case (the snapshot has one, the
+  adult template grid does not) and apply the result to the vertices on the GPU, in the dtype of
+  the case. A plain `2x` would shift the head by a quarter of a coarse voxel.
+- **Images.** For the snapshot, repeat each voxel of the likelihoods and of the mask 2 × 2 × 2
+  (nearest neighbour), which keeps the real distribution of values. For the adult template, draw
+  synthetic likelihoods at the full size, on the device.
+- **What to time.** The complete evaluation as defined in 5A, from image-space positions to
+  `vertex_grad`. Report separately the affine on the vertices and the pull-back of the gradient to
+  template space (`Aᵀ g`), and the total with both, since an optimiser pays for them too.
+
+| Case | Grid | Likelihoods, float32 | Where |
+|---|---|---|---|
+| Snapshot, 7 real classes | 492 × 340 × 352 = 58.9 M | 1.5 GiB | Laptop only |
+| Adult template, 8 classes | 362 × 434 × 362 = 56.9 M | 1.7 GiB | Laptop, V100, A100 |
+| Adult template, 44 classes | same | 9.3 GiB | V100 with 32 GB and A100; does not fit the laptop |
+
+- Run each case at both sizes in one session, float32, both layouts, one layout in memory at a time.
+  Add float64 at 7 or 8 classes where it fits.
+- Compare with the candidate and, on the laptop snapshot, with the prototype. If the prototype
+  cannot run at this size, say why. Also time the raster route R_fast where memory allows.
+- Report median and p95, peak pool memory, the ratio to the 1 mm time, and time per owned and
+  selected voxel. Eight times the voxels need not cost eight times as much, because the setup and
+  the gradient depend on the mesh only. Say which part grows and by how much.
+- Check correctness too: cost, moments and gradient against CPU `accumulate_samseg` at 7 or 8
+  classes, no skipped simplices, and at most one claim per voxel with `count_claims`. A tetrahedron
+  now holds about eight times as many voxels, so rows are twice as long and sums have more terms.
+- There is no numeric target beyond the owner's bar: on the 0.5 mm snapshot the public operation
+  should be at least as fast as the prototype. If it is not, report it before the clean-up.
+- Run these cases before the candidates are removed, and keep them in the benchmark that remains.
+
 ### Tests
 
 On the pattern of [`test_accumulate_cpu.py`](../../tests/test_accumulate_cpu.py) and
@@ -309,7 +361,7 @@ report the excess. Do not widen the bound to fit.
 - Overlap with every input, explicit and default streams, mixed devices, two GPUs, tensors that
   require a gradient, other DLPack frameworks, coarse meshes with many voxels per simplex, and the
   adult atlas when present.
-- **Row solver.** Turn [`solver_check.hpp`](../../benchmarks/samseg_data_term/solver_check.hpp) into a
+- **Row solver.** Turn `benchmarks/samseg_data_term/solver_check.hpp` (in `49424b8`) into a
   `check` mode of a CMake benchmark target that `scripts/check.sh` runs, as it does for
   `k3_launchers`: device and host on the same random rows, few enough to take a few seconds. Run it
   once with 2²⁶ rows per dimension and the undefined-behaviour sanitizer and record the result.
@@ -327,8 +379,10 @@ report the excess. Do not widen the bound to fit.
 4. CPU results are unchanged, byte for byte.
 
 Also time 1D and 2D against the generic chain and report it. They have no target. Run the public
-operation once on a V100 and an A100 with the adult template, under the
-[Triton rules](../knowledge/build.md#cluster-checks-triton). **The snapshot and anything derived from its
+operation, its candidate and R_fast on a V100 and an A100 with the adult template, at 1 mm and at
+[0.5 mm](#large-grids-the-same-head-at-05-mm), under the
+[Triton rules](../knowledge/build.md#cluster-checks-triton): short jobs, one GPU each, everything
+deleted afterwards. **The snapshot and anything derived from its
 image stay on this machine.**
 
 ### Finish
@@ -348,6 +402,7 @@ Not in this phase: a raster route for many classes (17), the fast solver in `ras
 ### Starting this phase
 
 From a new session, launch the `implementer` agent on "Phase 5B of
-`docs/briefs/I5-cuda-samseg-cost.md`" on this branch. The owner chose Opus at xhigh effort for 5A.1.
+`docs/briefs/I5-cuda-samseg-cost.md`" on this branch. The owner chose Opus 5.6 at max effort for this
+phase (2026-12-23).
 Keep the laptop GPU free while it measures. Compile in parallel, but never run anything beside a
 timing.

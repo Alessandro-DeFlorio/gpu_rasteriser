@@ -507,6 +507,70 @@ selection, cross-device rejection including setup arrays, device switching and
 restoration. The only 16 skips in that run required missing infant/MCRIB data.
 See [cluster measurements](rasteriser-cuda.md#phase-3c-cluster-measurements).
 
+### Phase 5B checks
+
+Verified 2026-12-23 for CUDA `accumulate_samseg` ([ADR 0018](../decisions/0018-cuda-samseg-cost.md)) on
+`cuda-samseg-cost` after `8c0bab6`. See the
+[measurements](samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23). From
+the root in `tetvox-dev` run
+
+```bash
+scripts/check.sh -rs
+for n in 1 4; do
+  OMP_DYNAMIC=FALSE OMP_NUM_THREADS="$n" python -m pytest -q -rs \
+    tests/test_interpolation*.py tests/test_accumulate*.py
+done
+sanitizer=/usr/local/cuda/bin/compute-sanitizer
+for tool in "memcheck --leak-check full" initcheck synccheck "racecheck --racecheck-report all"; do
+  $sanitizer --tool $tool --error-exitcode 10 build/cpp/example/tetvox_example
+done
+for tool in "memcheck --leak-check full" initcheck synccheck; do
+  $sanitizer --tool $tool --error-exitcode 10 build/cpp/core/benchmarks/accumulate check 65536
+done
+for tool in memcheck synccheck; do
+  OMP_NUM_THREADS=1 $sanitizer --tool "$tool" --error-exitcode 10 \
+    python -m pytest -q -rs tests/test_accumulate_cuda.py
+done
+```
+
+- The full gate passed stub freshness, Ruff, strict mypy, clang-format, both installed C++ consumers,
+  30 K3 cases at both batch sizes, the row solver on 2²¹ rows per dimension, the headless examples and
+  1,116 tests. Twelve cases needed a second GPU. Both OpenMP runs passed 868 tests with ten two-GPU
+  skips. The [serial installation](#phase-2a-baseline) without CUDA or OpenMP passed 414 tests with 714
+  skips, with the filter removed.
+- All sanitizer runs reported zero errors and hazards. The Python runs covered 179 passes and two
+  skips. Memcheck and synccheck also passed the CUDA chain, geometry and VJP tests (301 passes, seven
+  skips), whose host code now shares `reduce_in_double`. A temporary external program with 351 checks
+  of the installed package passed all four tools as well.
+- **Device code of the older operations.** `cuobjdump -sass` piped through `c++filt` gave identical
+  output for all kernels of `cuda.cu` and `interpolation_cuda.cu` before and after the phase.
+- **CPU results.** 874 SHA-256 digests of cost and moments from CPU `accumulate_samseg` were identical
+  before and after the mixture formula moved into a shared header, with one thread: 1D–3D, both
+  dtypes and layouts, 0 to 44 classes, with and without a mask, five floors, a skipped simplex, the
+  adult template and the real snapshot. With more threads the reduction order varies, as before. The
+  header of the custom cost (`tetvox/accumulate.hpp`) is unchanged.
+- **Would the tests notice?** One line at a time was broken in a copy of the operation, nine faults on
+  its first version and four on the class loop that followed it. Each failed at least one test: spans in
+  16 bits one voxel too far, long spans in 32 bits, class 9 left out, lane moments in T, skipped
+  simplices ignored, the offset within a row dropped, the mask left out of the overlap check, a
+  vanishing floor accepted, masked rows started at their first voxel, the last chunk of classes one
+  short, full chunks counted with `<`, no last chunk, and row counts in 16 bits. The long spans passed
+  until the test of a row beyond voxel 2³¹ was rewritten. `accumulate check` reports the row solver
+  with its operand limit switched off, as mismatches and, with the undefined-behaviour sanitizer, as an
+  overflow. The faults were not repeated after the last edit of the kernel, which moved the read of a
+  batch's first simplex into the round.
+- **Row solver with the undefined-behaviour sanitizer.** 2²⁶ random rows in each of 1D, 2D and 3D, host
+  and device, no mismatch and no overflow. It takes about a minute:
+
+```bash
+/usr/local/cuda/bin/nvcc -arch=native -std=c++20 -O2 \
+  -Xcompiler -fsanitize=undefined -Xcompiler -fno-sanitize-recover=undefined \
+  -I csrc/include -I csrc/src -I build/cpp/core/benchmarks -I "$CONDA_PREFIX/include" \
+  -o scratch/accumulate_ubsan benchmarks/accumulate.cu build/cpp/core/libtetvox.a \
+  -L "$CONDA_PREFIX/lib" -Xlinker -rpath -Xlinker "$CONDA_PREFIX/lib" -lz -lgomp -lubsan
+scratch/accumulate_ubsan check 67108864
+```
+
 ## CPU interpolation checks
 
 ### Fused CPU costs
@@ -720,6 +784,11 @@ PY
   An unknown section prints usage and returns 2. Time mode skips cases missing local data.
   `configure_file` generates `repository.hpp` with the repository path. CMake escapes backslashes
   before double quotes so both survive in the C++ string literal (verified 2026-12-15).
+- `accumulate` belongs to CUDA `accumulate_samseg`. `accumulate check [rows]` compares the fast row
+  solver of its kernel with `row_span` on random rows, on the device and on the host, and exits
+  with 1 on a mismatch. `accumulate resources` prints registers, local and shared memory and the
+  resident blocks of every instantiation on the GPU at hand. The operation itself is timed by
+  [`bench_accumulate.py`](samseg-data-term-benchmark.md#the-cuda-operation-phase-5b).
 - `benchmarks/npz.hpp` reads C-order `<f4` and `<i4` arrays, stored in the mcrib run
   (`numpy.savez`) or deflated in the adult atlas (`numpy.savez_compressed`). **Both** use
   `0xffffffff` placeholders for the two local sizes despite their small files. The reader
@@ -854,6 +923,16 @@ PY
   stops with `ERR_NVGPUCTRPERM`, because the driver restricts them to administrators. The
   program under test still runs and exits normally, so check the `ncu` output itself.
   CUDA events, `cuobjdump`, `compute-sanitizer` and `scripts/kernel_stats.py` are unaffected.
+- (Observed 2026-12-23.) The laptop GPU dropped out once and needed a reboot. A CUDA program had just
+  ended normally and the GPU idled for some seconds. The next program could not create a context
+  ("CUDA-capable device(s) is/are busy or unavailable"), then `nvidia-smi` found no device and
+  `power/runtime_status` of the PCI device read `error`. The driver suspends this GPU 10 to 15 s after the
+  last CUDA program exits, and not while a context is open. A failed suspend or resume is the likely
+  cause **[I]**, but the kernel log was not readable. Since then a second process holds an idle context
+  open during longer GPU sessions, as a precaution:
+  `python -c "import time, torch; torch.zeros(1, device='cuda'); time.sleep(86400)" &`.
+- (Verified 2026-12-23.) nvcc 13.5 does not expand a preprocessor macro inside `#pragma unroll`. A
+  `constexpr` works.
 
 ## Cluster checks (Triton)
 
@@ -880,6 +959,13 @@ when done.
   `CUDACXX=$(which nvcc)` there. The Phase 5A candidates ran this way on the adult template
   ([results](samseg-data-term-benchmark.md#v100-and-a100)). Each GPU took one job of about ten
   minutes including both builds.
+- **Compile without a GPU (verified 2026-12-23).** One CPU-only job (8 CPUs, 16 GB) can build for both
+  architectures at once, so that the GPU jobs only run. Per architecture (70 and 80) it copied the
+  tree, configured with `-DCMAKE_CUDA_ARCHITECTURES=<arch>`, `-DCMAKE_CUDA_COMPILER="$(which nvcc)"`,
+  `-DTETVOX_BUILD_PYTHON=ON` and `-DTETVOX_BUILD_BENCHMARKS=ON`, built the targets `_core` and
+  `accumulate` and copied the module into `src/tetvox/`. That took under ten minutes. The timing jobs
+  then held their GPU for four and three minutes, the test jobs for two.
+- `compute-sanitizer` is missing from `scicomp-python-env/2025.2`.
 - Re-run `cmake -S . -B <build>` after syncing a changed list of targets. On
   2026-12-21 the workstation's preserved mtime on `benchmarks/CMakeLists.txt` was
   older than the existing A100 `build.ninja`. Ninja alone missed the new target.

@@ -1,7 +1,7 @@
 # 0018 — CUDA SAMSEG cost contract (Phase 5)
 
-Status: accepted (2026-12-21). Decisions 7–12 were added at the Phase 5A gate and 13–17 at the
-Phase 5A.1 gate, both the same day. Nothing is open for Phase 5B.
+Status: accepted (2026-12-21), implemented (2026-12-23, Phase 5B). Decisions 7–12 were added at the
+Phase 5A gate and 13–17 at the Phase 5A.1 gate, both on 2026-12-21.
 
 Extends the fused CPU operation of [ADR 0016](0016-cpu-accumulation.md) (accepted the same
 day) to CUDA. The owner's bar is that one evaluation of the SAMSEG data term, cost and
@@ -57,7 +57,7 @@ The owner accepted these from the
 10. **A positive floor that converts to zero in `T`** (1e−300 with float32) raises
     `std::invalid_argument` in the CUDA operation. The CPU operation computes in double and keeps
     accepting it, so this is a documented difference between the backends.
-11. **The fast row solver** ([`fast_row_span.hpp`](../../benchmarks/samseg_data_term/fast_row_span.hpp))
+11. **The fast row solver** ([`fast_row_span.hpp`](../../csrc/src/fast_row_span.hpp))
     may enter the library as a private header for the new kernel, with an exhaustive comparison
     against `row_span` in the tests. Moving `rasterize` and `locate` to it is a separate item.
 12. **The returned cost may vary between launches** in its last digits (1.7e−8 of 3.8e6 in

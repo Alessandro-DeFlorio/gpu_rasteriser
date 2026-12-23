@@ -1,12 +1,12 @@
 // Launch helpers of the CUDA backend: error check, one-thread-per-index and whole-warp launches,
-// stream-ordered temporaries, fills and read-backs. Shared by cuda.cu, the K3 launcher
-// (k3_launchers.cuh) and the launcher benchmark (benchmarks/k3_launchers.cu). Private to the
-// library: not installed.
+// stream-ordered temporaries, fills, reductions in double and read-backs. Shared by the .cu files,
+// the K3 launcher (k3_launchers.cuh) and the benchmarks. Private to the library: not installed.
 #pragma once
 
 #include <cuda_runtime.h>
 
 #include <climits>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -121,6 +121,29 @@ class Temporary {
 template <class V>
 void fill_bytes(V* data, int64_t n, int byte, cudaStream_t stream) {
   check(cudaMemsetAsync(data, byte, static_cast<std::size_t>(n) * sizeof(V), stream));
+}
+
+// Rounds each double sum once to the float output.
+struct NarrowSums {
+  const double* sums;
+  float* out;
+
+  __device__ void operator()(int64_t k) const { out[k] = static_cast<float>(sums[k]); }
+};
+
+// Calls scatter(sums) to queue the additions of `size` zeroed double sums. They end up in `out`:
+// for double they are `out` itself, for float a temporary that is rounded once.
+template <Real T, class Scatter>
+void reduce_in_double(T* out, int64_t size, cudaStream_t stream, const Scatter& scatter) {
+  if constexpr (std::same_as<T, float>) {
+    const Temporary<double> sums(size, stream);
+    fill_bytes(sums.get(), size, zero_byte, stream);
+    scatter(sums.get());
+    for_each(size, NarrowSums{sums.get(), out}, stream);
+  } else {
+    fill_bytes(out, size, zero_byte, stream);
+    scatter(out);
+  }
 }
 
 // The value at a device address once the work queued on the stream is done: waits for the stream.

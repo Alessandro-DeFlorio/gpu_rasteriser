@@ -463,6 +463,10 @@ def test_num_vertices_is_required_and_checked() -> None:
 
 
 def test_overlapping_and_adjacent_storage(case: GeometryCase) -> None:
+    check_overlapping_and_adjacent_storage(case)
+
+
+def check_overlapping_and_adjacent_storage(case: GeometryCase) -> None:
     op, setup, args, expected = case
     grad = torch.as_tensor(args[-1])
     for i, tensor in enumerate(map(torch.as_tensor, operands(setup, args))):
@@ -488,6 +492,10 @@ def test_overlapping_and_adjacent_storage(case: GeometryCase) -> None:
 
 
 def test_other_dlpack_framework(case: GeometryCase) -> None:
+    check_other_dlpack_framework(case)
+
+
+def check_other_dlpack_framework(case: GeometryCase) -> None:
     op, setup, args, expected = case
     record = tetvox.SimplexSetup(
         **{k: cast(Array, DLPackArray(a)) for k, a in setup_fields(setup).items()}
@@ -523,6 +531,10 @@ def test_capture_and_replay(stream_case: Case) -> None:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_multi_gpu(case: GeometryCase) -> None:
+    check_multi_gpu(case)
+
+
+def check_multi_gpu(case: GeometryCase) -> None:
     op, here, args, expected = case
     with torch.cuda.device(0):
         record = tetvox.SimplexSetup(

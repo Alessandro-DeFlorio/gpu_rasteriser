@@ -10,7 +10,9 @@ Native CPU and CUDA operations cover rasterisation, forward interpolation and it
 for vertex values, stored weights and vertex positions in 1D, 2D and 3D. The
 [differentiable interpolation example](examples/python/differentiable_interpolation.py) uses
 the native CPU operations in float64 to interpolate one field and compute position and value
-gradients for both SAMSEG and half-squared error. The [CUDA pilot](benchmarks/interpolation_steps.py)
+gradients for both SAMSEG and half-squared error. A
+[fused operation](#fit-positions-with-the-fused-samseg-cost) evaluates the SAMSEG cost and its position
+moments in one pass over the voxels, on CPU or CUDA. The [CUDA pilot](benchmarks/interpolation_steps.py)
 uses detached Torch tensors and explicit gradients. Run
 `python benchmarks/interpolation_steps.py disk` from the checkout with CUDA Torch.
 See the [derivation](docs/knowledge/samseg-math.md#differentiable-interpolation),
@@ -56,7 +58,8 @@ and stream before calling. See the [C++ example](examples/cpp/main.cpp).
 
 `locate`, `rasterize`, `count_claims`, `interpolate` and all four interpolation gradients
 queue work without waiting. `setup_simplices` and
-`barycentrics` wait for validation before queuing writes. `count_skipped` waits for its result.
+`barycentrics` wait for validation before queuing writes. `count_skipped` and `accumulate_samseg`
+wait for their result.
 Use outputs on the same stream or synchronise first. After a synchronisation, the first temporary
 allocation cost about 0.115 ms of host time on our GPU. tetvox leaves the default pool unchanged.
 
@@ -172,10 +175,10 @@ Parallel additions can change the last bits. For float64 scatters, including
 in some addition order. See the [CPU measurements](docs/knowledge/snapping-and-interpolation-error.md#native-cpu-geometry-gradients-phase-2c)
 and [CUDA measurements](docs/knowledge/rasteriser-cuda.md#geometry-gradients).
 
-### Fit positions with the fused CPU SAMSEG cost
+### Fit positions with the fused SAMSEG cost
 
 For fixed vertex alphas and a moving mesh, evaluate the cost and its position
-derivative without allocating a raster or channel fields.
+derivative on CPU or CUDA without allocating a raster or channel fields.
 
 ```python
 import math
@@ -189,31 +192,41 @@ if math.isfinite(cost):
 ```
 
 `alphas` has shape `(N, C)`. The likelihoods have shape `(*grid, C)` or `(C, *grid)`
-with `channel_axis=0`. The optional boolean mask has shape `grid`. Use matching CPU
-float32 or float64 arrays and a mesh with at most one owner per voxel. Reuse moments
-with `out=moments`. The required `evidence_floor` is added to each active mixture.
-Zero preserves the unfloored objective. Reject infinite costs, which indicate skipped
-simplices or invalid evidence. Such calls clear the moments.
+with `channel_axis=0`. The optional boolean mask has shape `grid`. Use float32 or
+float64 arrays of one dtype on one device and a mesh with at most one owner per voxel.
+Reuse moments with `out=moments`. The required `evidence_floor` is added to each active
+mixture. Zero preserves the unfloored objective. Reject infinite costs, which indicate
+skipped simplices or invalid evidence. Such calls clear the moments.
+
+**On CUDA** the call waits for the stream, because the cost is a Python float, and cannot be
+captured in a CUDA graph. It trusts the vertex indices and the
+[ownership precondition](#cuda-ownership). It computes each voxel in the input dtype and adds up
+in double, so a positive floor that is infinite or zero in float32 raises `ValueError`.
+Keep the channels last when there are many: at 44 classes channels first took about 2 to 7 times
+as long. On a laptop GPU, setup, cost and gradient of a real seven-class problem took 7 ms on a
+1 mm grid and 29 ms at 0.5 mm, about half the time of the CUDA prototype. See the
+[measurements](docs/knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23).
 
 For reusable fields or gradients of the alphas, use the generic operations above.
 C++ callers can [supply a compiled voxel cost](docs/decisions/0016-cpu-accumulation.md)
-with `<tetvox/accumulate.hpp>`.
+on the CPU with `<tetvox/accumulate.hpp>`.
 
 ## CUDA ownership
 
-`locate` and `rasterize` require **at most one claim per voxel centre** among the simplices
-remaining after snapping and skipping. Holes are allowed. The tie-break handles shared faces in
-a valid tiling. Multiple claims cause concurrent writes and are unsupported. There is no
-guarantee of a winner, agreement between IDs and weights, or parity with the CPU.
+`locate`, `rasterize` and `accumulate_samseg` require **at most one claim per voxel centre** among
+the simplices remaining after snapping and skipping. Holes are allowed. The tie-break handles shared
+faces in a valid tiling. Multiple claims are unsupported. In `locate` and `rasterize` they cause
+concurrent writes, without a guarantee of a winner, agreement between IDs and weights, or parity
+with the CPU. `accumulate_samseg` counts such a voxel once per claim.
 
 `setup_simplices` flags nonpositive snapped determinants and `count_skipped` reports them.
 Two identical positively oriented simplices can both pass and claim the same centres. If
-overlap is possible, run `count_claims(setup, shape)` **before** either ownership op and check
+overlap is possible, run `count_claims(setup, shape)` **before** any of these ops and check
 for counts above 1.
 
-The geometry ops return no energy. A future optimiser should reject a folded or collapsed trial
-with `+inf` before launching ownership rasterisation. A penalty applied afterwards cannot prevent
-the write race.
+`accumulate_samseg` returns `+inf` when a simplex was skipped. The geometry ops return no energy, so
+in the generic path reject a folded or collapsed trial before launching ownership rasterisation. A
+penalty applied afterwards cannot prevent the write race.
 
 ## Accuracy
 

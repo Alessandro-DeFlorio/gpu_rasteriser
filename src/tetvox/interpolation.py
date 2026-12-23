@@ -1,17 +1,17 @@
-"""Interpolation and its gradients, with the fused CPU cost accumulation.
+"""Interpolation and its gradients, with the fused SAMSEG cost.
 
-Interpolation and all four gradients run on CPU or CUDA. The fused operation
-`accumulate_samseg` runs on CPU only.
+Every operation runs on CPU or CUDA, where the arrays are.
 
 The gradients hold ownership fixed. An unowned sample or an entirely zero upstream
 vector contributes zero even with nonfinite data. Otherwise every channel participates
 in ordinary floating-point arithmetic, including individually zero components.
 
-The CUDA calls are asynchronous and need all arrays on one device. They trust
-simplex_id in [-1, S) and simplices in [0, N). In simplex_moments every nonnegative owner
-must name an OK simplex. Invalid device indices are unchecked and may read or write out of
-bounds. Order and keep inputs and a supplied out alive until the stream finishes. Float64
-scatter results are unspecified if finite terms can overflow in some addition order.
+The CUDA calls need all arrays on one device. They are asynchronous, except that
+`accumulate_samseg` waits for its cost. They trust simplex_id in [-1, S) and simplices in
+[0, N). In simplex_moments every nonnegative owner must name an OK simplex. Invalid device
+indices are unchecked and may read or write out of bounds. Order and keep inputs and a
+supplied out alive until the stream finishes. Float64 scatter results are unspecified if
+finite terms can overflow in some addition order.
 """
 
 import sys
@@ -51,13 +51,11 @@ def _cuda_device(array: npt.NDArray[Any]) -> int | None:
     return None
 
 
-def _check_allocation(
-    op: str, channel_axis: int, *inputs: npt.NDArray[Any], cuda_enabled: bool = False
-) -> None:
+def _check_allocation(op: str, channel_axis: int, *inputs: npt.NDArray[Any]) -> None:
     """Reject incompatible inputs before allocating a potentially large output."""
     if channel_axis not in (-1, 0):
         raise ValueError("channel_axis must be -1 or 0")
-    if not cuda_enabled:
+    if not _core.cuda_enabled:
         _require_cpu(op, *inputs)
         return
     devices = {_cuda_device(a) for a in inputs}
@@ -120,7 +118,6 @@ def interpolate(
             bary,
             simplices,
             values,
-            cuda_enabled=_core.cuda_enabled,
         )
         # Slice so the binding can report an invalid rank even for scalar values.
         channels: tuple[int, ...] = values.shape[1:2]
@@ -185,7 +182,6 @@ def interpolate_vjp_values(
             bary,
             simplices,
             grad_field,
-            cuda_enabled=_core.cuda_enabled,
         )
         if num_vertices < 0:
             raise ValueError("num_vertices is negative")
@@ -256,7 +252,6 @@ def interpolate_vjp_bary(
             simplices,
             values,
             grad_field,
-            cuda_enabled=_core.cuda_enabled,
         )
         if len(simplices.shape) != 2:
             raise TypeError("simplices must be a matrix")
@@ -337,7 +332,6 @@ def simplex_moments(
             simplex_id,
             bary,
             grad_bary,
-            cuda_enabled=_core.cuda_enabled,
         )
         shape = _geometry_shape(setup)
         dim = shape[-1]
@@ -365,12 +359,13 @@ def accumulate_samseg(
     out: npt.NDArray[F] | None = None,
     stream: int | None = None,
 ) -> tuple[float, npt.NDArray[F]]:
-    """Evaluate the SAMSEG cost and position-gradient moments during CPU rasterisation.
+    """Evaluate the SAMSEG cost and position-gradient moments during rasterisation.
 
     Each owned, selected voxel contributes -log(evidence_floor + sum_j pi_j * (alpha_j @ l)).
     Pass 0.0 for the unfloored objective. The finite nonnegative floor is added once per voxel.
     No raster, channel fields or value gradients are produced. Requires at most one owner per
-    voxel. The setup and simplices must describe the same mesh.
+    voxel, unchecked. If in doubt, check `count_claims(setup, grid)` first. The setup and
+    simplices must describe the same mesh.
 
     Args:
         setup: S simplex records in dimension D, from setup_simplices.
@@ -379,15 +374,23 @@ def accumulate_samseg(
         likelihoods: (*grid, C) class likelihoods, or (C, *grid) for channel_axis=0.
         evidence_floor: nonnegative scalar added to the mixture before taking the logarithm.
         mask: optional boolean array of shape grid, selecting voxels for evaluation.
-        channel_axis: -1 or 0. All arrays must be C-contiguous and on CPU.
+        channel_axis: -1 or 0. All arrays must be C-contiguous.
         out: writable (S, D + 1, D) moments, disjoint from the inputs.
-        stream: ignored on CPU.
+        stream: CUDA stream handle, defaulting to the current torch stream for torch
+            CUDA alphas and stream 0 otherwise. Ignored on CPU.
 
     Returns:
         The double cost and moments for vertex_grad. Returns out itself when given, otherwise
-        allocates like alphas (NumPy or detached CPU torch). Skipped simplices or nonpositive
+        allocates like alphas (NumPy or detached torch). Skipped simplices or nonpositive
         or nonfinite active evidence yield +inf and zero moments. Reject such trials before
         calling vertex_grad. Sums use double precision. Parallel reduction can change low bits.
+
+    CUDA waits for the stream, because the cost is a Python float. It trusts simplices in
+    [0, N) and that no voxel has two owners, which would count twice. Arithmetic per voxel
+    uses the input dtype, where the CPU widens to double. A positive floor that is infinite
+    or zero in that dtype raises ValueError (1e39 or 1e-300 with float32). With many classes
+    channel_axis=-1 is faster. The call needs one double per moment and 8 KiB on the device,
+    for float32 inputs, and only the 8 KiB for float64.
     """
     arrays = _arrays(setup)
     _reject_grad("setup", *arrays)
@@ -398,9 +401,16 @@ def accumulate_samseg(
     _reject_grad("mask", *masks)
     if out is None:
         _check_allocation(
-            "accumulate_samseg", channel_axis, *arrays, simplices, alphas, likelihoods, *masks
+            "accumulate_samseg",
+            channel_axis,
+            *arrays,
+            simplices,
+            alphas,
+            likelihoods,
+            *masks,
         )
         out = _empty(alphas, _geometry_shape(setup))
+        _prepare_outputs(stream, out)
     else:
         _reject_grad("out", out)
     cost = _core.accumulate_samseg(
@@ -451,9 +461,7 @@ def vertex_grad(
     _reject_grad("simplices", simplices)
     _reject_grad("moments", moments)
     if out is None:
-        _check_allocation(
-            "vertex_grad", -1, *arrays, simplices, moments, cuda_enabled=_core.cuda_enabled
-        )
+        _check_allocation("vertex_grad", -1, *arrays, simplices, moments)
         shape = _geometry_shape(setup)
         dim = shape[-1]
         if num_vertices < 0:

@@ -132,6 +132,16 @@ struct Cpu {
                           T* grad_positions, std::uintptr_t) {
     tetvox::cpu::vertex_grad(setup, connectivity, moments, grad_positions);
   }
+  template <class T, std::size_t D>
+  static double accumulate_samseg(const tetvox::SimplexSetupView<T, D>& setup,
+                                  tetvox::GridShape<D> shape,
+                                  const tetvox::ConnectivityView<D>& connectivity, const T* alphas,
+                                  const T* likelihoods, int64_t channels,
+                                  tetvox::ChannelLayout layout, const bool* mask,
+                                  double evidence_floor, T* moments, std::uintptr_t) {
+    return tetvox::cpu::accumulate_samseg(setup, shape, connectivity, alphas, likelihoods, channels,
+                                          layout, mask, evidence_floor, moments);
+  }
 };
 
 #if TETVOX_CUDA_ENABLED
@@ -140,7 +150,8 @@ struct Cuda {
   using Device = nb::device::cuda;
 
   // Runs a call on the CUDA device of its arrays, which must all be on one device (ValueError
-  // otherwise). A binding calls restore() after its op (ADR 0012).
+  // otherwise). An optional array that is absent has no device. A binding calls restore() after
+  // its op (ADR 0012).
   class Scope : public tetvox::bindings::DeviceScope {
    public:
     template <class... Arrays>
@@ -149,7 +160,7 @@ struct Cuda {
    private:
     template <class First, class... Rest>
     static int common_device(const First& first, const Rest&... rest) {
-      require(((rest.device_id() == first.device_id()) && ...),
+      require(((!rest.is_valid() || rest.device_id() == first.device_id()) && ...),
               "the arrays are on different CUDA devices");
       return first.device_id();
     }
@@ -225,6 +236,17 @@ struct Cuda {
                           const tetvox::ConnectivityView<D>& connectivity, const T* moments,
                           T* grad_positions, std::uintptr_t stream) {
     tetvox::cuda::vertex_grad(setup, connectivity, moments, grad_positions, handle(stream));
+  }
+  template <class T, std::size_t D>
+  static double accumulate_samseg(const tetvox::SimplexSetupView<T, D>& setup,
+                                  tetvox::GridShape<D> shape,
+                                  const tetvox::ConnectivityView<D>& connectivity, const T* alphas,
+                                  const T* likelihoods, int64_t channels,
+                                  tetvox::ChannelLayout layout, const bool* mask,
+                                  double evidence_floor, T* moments, std::uintptr_t stream) {
+    return tetvox::cuda::accumulate_samseg(setup, shape, connectivity, alphas, likelihoods,
+                                           channels, layout, mask, evidence_floor, moments,
+                                           handle(stream));
   }
 };
 #endif
@@ -621,10 +643,10 @@ void bind_geometry(nb::module_& m) {
                       nb::arg("num_vertices"), nb::arg("grad_positions").noconvert()));
 }
 
-// Op 12 remains CPU-only.
-template <class T>
-void bind_cpu_cost(nb::module_& m) {
-  using Dev = nb::device::cpu;
+// Op 12. Validates all shapes before selecting a device, as for ops 7-11.
+template <class T, class Backend>
+void bind_cost(nb::module_& m) {
+  using Dev = typename Backend::Device;
   using I64 = const int64_t;
   using R = const T;
   using U8 = const uint8_t;
@@ -638,7 +660,7 @@ void bind_cpu_cost(nb::module_& m) {
          BaryScale<R, Dev> bary_scale, Box<I64, Dev> box_lo, Box<I64, Dev> box_hi,
          Status<U8, Dev> status, Simplices simplices, Values alphas, Input likelihoods,
          Grid<const bool, Dev> mask, double evidence_floor, int channel_axis,
-         Array<T, 3, Dev> moments, std::uintptr_t /*stream*/) {
+         Array<T, 3, Dev> moments, std::uintptr_t stream) {
         require(channel_axis == -1 || channel_axis == 0, "channel_axis must be -1 or 0");
         const bool first = channel_axis == 0;
         double value = 0;
@@ -663,10 +685,13 @@ void bind_cpu_cost(nb::module_& m) {
           const tetvox::ConnectivityView<D> connectivity{simplices.data(),
                                                          static_cast<int64_t>(alphas.shape(0)),
                                                          static_cast<int64_t>(simplices.shape(0))};
-          value = tetvox::cpu::accumulate_samseg(
+          typename Backend::Scope scope(normals, offsets, fractions, bary_scale, box_lo, box_hi,
+                                        status, simplices, alphas, likelihoods, mask, moments);
+          value = Backend::accumulate_samseg(
               setup, shape, connectivity, alphas.data(), likelihoods.data(),
               static_cast<int64_t>(alphas.shape(1)), first ? Layout::first : Layout::last,
-              mask.is_valid() ? mask.data() : nullptr, evidence_floor, moments.data());
+              mask.is_valid() ? mask.data() : nullptr, evidence_floor, moments.data(), stream);
+          scope.restore();
         });
         return value;
       },
@@ -696,6 +721,8 @@ void bind_backend(nb::module_& m) {
   bind_interpolate<double, Backend>(m);
   bind_geometry<float, Backend>(m);
   bind_geometry<double, Backend>(m);
+  bind_cost<float, Backend>(m);
+  bind_cost<double, Backend>(m);
 }
 
 }  // namespace
@@ -708,8 +735,6 @@ NB_MODULE(_core, m) {
   m.def("device_count", &tetvox::device_count,
         "Number of visible CUDA devices (always 0 in a CPU-only build).");
   bind_backend<Cpu>(m);
-  bind_cpu_cost<float>(m);
-  bind_cpu_cost<double>(m);
 #if TETVOX_CUDA_ENABLED
   bind_backend<Cuda>(m);
 #endif

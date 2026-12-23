@@ -123,7 +123,7 @@ int resident_blocks(Kernel kernel, int threads) {
   check(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
   const int blocks = per_multiprocessor * multiprocessors;
   if (blocks == 0) {
-    throw std::runtime_error("K3 kernel cannot fit a thread block on this CUDA device");
+    throw std::runtime_error("a thread block of the kernel does not fit on this CUDA device");
   }
   return blocks;
 }
@@ -151,6 +151,21 @@ __device__ inline int64_t take(unsigned long long* next, int count) {
 // than blocks, some blocks get none). Chosen on 8192 triangles of 64 rows each and on 6 and 48
 // tetrahedra covering 256^3 voxels (docs/knowledge/rasteriser-cuda.md).
 inline constexpr int min_batches_per_block = 16;
+
+// Queues a kernel whose persistent blocks take batches of consecutive simplices from the work
+// counter, at most BatchSimplices at a time. Precondition: num_simplices > 0.
+template <int Threads, int BatchSimplices, class Job>
+void launch_batches(void (*kernel)(Job, unsigned long long*, int), const Job& job,
+                    int64_t num_simplices, cudaStream_t stream) {
+  const int64_t capacity = resident_blocks(kernel, Threads);
+  const int batch = static_cast<int>(
+      max64(1, min64(BatchSimplices, num_simplices / (capacity * min_batches_per_block))));
+  const int64_t batches = (num_simplices + batch - 1) / batch;
+  const auto blocks = static_cast<unsigned int>(min64(capacity, batches));
+  const WorkCounter next_simplex(stream);
+  kernel<<<blocks, Threads, 0, stream>>>(job, next_simplex.get(), batch);
+  check(cudaGetLastError());
+}
 
 // Every block takes `batch` consecutive simplices at a time until the simplices run out. It counts
 // their rows, scans the counts in shared memory and deals the batch's rows to its threads: thread i
@@ -204,21 +219,11 @@ struct SimplexBatchLauncher {
     return resident_blocks(simplex_batches_kernel<Bary, Threads, BatchSimplices, T, D>, Threads);
   }
 
-  static int batch_size(int64_t simplices, int64_t blocks) {
-    return static_cast<int>(
-        max64(1, min64(max_batch, simplices / (blocks * min_batches_per_block))));
-  }
-
   template <bool Bary, Real T, std::size_t D>
   static void launch(const RasterJob<T, D>& job, cudaStream_t stream) {
-    const int64_t capacity = resident<Bary, T, D>();
-    const int batch = batch_size(job.s.num_simplices, capacity);
-    const int64_t batches = (job.s.num_simplices + batch - 1) / batch;
-    const auto blocks = static_cast<unsigned int>(min64(capacity, batches));
-    const WorkCounter next_simplex(stream);
-    simplex_batches_kernel<Bary, Threads, BatchSimplices>
-        <<<blocks, Threads, 0, stream>>>(job, next_simplex.get(), batch);
-    check(cudaGetLastError());
+    launch_batches<Threads, BatchSimplices>(
+        simplex_batches_kernel<Bary, Threads, BatchSimplices, T, D>, job, job.s.num_simplices,
+        stream);
   }
 };
 

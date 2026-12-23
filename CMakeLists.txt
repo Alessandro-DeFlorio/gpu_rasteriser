@@ -44,7 +44,7 @@ if(TETVOX_HAS_OPENMP)
 endif()
 if(TETVOX_CUDA_ENABLED)
   target_sources(tetvox_core PRIVATE csrc/src/cuda.cu csrc/src/device.cu
-                                     csrc/src/interpolation_cuda.cu)
+                                     csrc/src/interpolation_cuda.cu csrc/src/accumulate_cuda.cu)
   target_compile_features(tetvox_core PUBLIC cuda_std_20)
   # tetvox/cuda.hpp includes <cuda_runtime_api.h>. nvcc finds it by itself; C++ sources, here and
   # in consumers, get the toolkit's include directory from this target (no library is linked).

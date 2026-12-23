@@ -2,7 +2,6 @@
 #pragma once
 
 #include <cmath>
-#include <concepts>
 
 #include "cuda_common.cuh"
 #include "interpolation_common.hpp"
@@ -177,14 +176,6 @@ struct ScatterToVertices {
   }
 };
 
-// Rounds each double sum once to the float output.
-struct NarrowSums {
-  const double* sums;
-  float* out;
-
-  __device__ void operator()(int64_t k) const { out[k] = static_cast<float>(sums[k]); }
-};
-
 // Op 10. Only the CPU checks the owner's status. An inactive sample reads no weights.
 template <Real T, std::size_t D>
 struct ScatterMoments {
@@ -255,17 +246,8 @@ void scatter_geometry(int64_t count, T* out, int64_t size, cudaStream_t stream,
     detail::fill_bytes(out, size, detail::zero_byte, stream);
     return;
   }
-  const auto scatter = [&](double* sums) {
-    detail::fill_bytes(sums, size, detail::zero_byte, stream);
-    detail::for_each(count, make_body(sums), stream);
-  };
-  if constexpr (std::same_as<T, float>) {
-    const detail::Temporary<double> sums(size, stream);
-    scatter(sums.get());
-    detail::for_each(size, NarrowSums{sums.get(), out}, stream);
-  } else {
-    scatter(out);
-  }
+  detail::reduce_in_double(out, size, stream,
+                           [&](double* sums) { detail::for_each(count, make_body(sums), stream); });
 }
 
 }  // namespace

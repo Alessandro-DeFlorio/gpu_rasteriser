@@ -1,30 +1,32 @@
-// CUDA rasterisation and interpolation (ADR 0007, 0009, 0010, 0012, 0017). Each op takes a
-// required trailing stream. Rasterisation gives bit-identical results on both backends.
+// CUDA rasterisation, interpolation and the fused SAMSEG cost (ADR 0007, 0009, 0010, 0012, 0017,
+// 0018). Each op takes a required trailing stream. Rasterisation gives bit-identical results on
+// both backends.
 //
-// CUDA ownership precondition for locate and rasterize (unchecked). After snapping and skipping,
-// at most one simplex may claim each voxel centre. Holes are allowed. The tie-break resolves
-// shared faces in a valid tiling. Multiple claims cause concurrent writes and are unsupported.
-// There is no guarantee of a winner, agreement between IDs and weights, or parity with the CPU.
-// If needed, check count_claims on the setup before launching either op.
+// CUDA ownership precondition for locate, rasterize and accumulate_samseg (unchecked). After
+// snapping and skipping, at most one simplex may claim each voxel centre. Holes are allowed. The
+// tie-break resolves shared faces in a valid tiling. Multiple claims are unsupported. In locate and
+// rasterize they cause concurrent writes, with no guarantee of a winner, agreement between IDs and
+// weights, or parity with the CPU. accumulate_samseg counts such a voxel once per claim. If needed,
+// check count_claims on the setup before launching any of them.
 //
 // All pointers and the trailing stream must belong to the caller's current CUDA device.
 // locate, rasterize, count_claims, interpolate, interpolate_vjp_values, interpolate_vjp_bary,
 // simplex_moments and vertex_grad queue work without waiting for the stream.
 // setup_simplices and barycentrics wait for validation before queuing writes.
-// count_skipped waits for its result.
+// count_skipped and accumulate_samseg wait for their result, so a CUDA graph cannot capture them.
 // Read outputs on the same stream or synchronise before using them elsewhere.
 //
-// Interpolation index precondition (unchecked, ADR 0017). interpolate and its gradients
-// trust simplex_id in [-1, num_simplices) and every connectivity index in [0, num_vertices).
-// Every nonnegative simplex_id passed to simplex_moments must name an ok record. These ops
-// read no device data on the host. An invalid index can read or write out of bounds.
-// For double scatters (interpolate_vjp_values, simplex_moments, vertex_grad), a result is
-// unspecified if its finite terms can overflow DBL_MAX in some addition order (ADR 0017).
+// Index precondition (unchecked, ADR 0017 and 0018). interpolate, its gradients and
+// accumulate_samseg trust simplex_id in [-1, num_simplices) and every connectivity index in
+// [0, num_vertices). Every nonnegative simplex_id passed to simplex_moments must name an ok
+// record. An invalid index can read or write out of bounds.
+// For double sums (interpolate_vjp_values, simplex_moments, vertex_grad, accumulate_samseg), a
+// result is unspecified if its finite terms can overflow DBL_MAX in some addition order (ADR 0017).
 //
 // Temporaries use cudaMallocAsync on the stream. K3 needs just an 8-byte work counter and float
-// scatters need one double per output element. After a synchronisation the first
-// allocation costs about 0.115 ms of host time on the benchmark GPU. tetvox leaves the default
-// memory pool settings unchanged (ADR 0013).
+// scatters need one double per output element. accumulate_samseg needs both and 8 KiB for the
+// cost. After a synchronisation the first allocation costs about 0.115 ms of host time on the
+// benchmark GPU. tetvox leaves the default memory pool settings unchanged (ADR 0013).
 //
 // Failed host checks throw std::invalid_argument before any output is written, as on the CPU. A
 // CUDA error throws std::runtime_error with the CUDA error string; an error of queued work surfaces
@@ -143,5 +145,30 @@ void simplex_moments(const SimplexSetupView<T, D>& setup, const int32_t* simplex
 template <Real T, std::size_t D>
 void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>& connectivity,
                  const T* moments, T* grad_positions, cudaStream_t stream);
+
+// Fused SAMSEG data term, with the arguments and meaning of cpu::accumulate_samseg. alphas (N, C),
+// likelihoods (*shape, C) or (C, *shape), optional mask (*shape, nullptr selects all), output
+// moments (S, D+1, D) for vertex_grad. Returns the cost, the sum over owned, selected voxels of
+// -log(evidence_floor + sum_j pi_j * (alpha_j . l)). No raster is stored.
+//
+// Skipped simplices, nonpositive or nonfinite evidence and a nonfinite total return +inf and zero
+// moments. The caller guarantees at most one claim per voxel and valid connectivity indices (both
+// unchecked, see above). Waits for the stream and cannot be captured in a CUDA graph.
+//
+// Arithmetic per voxel is in T and allows FMA, unlike on the CPU, which widens. Cost and moments
+// are summed in double and moments rounded once. Additions arrive in any order, so the last digits
+// of both can vary between calls. Throws std::invalid_argument before any write for the CPU's
+// conditions other than a bad vertex index, for overlap of moments with any input, and for a floor
+// that T turns infinite or, unless it is zero, into zero (1e39 and 1e-300 for float). The CPU
+// accepts such floors.
+//
+// Channels last is faster with many classes: at 44 classes and float32, channels first takes about
+// 2 to 7 times as long, depending on the GPU and the grid (docs/knowledge/
+// samseg-data-term-benchmark.md).
+template <Real T, std::size_t D>
+double accumulate_samseg(const SimplexSetupView<T, D>& setup, GridShape<D> shape,
+                         const ConnectivityView<D>& connectivity, const T* alphas,
+                         const T* likelihoods, int64_t num_channels, ChannelLayout layout,
+                         const bool* mask, double evidence_floor, T* moments, cudaStream_t stream);
 
 }  // namespace tetvox::cuda

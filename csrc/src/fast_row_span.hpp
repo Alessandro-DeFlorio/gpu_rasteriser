@@ -1,20 +1,21 @@
-// A row solver that returns the span of tetvox::row_span without 64-bit divisions (Phase 5A,
-// brief I5). Benchmark code: the library keeps row_span.
+// A row solver that returns the span of row_span (tetvox/raster.hpp) without 64-bit divisions, for
+// the fused CUDA traversal (accumulate_kernels.cuh; ADR 0018, decision 11). locate and rasterize
+// keep row_span. Private to the library: not installed.
 //
 // row_span solves t_j(i) >= 0 per face with one exact int64 division. On the development GPU
 // such a division costs as much as 120 float operations for a whole warp, and the four of them
 // were 2.0 of the 3.3 ms of rasterize on the real snapshot
 // (docs/knowledge/samseg-data-term-benchmark.md). Here the quotient is estimated in float and
 // corrected with one int64 multiplication, so the result is exact whenever it can matter.
+// `accumulate check` (benchmarks/accumulate.cu) compares both solvers on random rows.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 
 #include "tetvox/raster.hpp"
 
-namespace candidates {
+namespace tetvox::detail {
 
 // Quotients of magnitude below 2^fast_quotient_bits are estimated and corrected, larger ones
 // saturate. A float estimate of a quotient up to that limit is off by less than a quarter
@@ -30,8 +31,6 @@ inline constexpr int64_t fast_extent_limit = fast_quotient_limit - 2;
 inline constexpr int fast_operand_bits = 47;
 inline constexpr uint64_t fast_operand_limit = uint64_t{1} << fast_operand_bits;
 inline constexpr int float_bits = 24;  // integers a float holds exactly
-
-namespace detail {
 
 // |v| < fast_operand_limit, for every int64: the shifted value is compared unsigned, so nothing
 // overflows and everything outside wraps to a larger number.
@@ -68,13 +67,11 @@ TETVOX_HD inline int64_t saturated_floor_div(int64_t b, int64_t m, float recipro
   return saturated ? limit : q;
 }
 
-}  // namespace detail
-
-// Same result as tetvox::row_span(rec, x, extent) whenever that span is not empty, and an
-// empty span whenever it is.
-template <tetvox::Real T, std::size_t D>
-TETVOX_FORCEINLINE TETVOX_HD tetvox::RowSpan fast_row_span(const tetvox::SimplexRecord<T, D>& rec,
-                                                           const int64_t (&x)[D], int64_t extent) {
+// Same result as row_span(rec, x, extent) whenever that span is not empty, and an empty span
+// whenever it is.
+template <Real T, std::size_t D>
+TETVOX_FORCEINLINE TETVOX_HD RowSpan fast_row_span(const SimplexRecord<T, D>& rec,
+                                                   const int64_t (&x)[D], int64_t extent) {
   constexpr std::size_t axis = D - 1;
   int64_t b[D + 1];
   bool fast = rec.box_hi[axis] - rec.box_lo[axis] < fast_extent_limit;
@@ -83,26 +80,25 @@ TETVOX_FORCEINLINE TETVOX_HD tetvox::RowSpan fast_row_span(const tetvox::Simplex
     for (std::size_t d = 0; d < axis; ++d) {
       b[j] += rec.normal[j][d] * (x[d] - rec.box_lo[d]);
     }
-    fast = fast && detail::is_fast_operand(b[j]) && detail::is_fast_operand(rec.normal[j][axis]);
+    fast = fast && is_fast_operand(b[j]) && is_fast_operand(rec.normal[j][axis]);
   }
   if (!fast) {
-    return tetvox::row_span(rec, x, extent);
+    return row_span(rec, x, extent);
   }
-  tetvox::RowSpan s{tetvox::detail::max64(rec.box_lo[axis], 0),
-                    tetvox::detail::min64(rec.box_hi[axis], extent - 1)};
+  RowSpan s{max64(rec.box_lo[axis], 0), min64(rec.box_hi[axis], extent - 1)};
   bool empty = false;
   for (std::size_t j = 0; j <= D; ++j) {
     const int64_t a = rec.normal[j][axis];
     const int64_t m = a == 0 ? 1 : (a < 0 ? -a : a);
-    const int64_t q = detail::saturated_floor_div(b[j], m, 1.0f / detail::nearest_float(m));
+    const int64_t q = saturated_floor_div(b[j], m, 1.0f / nearest_float(m));
     // a > 0: i - lo >= ceil(-b / a) = -floor(b / a). a < 0: i - lo <= floor(b / -a).
     const int64_t first = a > 0 ? rec.box_lo[axis] - q : s.first;
     const int64_t last = a < 0 ? rec.box_lo[axis] + q : s.last;
-    s.first = tetvox::detail::max64(s.first, first);
-    s.last = tetvox::detail::min64(s.last, last);
+    s.first = max64(s.first, first);
+    s.last = min64(s.last, last);
     empty = empty || (a == 0 && b[j] < 0);
   }
-  return empty ? tetvox::RowSpan{0, -1} : s;
+  return empty ? RowSpan{0, -1} : s;
 }
 
-}  // namespace candidates
+}  // namespace tetvox::detail
