@@ -9,8 +9,8 @@ Prepared 2026-12-21 for the `implementer` agent. Branch **`cuda-samseg-cost`**, 
   Done in `49424b8`.
 - **5B** ships the chosen one as CUDA `accumulate_samseg`. Built on 2026-12-23 from the section
   below ([results](../knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23),
-  [checks](../knowledge/build.md#phase-5b-checks)). Awaiting review. Still open: the V100 and A100
-  timings with the shipped kernel, and the two-GPU tests.
+  [checks](../knowledge/build.md#phase-5b-checks)). Reviewed in `8b5b27f`, and run
+  with the shipped kernel on a V100 and an A100 the same day.
 
 ## Goal
 

@@ -202,7 +202,7 @@ skipped simplices or invalid evidence. Such calls clear the moments.
 captured in a CUDA graph. It trusts the vertex indices and the
 [ownership precondition](#cuda-ownership). It computes each voxel in the input dtype and adds up
 in double, so a positive floor that is infinite or zero in float32 raises `ValueError`.
-Keep the channels last when there are many: at 44 classes channels first took about 2 to 7 times
+Keep the channels last when there are many: at 44 classes channels first took about 2 to 8 times
 as long. On a laptop GPU, setup, cost and gradient of a real seven-class problem took 7 ms on a
 1 mm grid and 29 ms at 0.5 mm, about half the time of the CUDA prototype. See the
 [measurements](docs/knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23).

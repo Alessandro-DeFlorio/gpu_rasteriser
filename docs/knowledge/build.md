@@ -542,6 +542,10 @@ done
   skips. Memcheck and synccheck also passed the CUDA chain, geometry and VJP tests (301 passes, seven
   skips), whose host code now shares `reduce_in_double`. A temporary external program with 351 checks
   of the installed package passed all four tools as well.
+- **Other GPUs.** The CUDA cost, geometry and VJP tests and the CPU cost tests, 486 distinct cases, all
+  passed on two Tesla V100-PCIE-32GB, including the nine that need two GPUs. An A100-SXM4-80GB passed the
+  other 477. pytest on the cluster reports each case twice. The row solver found no mismatch on
+  2²¹ rows per dimension on either.
 - **Device code of the older operations.** `cuobjdump -sass` piped through `c++filt` gave identical
   output for all kernels of `cuda.cu` and `interpolation_cuda.cu` before and after the phase.
 - **CPU results.** 874 SHA-256 digests of cost and moments from CPU `accumulate_samseg` were identical
@@ -963,7 +967,7 @@ when done.
   architectures at once, so that the GPU jobs only run. Per architecture (70 and 80) it copied the
   tree, configured with `-DCMAKE_CUDA_ARCHITECTURES=<arch>`, `-DCMAKE_CUDA_COMPILER="$(which nvcc)"`,
   `-DTETVOX_BUILD_PYTHON=ON` and `-DTETVOX_BUILD_BENCHMARKS=ON`, built the targets `_core` and
-  `accumulate` and copied the module into `src/tetvox/`. That took under ten minutes. The timing jobs
+  `accumulate` and copied the module into `src/tetvox/`. That took 80 seconds. The timing jobs
   then held their GPU for four and three minutes, the test jobs for two.
 - `compute-sanitizer` is missing from `scicomp-python-env/2025.2`.
 - Re-run `cmake -S . -B <build>` after syncing a changed list of targets. On

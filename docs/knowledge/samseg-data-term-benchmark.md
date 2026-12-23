@@ -1206,38 +1206,44 @@ One simplex is handled by one block. A grid covered by a few very long segments 
 parallelism across blocks: two segments over 2.15 billion voxels, without classes, took 3.5 s in float32
 and 14.1 s in float64 (one call each) **[M]**.
 
-### V100 and A100 (earlier kernel)
+### V100 and A100 at both sizes
 
 One Tesla V100-PCIE-32GB and one A100-SXM4-80GB on Triton, adult template with synthetic likelihoods,
-60 rounds with 8 classes in float32 and 50 otherwise, one session per row, 1 mm → 0.5 mm. **All numbers of
-this section are from the earlier kernel.** The cluster could not be reached when the shipped one was
-ready ([recipe](build.md#cluster-checks-triton)) **[M]**:
+60 rounds with 8 classes in float32 and 50 otherwise, one session per row, 1 mm → 0.5 mm, shipped kernel
+([recipe](build.md#cluster-checks-triton)) **[M]**:
 
 | GPU | Classes, dtype | Channels | Public | Ratio | R_fast | Public / R_fast |
 |---|---|---|---|---|---|---|
-| V100 | 8, float32 | last | 4.85 / 5.53 → 21.98 / 22.95 | 4.53 | 7.23 → 63.50 | 0.67 → 0.35 |
-| V100 | 8, float32 | first | 7.49 / 8.46 → 71.17 / 76.49 | 9.50 | 7.27 → 65.24 | 1.03 → 1.09 |
-| V100 | 8, float64 | last | 5.75 / 6.27 → 27.42 / 29.18 | 4.77 | 9.13 → 78.61 | 0.63 → 0.35 |
-| V100 | 8, float64 | first | 9.85 / 11.42 → 82.09 / 91.15 | 8.33 | 8.67 → 78.95 | 1.14 → 1.04 |
-| V100 | 44, float32 | last | 9.77 / 11.18 → 58.75 / 64.53 | 6.01 | 13.61 → 100.97 | 0.72 → 0.58 |
-| V100 | 44, float32 | first | 43.58 / 48.79 → 423.36 / 430.35 | 9.71 | 9.33 → 78.94 | 4.67 → 5.36 |
-| A100 | 8, float32 | last | 3.37 / 4.56 → 15.71 / 16.82 | 4.67 | 5.86 → 38.22 | 0.57 → 0.41 |
-| A100 | 8, float32 | first | 3.58 / 4.84 → 19.52 / 20.78 | 5.45 | 5.84 → 38.68 | 0.61 → 0.50 |
-| A100 | 8, float64 | last | 4.06 / 4.29 → 20.55 / 21.47 | 5.06 | 6.12 → 44.04 | 0.66 → 0.47 |
-| A100 | 8, float64 | first | 4.42 / 5.63 → 26.84 / 29.16 | 6.08 | 6.15 → 43.97 | 0.72 → 0.61 |
-| A100 | 44, float32 | last | 7.09 / 8.22 → 43.05 / 44.85 | 6.07 | 7.12 → 50.44 | 1.00 → 0.85 |
-| A100 | 44, float32 | first | 16.49 / 18.01 → 151.28 / 156.10 | 9.17 | 6.45 → 42.91 | 2.56 → 3.53 |
+| V100 | 8, float32 | last | 4.82 / 5.07 → 21.52 / 22.64 | 4.46 | 7.24 → 63.64 | 0.67 → 0.34 |
+| V100 | 8, float32 | first | 7.45 / 8.58 → 71.28 / 76.85 | 9.57 | 7.20 → 65.31 | 1.04 → 1.09 |
+| V100 | 8, float64 | last | 5.63 / 6.04 → 26.55 / 28.18 | 4.72 | 9.08 → 78.21 | 0.62 → 0.34 |
+| V100 | 8, float64 | first | 9.75 / 12.01 → 81.03 / 90.50 | 8.31 | 8.72 → 78.48 | 1.12 → 1.03 |
+| V100 | 44, float32 | last | 9.06 / 10.36 → 53.81 / 59.70 | 5.94 | 13.62 → 100.62 | 0.67 → 0.53 |
+| V100 | 44, float32 | first | 43.27 / 48.52 → 419.79 / 426.44 | 9.70 | 9.31 → 78.74 | 4.65 → 5.33 |
+| A100 | 8, float32 | last | 3.39 / 4.45 → 15.77 / 17.21 | 4.66 | 5.85 → 38.05 | 0.58 → 0.41 |
+| A100 | 8, float32 | first | 3.56 / 5.27 → 19.60 / 21.46 | 5.51 | 5.86 → 38.15 | 0.61 → 0.51 |
+| A100 | 8, float64 | last | 3.83 / 6.18 → 18.49 / 19.31 | 4.82 | 6.09 → 42.98 | 0.63 → 0.43 |
+| A100 | 8, float64 | first | 4.34 / 4.95 → 26.69 / 29.04 | 6.15 | 6.07 → 43.34 | 0.72 → 0.62 |
+| A100 | 44, float32 | last | 6.23 / 7.38 → 36.02 / 37.38 | 5.78 | 7.19 → 50.11 | 0.87 → 0.72 |
+| A100 | 44, float32 | first | 15.67 / 17.06 → 145.06 / 148.33 | 9.26 | 6.45 → 43.28 | 2.43 → 3.35 |
 
-- The public operation took 0.94 to 0.995 times as long as its candidate at 1 mm and 0.99 to 1.013 times
-  at 0.5 mm.
+- **Against the candidate** the public operation took 0.975 to 1.001 times as long with 8 classes
+  in float32. With 44 classes and channels last it took 0.90 → 0.92 on the V100 and 0.87 → 0.83 on the A100,
+  because it reads the classes [in chunks](#loads-per-voxel). The *earlier kernel* was level with the
+  candidate there (0.96 to 1.00).
+- With channels last it beats the raster route in every row.
 - **Channels first gets worse on larger grids.** On the V100 it costs 8.3 to 9.7 times as much at 0.5 mm,
-  more than the eightfold voxels. In float32 it then takes 3.2 times as long as channels last with 8
-  classes and 7.2 times with 44. Against the raster route that is 1.09 and 5.4 times. ADR 0018,
-  decision 17, says 1.5 to 4.7 times at 44 classes, which was measured at 1 mm. The cause was not
-  isolated. The [ablation](#what-limited-f3) of Phase 5A.1 had tied the loss to reads that miss the L2
-  cache or to address translation, and a larger grid moves the classes of a voxel further apart **[I]**.
-- With channels last it beats the raster route in every row but one, a tie on the A100 at 44 classes
-  and 1 mm.
+  more than the eightfold voxels. In float32 it then takes 3.3 times as long as channels last with 8
+  classes and 7.8 times with 44. On the A100 these are 1.2 and 4.0 times. Against the raster route it
+  takes 5.3 times as long on the V100 at 44 classes and 0.5 mm. ADR 0018, decision 17, says 1.5 to 4.7
+  times, which was measured at 1 mm. The cause was not isolated. The [ablation](#what-limited-f3) of
+  Phase 5A.1 had tied the loss to reads that miss the L2 cache or to address translation, and a larger
+  grid moves the classes of a voxel further apart **[I]**.
+- In 1D and 2D (8 classes, float32, channels last, the four meshes [above](#1d-and-2d)) it is 3.5 to 7.0
+  times as fast as the generic chain on the V100 and 3.0 to 6.8 times on the A100.
+- **Accuracy** against the CPU at 8 classes: gradients within 9.5e−8 relative L2 in float32 at both sizes
+  and 4.6e−16 in float64 at 0.5 mm. No simplex was skipped and no voxel claimed twice. The pool memory is
+  that of the laptop.
 
 ### Loads per voxel
 
@@ -1310,8 +1316,8 @@ multiprocessor **[M]**:
 | float64, 2 | 128 / 126 | 4 | 126 / 124 | 2 |
 | float64, 3 | 158 / 166 | 3 | 156 / 164 | 2 |
 
-The *earlier kernel* had 168 / 168 registers in float32 3D and 164 / 164 in float64 on the V100, 166 / 164
-and 162 / 162 on the A100, with three blocks each. The 64-bit spans leave two on the V100 and three on the
+In 3D with 16-bit spans the V100 uses 166 / 166 registers in float32 and 168 / 167 in float64, the A100
+168 / 166 and 168 / 168, with three blocks each. The 64-bit spans leave two on the V100 and three on the
 A100 **[M]**.
 
 ### Accuracy and memory
@@ -1337,8 +1343,7 @@ keeps 246 → 872 MiB of device memory outside it **[M]**.
 - The likelihoods at 0.5 mm are those of 1 mm repeated, or synthetic. The timings should hold for a
   real 0.5 mm image **[I]**, since the values do not steer the kernel except through the mask.
 - 44 classes at 0.5 mm need 9.3 GiB of likelihoods and do not fit the laptop.
-- The V100 and the A100 ran the earlier kernel only.
-- The tests with two GPUs have not run for this operation: jobs were limited to one GPU each.
+- The V100 and the A100 ran only the adult template, because the snapshot must stay on the laptop.
 
 ## What this means for the plan
 

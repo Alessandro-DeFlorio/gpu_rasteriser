@@ -77,12 +77,11 @@ Measure from updated positions to the final gradient, including validation and s
   ([ADR 0018](decisions/0018-cuda-samseg-cost.md),
   [results](knowledge/samseg-data-term-benchmark.md#the-shipped-operation-phase-5b-measured-2026-12-23),
   [checks](knowledge/build.md#phase-5b-checks)). The same head on eight times the voxels (0.5 mm) takes
-  29 ms on the laptop, against 58 for the prototype. The candidates are removed. `49424b8` holds them.
-- **Next step.** The launching session reviewed Phase 5B and repeated its gates and laptop timings
-  (2026-12-23). Repeat its V100 and A100 timings, which are from an earlier version of the kernel
-  because the cluster could not be reached, and run its two-GPU tests
-  ([recipe](knowledge/build.md#cluster-checks-triton)). After that the rest of Phase 5/6 or Phase 4
-  ([Next](#next)).
+  29 ms on the laptop, against 58 for the prototype, and with the adult template and 8 classes 22 ms
+  on a V100 and 16 on an A100. The candidates are removed. `49424b8` holds them. The launching session
+  reviewed it in `8b5b27f` and repeated the gates and laptop timings.
+- **Next step.** The owner decides on the merge into `main` and on the upper bound in ADR 0018, decision
+  17 ([open question](#open-questions)). After that the rest of Phase 5/6 or Phase 4 ([Next](#next)).
 - **Verify.** [Build and test notes](knowledge/build.md#cuda-interpolation-checks) work without
   private inputs. [Benchmark instructions](knowledge/samseg-data-term-benchmark.md#reproducing)
   list local dependencies and the files each run replaces.
@@ -405,16 +404,16 @@ Measure from updated positions to the final gradient, including validation and s
     chunks of one cache sector [fixed that](knowledge/samseg-data-term-benchmark.md#loads-per-voxel).
   - [Checks](knowledge/build.md#phase-5b-checks) passed 1,116 tests with twelve two-GPU skips and
     414 tests in the serial CPU build. All sanitizer runs were clean. CPU results kept every byte.
+  - [On a V100 and an A100](knowledge/samseg-data-term-benchmark.md#v100-and-a100-at-both-sizes) with
+    channels last it beats the raster route at both sizes, 8 and 44 classes. All two-GPU tests passed
+    on two V100s.
 
 ## In progress
 
-Phase 5B on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is built and reviewed. The
-cluster runs with the shipped kernel remain.
-Phase 4 (PyTorch autograd) follows Phases 5/6.
+Phase 5B on `cuda-samseg-cost` ([brief](briefs/I5-cuda-samseg-cost.md)) is done and awaits the merge into
+`main`. Phase 4 (PyTorch autograd) follows Phases 5/6.
 
 ## Next
-- blocked(no route to the cluster on 2026-12-23) — Repeat the V100 and A100 timings of
-  `accumulate_samseg` with the shipped kernel, and run its tests that need two GPUs.
 - todo — Rest of Phase 5/6 (combined CUDA performance & SAMSEG track, moved ahead of Phase 4).
   The SAMSEG data term is done on both backends (ADRs 0016 and 0018). Left are
   a custom cost on CUDA (`accumulate<Cost>`), reuse across objectives and the open R5 items
@@ -505,8 +504,7 @@ Phase 4 (PyTorch autograd) follows Phases 5/6.
 - Settled 2026-12-21 in [ADR 0018](decisions/0018-cuda-samseg-cost.md): all questions of Phases 5A and
   5A.1, including the strategy (decisions 7–17). Left for later: a raster route for channels first
   with many classes, where it is 1.5 to 4.7 times as fast at 44 classes and 1 mm. At 0.5 mm it was
-  5.4 times as fast on a V100 (earlier kernel of Phase 5B), so decision 17 needs a new upper bound
-  from the owner.
+  5.3 times as fast on a V100, so decision 17 needs a new upper bound from the owner.
 - Phase 3D is on `main` without a recorded independent review, unlike Phases 3A–3C.
 - Settled 2026-12-21 in
   [ADR 0017](decisions/0017-cuda-interpolation.md#ops-79-tuning-decisions-2026-12-21):

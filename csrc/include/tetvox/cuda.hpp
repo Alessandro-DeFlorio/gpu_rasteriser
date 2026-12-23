@@ -163,7 +163,7 @@ void vertex_grad(const SimplexSetupView<T, D>& setup, const ConnectivityView<D>&
 // accepts such floors.
 //
 // Channels last is faster with many classes: at 44 classes and float32, channels first takes about
-// 2 to 7 times as long, depending on the GPU and the grid (docs/knowledge/
+// 2 to 8 times as long, depending on the GPU and the grid (docs/knowledge/
 // samseg-data-term-benchmark.md).
 template <Real T, std::size_t D>
 double accumulate_samseg(const SimplexSetupView<T, D>& setup, GridShape<D> shape,
